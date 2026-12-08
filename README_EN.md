@@ -60,7 +60,7 @@ npm install
 npm run tauri dev          # Run desktop app in dev mode
 npm run build              # Type-check & build frontend
 npm run tauri build        # Build desktop installer
-cargo build --manifest-path src-tauri/Cargo.toml --release --bin yunsuo-cli
+cargo build --manifest-path yunsuo-cli/Cargo.toml --target-dir src-tauri/target --release
 ```
 
 ## Download

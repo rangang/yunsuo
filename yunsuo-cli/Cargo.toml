@@ -1,0 +1,16 @@
+[package]
+name = "yunsuo-cli"
+version = "0.2.1"
+description = "云梭（YunSuo）CLI & MCP Server"
+edition = "2021"
+
+[dependencies]
+deploypilot_lib = { package = "deploypilot", path = "../src-tauri" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1

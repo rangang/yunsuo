@@ -63,7 +63,7 @@ src-tauri/      Rust 后端
 
 ```bash
 # 编译 CLI / MCP Server
-cargo build --manifest-path src-tauri/Cargo.toml --release --bin yunsuo-cli
+cargo build --manifest-path yunsuo-cli/Cargo.toml --target-dir src-tauri/target --release
 
 # 命令行直接部署
 yunsuo-cli list-projects

@@ -95,7 +95,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           version="${GITHUB_REF_NAME#v}"
-          cargo build --manifest-path src-tauri/Cargo.toml --release --bin yunsuo-cli
+          cargo build --manifest-path yunsuo-cli/Cargo.toml --target-dir src-tauri/target --release
           asset="yunsuo-cli_${version}_x64.exe"
           cp src-tauri/target/release/yunsuo-cli.exe "$asset"
           gh release upload "${GITHUB_REF_NAME}" "$asset" --clobber
@@ -107,8 +107,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           version="${GITHUB_REF_NAME#v}"
-          cargo build --manifest-path src-tauri/Cargo.toml --release --target aarch64-apple-darwin --bin yunsuo-cli
-          cargo build --manifest-path src-tauri/Cargo.toml --release --target x86_64-apple-darwin --bin yunsuo-cli
+          cargo build --manifest-path yunsuo-cli/Cargo.toml --target-dir src-tauri/target --release --target aarch64-apple-darwin
+          cargo build --manifest-path yunsuo-cli/Cargo.toml --target-dir src-tauri/target --release --target x86_64-apple-darwin
           mkdir -p dist-cli
           lipo -create \
             src-tauri/target/aarch64-apple-darwin/release/yunsuo-cli \

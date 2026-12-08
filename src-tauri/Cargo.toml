@@ -13,10 +13,6 @@ path = "src/lib.rs"
 name = "deploypilot"
 path = "src/main.rs"
 
-[[bin]]
-name = "yunsuo-cli"
-path = "src/bin/yunsuo_cli.rs"
-
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
