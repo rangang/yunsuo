@@ -93,6 +93,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUSTFLAGS: "-C target-feature=+crt-static"
         run: |
           version="${GITHUB_REF_NAME#v}"
           cargo build --manifest-path yunsuo-cli/Cargo.toml --target-dir src-tauri/target --release
