@@ -320,6 +320,34 @@ pub fn list_environments(conn: &Connection, project_id: i64, server_id: i64) -> 
         .map_err(|e| e.to_string())
 }
 
+/// 查询指定项目下的全部部署配置，供 CLI 与 MCP Server 解析目标环境
+pub fn list_profiles_by_project(conn: &Connection, project_id: i64) -> Result<Vec<DeployProfile>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT project_id, server_id, env_name, remote_dir, site_dir, jar_name, restart_command, health_check_url, backup_keep, is_prod
+             FROM deploy_profile WHERE project_id=?1 ORDER BY server_id, env_name",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![project_id], |row| {
+            Ok(DeployProfile {
+                project_id: row.get(0)?,
+                server_id: row.get(1)?,
+                env_name: row.get(2)?,
+                remote_dir: row.get(3)?,
+                site_dir: row.get(4)?,
+                jar_name: row.get(5)?,
+                restart_command: row.get(6)?,
+                health_check_url: row.get(7)?,
+                backup_keep: row.get(8)?,
+                is_prod: row.get::<_, i64>(9)? != 0,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<Vec<DeployProfile>>>()
+        .map_err(|e| e.to_string())
+}
+
 pub fn get_setting(conn: &Connection, key: &str, default: &str) -> String {
     conn.query_row("SELECT value FROM setting WHERE key=?1", params![key], |row| row.get::<_, String>(0))
         .unwrap_or_else(|_| default.to_string())

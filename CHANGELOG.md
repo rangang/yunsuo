@@ -4,6 +4,18 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.2.1] - 2026-12-08
+
+### 新增
+
+- **独立命令行工具与标准 MCP Server（`yunsuo-cli`）**：与桌面端共享本地 SQLite 配置库与系统凭据保险箱（Windows 凭据管理器 / macOS 钥匙串），支持 Cursor、Claude Code、Antigravity 等 AI Agent 通过标准 stdio MCP 协议直接调用 `list_projects`、`list_servers`、`list_environments`、`deploy`、`rollback`、`list_history`
+- **AI 生产环境安全护栏**：`deploy` 与 `rollback` 在命中生产环境（`is_prod=true`）时默认拦截，需经人工确认并显式传入 `confirm_prod=true` 方可执行；同名项目或同名服务器自动拦截并提示改用数字 ID，防止误发
+- **GitHub Actions 双平台自动发布 CLI**：推送 `v*` tag 自动构建并上传 Windows x64（`yunsuo-cli_*_x64.exe`）与 macOS Universal（`yunsuo-cli_*_macos-universal.tar.gz`）
+
+### 文档
+
+- 新增英文主页 [README_EN.md](./README_EN.md)，补充 CLI / MCP Server 接入与本地运行视图说明
+
 ## [0.2.0] - 2026-12-08
 
 ### 新增

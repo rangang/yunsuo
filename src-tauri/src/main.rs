@@ -1,15 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod bt;
-mod builder;
-mod commands;
-mod model;
-mod pipeline;
-mod runner;
-mod scripts;
-mod ssh;
-mod store;
-mod vault;
+use deploypilot_lib::{commands, runner, store};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

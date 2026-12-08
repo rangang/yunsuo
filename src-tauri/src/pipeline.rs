@@ -65,22 +65,37 @@ impl RunSettings {
     }
 }
 
-/// 事件广播 + 日志收集（落盘用，敏感信息脱敏）
+#[derive(Debug, Clone, Serialize)]
+pub struct DeployRunOutcome {
+    pub ok: bool,
+    pub cancelled: bool,
+    pub status: String,
+    pub failed_step: Option<String>,
+    pub message: String,
+    pub duration_ms: u64,
+    pub backup_ref: Option<String>,
+    pub log_file: String,
+    pub logs: Vec<String>,
+}
+
+/// 事件广播 + 日志收集（落盘用，敏感信息脱敏；app 为 None 时以 CLI/MCP 无头模式运行）
 struct Ctx {
-    app: AppHandle,
+    app: Option<AppHandle>,
     pid: i64,
     lines: Mutex<Vec<String>>,
     mask: Option<String>,
 }
 
 impl Ctx {
-    fn new(app: AppHandle, pid: i64, mask: Option<String>) -> Self {
+    fn new(app: Option<AppHandle>, pid: i64, mask: Option<String>) -> Self {
         Self { app, pid, lines: Mutex::new(Vec::new()), mask }
     }
     fn step(&self, name: &str, status: &str, detail: Option<String>) {
-        let _ = self.app.emit(EVENT, DeployEvent::Step {
-            project_id: self.pid, step: name.into(), status: status.into(), detail,
-        });
+        if let Some(app) = &self.app {
+            let _ = app.emit(EVENT, DeployEvent::Step {
+                project_id: self.pid, step: name.into(), status: status.into(), detail,
+            });
+        }
     }
     fn log(&self, line: impl Into<String>, level: &str) {
         let mut line = line.into();
@@ -91,10 +106,14 @@ impl Ctx {
         }
         let ts = chrono::Local::now().format("%H:%M:%S");
         self.lines.lock().unwrap().push(format!("[{ts}] {line}"));
-        let _ = self.app.emit(EVENT, DeployEvent::Log { project_id: self.pid, line, level: level.into() });
+        if let Some(app) = &self.app {
+            let _ = app.emit(EVENT, DeployEvent::Log { project_id: self.pid, line, level: level.into() });
+        }
     }
     fn progress(&self, uploaded: u64, total: u64, speed_bps: u64) {
-        let _ = self.app.emit(EVENT, DeployEvent::Progress { project_id: self.pid, uploaded, total, speed_bps });
+        if let Some(app) = &self.app {
+            let _ = app.emit(EVENT, DeployEvent::Progress { project_id: self.pid, uploaded, total, speed_bps });
+        }
     }
 }
 
@@ -259,7 +278,7 @@ fn finish(
     log_name: &str,
     backup_ref: Option<&str>,
     remote_dir: &str,
-) {
+) -> DeployRunOutcome {
     let duration_ms = start.elapsed().as_millis() as u64;
     let (ok, cancelled, message) = match result {
         Ok(msg) => (true, false, msg),
@@ -281,18 +300,33 @@ fn finish(
         !cancelled && !settings.in_quiet_hours() && store::get_setting(&conn, key, "1") == "1"
     };
     if notify_on {
-        use tauri_plugin_notification::NotificationExt;
-        let action = if kind == "rollback" { "回滚" } else { "部署" };
-        let title = format!("{project_name} {action}{}", if ok { "成功" } else { "失败" });
-        let _ = ctx.app.notification().builder()
-            .title(title)
-            .body(format!("{message}（耗时 {} 秒）", duration_ms / 1000))
-            .show();
+        if let Some(app) = &ctx.app {
+            use tauri_plugin_notification::NotificationExt;
+            let action = if kind == "rollback" { "回滚" } else { "部署" };
+            let title = format!("{project_name} {action}{}", if ok { "成功" } else { "失败" });
+            let _ = app.notification().builder()
+                .title(title)
+                .body(format!("{message}（耗时 {} 秒）", duration_ms / 1000))
+                .show();
+        }
     }
     ctx.log(message.clone(), if ok { "ok" } else if cancelled { "stderr" } else { "error" });
-    let _ = ctx.app.emit(EVENT, DeployEvent::Finished {
-        project_id, ok, cancelled, message, duration_ms,
-    });
+    if let Some(app) = &ctx.app {
+        let _ = app.emit(EVENT, DeployEvent::Finished {
+            project_id, ok, cancelled, message: message.clone(), duration_ms,
+        });
+    }
+    DeployRunOutcome {
+        ok,
+        cancelled,
+        status: status.to_string(),
+        failed_step: failed_step.map(str::to_string),
+        message,
+        duration_ms,
+        backup_ref: backup_ref.map(str::to_string),
+        log_file,
+        logs: ctx.lines.lock().unwrap().clone(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -307,6 +341,38 @@ pub async fn run(
     cancel: Arc<AtomicBool>,
     child_pid: Arc<Mutex<Option<u32>>>,
 ) {
+    let _ = run_with_app(
+        Some(app), db, log_dir, project, server, secret, profile, cancel, child_pid,
+    ).await;
+}
+
+/// 无头部署入口：供 CLI 与 MCP Server 复用同一套流水线逻辑并返回结构化结果
+#[allow(clippy::too_many_arguments)]
+pub async fn run_headless(
+    db: Arc<Mutex<Connection>>,
+    log_dir: PathBuf,
+    project: Project,
+    server: Server,
+    secret: Option<String>,
+    profile: DeployProfile,
+    cancel: Arc<AtomicBool>,
+    child_pid: Arc<Mutex<Option<u32>>>,
+) -> DeployRunOutcome {
+    run_with_app(None, db, log_dir, project, server, secret, profile, cancel, child_pid).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_with_app(
+    app: Option<AppHandle>,
+    db: Arc<Mutex<Connection>>,
+    log_dir: PathBuf,
+    project: Project,
+    server: Server,
+    secret: Option<String>,
+    profile: DeployProfile,
+    cancel: Arc<AtomicBool>,
+    child_pid: Arc<Mutex<Option<u32>>>,
+) -> DeployRunOutcome {
     let ctx = Ctx::new(app, project.id, None);
     let start = Instant::now();
     let started_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -321,7 +387,7 @@ pub async fn run(
     finish(
         &ctx, &db, &log_dir, project.id, &project.name, server.id, &profile.env_name,
         "deploy", &started_at, start, result, &current_step, &format!("deploy_{ts}"), backup_ref, &profile.remote_dir,
-    );
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -586,6 +652,38 @@ pub async fn run_rollback(
     backup_ts: Option<String>,
     cancel: Arc<AtomicBool>,
 ) {
+    let _ = run_rollback_with_app(
+        Some(app), db, log_dir, project, server, secret, profile, backup_ts, cancel,
+    ).await;
+}
+
+/// 无头回滚入口：供 CLI 与 MCP Server 复用回滚流程并返回结构化结果
+#[allow(clippy::too_many_arguments)]
+pub async fn run_rollback_headless(
+    db: Arc<Mutex<Connection>>,
+    log_dir: PathBuf,
+    project: Project,
+    server: Server,
+    secret: Option<String>,
+    profile: DeployProfile,
+    backup_ts: Option<String>,
+    cancel: Arc<AtomicBool>,
+) -> DeployRunOutcome {
+    run_rollback_with_app(None, db, log_dir, project, server, secret, profile, backup_ts, cancel).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_rollback_with_app(
+    app: Option<AppHandle>,
+    db: Arc<Mutex<Connection>>,
+    log_dir: PathBuf,
+    project: Project,
+    server: Server,
+    secret: Option<String>,
+    profile: DeployProfile,
+    backup_ts: Option<String>,
+    cancel: Arc<AtomicBool>,
+) -> DeployRunOutcome {
     let ctx = Ctx::new(app, project.id, None);
     let start = Instant::now();
     let started_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -627,7 +725,7 @@ pub async fn run_rollback(
     finish(
         &ctx, &db, &log_dir, project.id, &project.name, server.id, &profile.env_name,
         "rollback", &started_at, start, result, &current_step, &format!("rollback_{log_ts}"), backup_ts.as_deref(), &profile.remote_dir,
-    );
+    )
 }
 
 /// 递归压缩目录（阻塞任务，在 spawn_blocking 中执行）
