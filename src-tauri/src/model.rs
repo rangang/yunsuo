@@ -125,3 +125,87 @@ pub struct HistoryRecord {
     pub backup_ref: Option<String>,
     pub remote_dir: Option<String>,
 }
+
+/// 本地运行服务配置（支持 Maven 多模块快启、JAR 运行与自定义命令）
+#[derive(Debug, Clone, Serialize)]
+pub struct LocalService {
+    pub id: i64,
+    pub name: String,
+    pub group_name: String,
+    pub work_dir: String,
+    pub module_path: String,
+    pub run_mode: String,
+    pub build_command: String,
+    pub run_command: String,
+    pub spring_profile: String,
+    pub jvm_args: String,
+    pub env_vars: String,
+    pub port: u16,
+    pub jdwp_port: u16,
+    pub sort_order: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LocalServiceInput {
+    pub id: Option<i64>,
+    pub name: String,
+    #[serde(default)]
+    pub group_name: String,
+    pub work_dir: String,
+    #[serde(default)]
+    pub module_path: String,
+    #[serde(default = "default_run_mode")]
+    pub run_mode: String,
+    #[serde(default)]
+    pub build_command: String,
+    #[serde(default)]
+    pub run_command: String,
+    #[serde(default)]
+    pub spring_profile: String,
+    #[serde(default)]
+    pub jvm_args: String,
+    #[serde(default)]
+    pub env_vars: String,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub jdwp_port: u16,
+    #[serde(default)]
+    pub sort_order: i64,
+}
+
+fn default_run_mode() -> String {
+    "maven".into()
+}
+
+/// 扫描 Maven 多模块返回的候选模块
+#[derive(Debug, Clone, Serialize)]
+pub struct ScannedMavenModule {
+    pub name: String,
+    pub module_path: String,
+    pub is_bootable: bool,
+    pub detected_port: u16,
+    pub reason: String,
+}
+
+/// 本地运行单行日志
+#[derive(Debug, Clone, Serialize)]
+pub struct LocalLogLine {
+    pub ts: String,
+    pub text: String,
+    pub level: String,
+}
+
+/// 本地服务实时状态快照
+#[derive(Debug, Clone, Serialize)]
+pub struct LocalServiceState {
+    pub service_id: i64,
+    pub status: String,
+    pub pid: Option<u32>,
+    pub detected_port: Option<u16>,
+    pub started_at: Option<i64>,
+    pub exit_code: Option<i32>,
+    pub port_conflict: bool,
+    pub message: Option<String>,
+}

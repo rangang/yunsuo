@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { useAppStore } from "@/stores/app";
+import { useLocalRunStore } from "@/stores/localRun";
 import logoUrl from "@/assets/logo.png";
 
 const store = useAppStore();
+const localRun = useLocalRunStore();
 const emit = defineEmits<{ (e: "add-project"): void }>();
 
 const folderIcon = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`;
@@ -45,6 +47,11 @@ const jarIcon = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" str
     <div v-if="store.loaded && store.projects.length === 0" class="side-empty">暂无项目，点击 ＋ 添加</div>
 
     <div class="side-nav">
+      <div class="nav-item" :class="{ active: store.view.kind === 'local-run' }" @click="store.view = { kind: 'local-run' }">
+        <span class="n-icon"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="6 4 20 12 6 20 6 4" /></svg></span>
+        本地运行
+        <span v-if="localRun.activeCount > 0" class="nav-badge">{{ localRun.activeCount }}</span>
+      </div>
       <div class="nav-item" :class="{ active: store.view.kind === 'servers' }" @click="store.view = { kind: 'servers' }">
         <span class="n-icon"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="7" rx="2" /><rect x="3" y="13" width="18" height="7" rx="2" /><circle cx="7" cy="7.5" r=".5" fill="currentColor" /><circle cx="7" cy="16.5" r=".5" fill="currentColor" /></svg></span>
         服务器
@@ -57,7 +64,7 @@ const jarIcon = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" str
         <span class="n-icon"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3" /><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1" /></svg></span>
         设置
       </div>
-      <div class="side-ver">v0.1.11</div>
+      <div class="side-ver">v0.2.0</div>
     </div>
   </div>
 </template>

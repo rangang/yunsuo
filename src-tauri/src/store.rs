@@ -1,4 +1,7 @@
-use crate::model::{DeployProfile, HistoryRecord, ProfileInput, Project, ProjectInput, Server, ServerInput};
+use crate::model::{
+    DeployProfile, HistoryRecord, LocalService, LocalServiceInput, ProfileInput, Project,
+    ProjectInput, Server, ServerInput,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 
 pub fn init(conn: &Connection) -> rusqlite::Result<()> {
@@ -56,6 +59,23 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS setting (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS local_service (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            group_name TEXT NOT NULL DEFAULT '',
+            work_dir TEXT NOT NULL,
+            module_path TEXT NOT NULL DEFAULT '',
+            run_mode TEXT NOT NULL DEFAULT 'maven',
+            build_command TEXT NOT NULL DEFAULT '',
+            run_command TEXT NOT NULL DEFAULT '',
+            spring_profile TEXT NOT NULL DEFAULT '',
+            jvm_args TEXT NOT NULL DEFAULT '',
+            env_vars TEXT NOT NULL DEFAULT '',
+            port INTEGER NOT NULL DEFAULT 0,
+            jdwp_port INTEGER NOT NULL DEFAULT 0,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
         );",
     )?;
     // M2 旧库迁移：补齐新增列（已存在则忽略）
@@ -384,6 +404,121 @@ pub fn get_record(conn: &Connection, id: i64) -> Result<HistoryRecord, String> {
     .optional()
     .map_err(|e| e.to_string())?
     .ok_or_else(|| format!("记录不存在 (id={id})"))
+}
+
+const LOCAL_SERVICE_COLS: &str =
+    "id, name, group_name, work_dir, module_path, run_mode, build_command, run_command, spring_profile, jvm_args, env_vars, port, jdwp_port, sort_order, created_at";
+
+fn row_to_local_service(row: &rusqlite::Row) -> rusqlite::Result<LocalService> {
+    Ok(LocalService {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        group_name: row.get(2)?,
+        work_dir: row.get(3)?,
+        module_path: row.get(4)?,
+        run_mode: row.get(5)?,
+        build_command: row.get(6)?,
+        run_command: row.get(7)?,
+        spring_profile: row.get(8)?,
+        jvm_args: row.get(9)?,
+        env_vars: row.get(10)?,
+        port: row.get::<_, i64>(11)? as u16,
+        jdwp_port: row.get::<_, i64>(12)? as u16,
+        sort_order: row.get(13)?,
+        created_at: row.get(14)?,
+    })
+}
+
+pub fn list_local_services(conn: &Connection) -> Result<Vec<LocalService>, String> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {LOCAL_SERVICE_COLS} FROM local_service ORDER BY group_name, sort_order, id"
+        ))
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], row_to_local_service)
+        .map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())
+}
+
+pub fn get_local_service(conn: &Connection, id: i64) -> Result<LocalService, String> {
+    conn.query_row(
+        &format!("SELECT {LOCAL_SERVICE_COLS} FROM local_service WHERE id = ?1"),
+        params![id],
+        row_to_local_service,
+    )
+    .optional()
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| format!("本地服务不存在 (id={id})"))
+}
+
+pub fn save_local_service(conn: &Connection, input: &LocalServiceInput) -> Result<LocalService, String> {
+    let id = match input.id {
+        Some(id) => {
+            let n = conn
+                .execute(
+                    "UPDATE local_service
+                     SET name=?1, group_name=?2, work_dir=?3, module_path=?4, run_mode=?5,
+                         build_command=?6, run_command=?7, spring_profile=?8, jvm_args=?9,
+                         env_vars=?10, port=?11, jdwp_port=?12, sort_order=?13
+                     WHERE id=?14",
+                    params![
+                        input.name,
+                        input.group_name,
+                        input.work_dir,
+                        input.module_path,
+                        input.run_mode,
+                        input.build_command,
+                        input.run_command,
+                        input.spring_profile,
+                        input.jvm_args,
+                        input.env_vars,
+                        input.port as i64,
+                        input.jdwp_port as i64,
+                        input.sort_order,
+                        id
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err(format!("本地服务不存在 (id={id})"));
+            }
+            id
+        }
+        None => {
+            conn.execute(
+                "INSERT INTO local_service
+                 (name, group_name, work_dir, module_path, run_mode, build_command, run_command,
+                  spring_profile, jvm_args, env_vars, port, jdwp_port, sort_order)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                params![
+                    input.name,
+                    input.group_name,
+                    input.work_dir,
+                    input.module_path,
+                    input.run_mode,
+                    input.build_command,
+                    input.run_command,
+                    input.spring_profile,
+                    input.jvm_args,
+                    input.env_vars,
+                    input.port as i64,
+                    input.jdwp_port as i64,
+                    input.sort_order
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.last_insert_rowid()
+        }
+    };
+    get_local_service(conn, id)
+}
+
+pub fn delete_local_service(conn: &Connection, id: i64) -> Result<(), String> {
+    conn.execute("DELETE FROM local_service WHERE id = ?1", params![id])
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 #[cfg(test)]

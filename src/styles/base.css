@@ -99,6 +99,11 @@ body {
 .nav-item:hover { background: var(--hover); }
 .nav-item .n-icon { display: flex; width: 18px; justify-content: center; }
 .nav-item.active { background: var(--hover); color: var(--text); font-weight: 600; }
+.nav-badge {
+  margin-left: auto; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 10px;
+  background: var(--green-dim); color: var(--green); font-size: 11px; font-weight: 700;
+  display: inline-flex; align-items: center; justify-content: center;
+}
 .side-ver { font-size: 11px; color: var(--faint); padding: 10px 10px 2px; }
 
 /* ===== 页头 ===== */

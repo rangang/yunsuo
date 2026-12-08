@@ -1,9 +1,10 @@
 use crate::model::{
-    DeployProfile, DetectResult, HistoryRecord, ProfileInput, Project, ProjectInput, Server,
+    DeployProfile, DetectResult, HistoryRecord, LocalLogLine, LocalService, LocalServiceInput,
+    LocalServiceState, ProfileInput, Project, ProjectInput, ScannedMavenModule, Server,
     ServerInput, TestResult,
 };
 use crate::pipeline::DeployControl;
-use crate::{bt, builder, ssh, store, vault};
+use crate::{bt, builder, runner, ssh, store, vault};
 use rusqlite::Connection;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,6 +14,7 @@ use tauri::{AppHandle, State};
 pub struct AppState {
     pub db: Arc<Mutex<Connection>>,
     pub deploy: Arc<Mutex<Option<DeployControl>>>,
+    pub runner: Arc<runner::ServiceManager>,
     pub log_dir: PathBuf,
 }
 
@@ -171,7 +173,7 @@ pub fn save_profile(state: State<AppState>, input: ProfileInput) -> Result<Deplo
         || jar.len() < 5
         || !jar.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
     {
-        return Err("jar 文件名必须以 .jar 结尾，且只能包含字母、数字、. _ -（如 yjl-system.jar）".into());
+        return Err("jar 文件名必须以 .jar 结尾，且只能包含字母、数字、. _ -（如 order-service.jar）".into());
     }
     input.jar_name = jar;
     let db = state.db.lock().unwrap();
@@ -365,4 +367,129 @@ pub fn cancel_deploy(state: State<AppState>) -> Result<(), String> {
         }
         None => Err("当前没有进行中的部署任务".into()),
     }
+}
+
+/* ==================== 本地服务运行管理 ==================== */
+
+#[tauri::command]
+pub fn list_local_services(state: State<AppState>) -> Result<Vec<LocalService>, String> {
+    let db = state.db.lock().unwrap();
+    store::list_local_services(&db)
+}
+
+#[tauri::command]
+pub fn save_local_service(
+    state: State<AppState>,
+    input: LocalServiceInput,
+) -> Result<LocalService, String> {
+    let db = state.db.lock().unwrap();
+    store::save_local_service(&db, &input)
+}
+
+#[tauri::command]
+pub fn batch_save_local_services(
+    state: State<AppState>,
+    inputs: Vec<LocalServiceInput>,
+) -> Result<Vec<LocalService>, String> {
+    let db = state.db.lock().unwrap();
+    let mut saved = Vec::with_capacity(inputs.len());
+    for input in &inputs {
+        saved.push(store::save_local_service(&db, input)?);
+    }
+    Ok(saved)
+}
+
+#[tauri::command]
+pub fn delete_local_service(
+    state: State<AppState>,
+    app: AppHandle,
+    id: i64,
+) -> Result<(), String> {
+    state.runner.stop_service(&app, id);
+    let db = state.db.lock().unwrap();
+    store::delete_local_service(&db, id)
+}
+
+#[tauri::command]
+pub fn scan_maven_modules(root_dir: String) -> Result<Vec<ScannedMavenModule>, String> {
+    runner::scan_maven_modules(&root_dir)
+}
+
+#[tauri::command]
+pub fn list_local_states(state: State<AppState>) -> Vec<LocalServiceState> {
+    state.runner.list_states()
+}
+
+#[tauri::command]
+pub fn get_local_logs(state: State<AppState>, service_id: i64) -> Vec<LocalLogLine> {
+    state.runner.get_logs(service_id)
+}
+
+#[tauri::command]
+pub fn clear_local_logs(state: State<AppState>, app: AppHandle, service_id: i64) {
+    state.runner.clear_logs(&app, service_id);
+}
+
+#[tauri::command]
+pub async fn start_local_service(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    id: i64,
+    with_build: bool,
+) -> Result<(), String> {
+    let (service, maven_setting) = {
+        let db = state.db.lock().unwrap();
+        let s = store::get_local_service(&db, id)?;
+        let mvn = store::get_setting(&db, "maven_path", "");
+        (s, mvn)
+    };
+    state.runner.start_service(app, service, with_build, maven_setting)
+}
+
+#[tauri::command]
+pub fn stop_local_service(state: State<AppState>, app: AppHandle, id: i64) {
+    state.runner.stop_service(&app, id);
+}
+
+#[tauri::command]
+pub fn stop_all_local_services(state: State<AppState>, app: AppHandle) {
+    state.runner.stop_all(Some(&app));
+}
+
+#[tauri::command]
+pub fn kill_local_port(
+    state: State<AppState>,
+    app: AppHandle,
+    port: u16,
+    service_id: Option<i64>,
+) -> Result<usize, String> {
+    let n = runner::kill_port(port)?;
+    if let Some(id) = service_id {
+        state.runner.clear_port_conflict(&app, id);
+    }
+    Ok(n)
+}
+
+#[tauri::command]
+pub fn open_local_url(url: String) -> Result<(), String> {
+    let url = url.trim();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("仅支持打开 http/https 链接".into());
+    }
+    #[cfg(windows)]
+    std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    std::process::Command::new("open")
+        .arg(url)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    std::process::Command::new("xdg-open")
+        .arg(url)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }

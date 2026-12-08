@@ -90,9 +90,9 @@ async function save() {
         </div>
         <div v-if="project.type === 'java'" class="field full">
           <label>jar 文件名 <span class="req">*</span></label>
-          <input v-model="form.jar_name" class="input mono" placeholder="app.jar 或 yjl-system.jar" />
+          <input v-model="form.jar_name" class="input mono" placeholder="app.jar 或 order-service.jar" />
           <div class="hint">
-            产物部署为 远程目录/{{ form.jar_name || "app.jar" }}；微服务项目请填服务名（如 yjl-system.jar），与服务器启动脚本保持一致
+            产物部署为 远程目录/{{ form.jar_name || "app.jar" }}；微服务项目请填服务名（如 order-service.jar），与服务器启动脚本保持一致
           </div>
         </div>
         <div class="field full">

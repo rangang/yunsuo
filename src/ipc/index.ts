@@ -5,8 +5,14 @@ import type {
   DeployProfile,
   DetectResult,
   HistoryRecord,
+  LocalLogLine,
+  LocalRunEvent,
+  LocalService,
+  LocalServiceInput,
+  LocalServiceState,
   Project,
   ProjectInput,
+  ScannedMavenModule,
   Server,
   ServerInput,
   TestResult,
@@ -18,6 +24,37 @@ export const isTauri =
 /* ---------- 浏览器 mock（仅 UI 调试用） ---------- */
 type DeployListener = (e: DeployEvent) => void;
 const mockListeners = new Set<DeployListener>();
+type LocalRunListener = (e: LocalRunEvent) => void;
+const mockLocalListeners = new Set<LocalRunListener>();
+
+let mockLocalSeq = 3;
+const mockLocalServices: LocalService[] = [
+  {
+    id: 1, name: "app-gateway", group_name: "my-cloud",
+    work_dir: "D:\\projects\\my-cloud", module_path: "app-gateway",
+    run_mode: "maven", build_command: "mvn install -pl app-gateway -am -DskipTests",
+    run_command: "", spring_profile: "dev", jvm_args: "-Xmx512m -Xms256m",
+    env_vars: "", port: 8080, jdwp_port: 5005, sort_order: 1,
+    created_at: "2026-12-08 09:00:00",
+  },
+  {
+    id: 2, name: "app-auth", group_name: "my-cloud",
+    work_dir: "D:\\projects\\my-cloud", module_path: "app-auth",
+    run_mode: "maven", build_command: "mvn install -pl app-auth -am -DskipTests",
+    run_command: "", spring_profile: "dev", jvm_args: "-Xmx512m",
+    env_vars: "", port: 9200, jdwp_port: 0, sort_order: 2,
+    created_at: "2026-12-08 09:01:00",
+  },
+  {
+    id: 3, name: "my-admin-web", group_name: "前端联调",
+    work_dir: "D:\\projects\\my-admin-web", module_path: "",
+    run_mode: "custom", build_command: "", run_command: "npm run dev",
+    spring_profile: "", jvm_args: "", env_vars: "", port: 5173, jdwp_port: 0, sort_order: 1,
+    created_at: "2026-12-08 09:02:00",
+  },
+];
+const mockLocalStates = new Map<number, LocalServiceState>();
+const mockLocalLogs = new Map<number, LocalLogLine[]>();
 
 let mockSeq = 3;
 const mockServers: Server[] = [
@@ -213,6 +250,113 @@ const mockApi = {
     })();
   },
   async cancel_deploy(): Promise<void> {},
+  async list_local_services(): Promise<LocalService[]> {
+    await delay(60);
+    return [...mockLocalServices];
+  },
+  async save_local_service({ input }: { input: LocalServiceInput }): Promise<LocalService> {
+    await delay(60);
+    if (input.id) {
+      const s = mockLocalServices.find((x) => x.id === input.id)!;
+      Object.assign(s, input);
+      return { ...s };
+    }
+    const s: LocalService = {
+      ...input,
+      id: ++mockLocalSeq,
+      created_at: new Date().toISOString().slice(0, 19).replace("T", " "),
+    };
+    mockLocalServices.push(s);
+    return { ...s };
+  },
+  async batch_save_local_services({ inputs }: { inputs: LocalServiceInput[] }): Promise<LocalService[]> {
+    const out: LocalService[] = [];
+    for (const input of inputs) {
+      out.push(await mockApi.save_local_service({ input }));
+    }
+    return out;
+  },
+  async delete_local_service({ id }: { id: number }): Promise<void> {
+    const idx = mockLocalServices.findIndex((x) => x.id === id);
+    if (idx >= 0) mockLocalServices.splice(idx, 1);
+    mockLocalStates.delete(id);
+    mockLocalLogs.delete(id);
+  },
+  async scan_maven_modules(): Promise<ScannedMavenModule[]> {
+    await delay(250);
+    return [
+      { name: "app-gateway", module_path: "app-gateway", is_bootable: true, detected_port: 8080, reason: "Spring Boot 可启动" },
+      { name: "app-auth", module_path: "app-auth", is_bootable: true, detected_port: 9200, reason: "Spring Boot 可启动" },
+      { name: "app-system", module_path: "app-modules/app-system", is_bootable: true, detected_port: 9201, reason: "Spring Boot 可启动" },
+      { name: "app-common", module_path: "app-common", is_bootable: false, detected_port: 0, reason: "公共依赖模块" },
+    ];
+  },
+  async list_local_states(): Promise<LocalServiceState[]> {
+    return Array.from(mockLocalStates.values());
+  },
+  async get_local_logs({ serviceId }: { serviceId: number }): Promise<LocalLogLine[]> {
+    return [...(mockLocalLogs.get(serviceId) ?? [])];
+  },
+  async clear_local_logs({ serviceId }: { serviceId: number }): Promise<void> {
+    mockLocalLogs.set(serviceId, []);
+    mockLocalListeners.forEach((cb) => cb({ type: "cleared", service_id: serviceId }));
+  },
+  async start_local_service({ id, withBuild }: { id: number; withBuild: boolean }): Promise<void> {
+    const svc = mockLocalServices.find((x) => x.id === id);
+    if (!svc) return;
+    const emit = (e: LocalRunEvent) => mockLocalListeners.forEach((cb) => cb(e));
+    mockLocalLogs.set(id, []);
+    emit({ type: "cleared", service_id: id });
+    const log = (text: string, level: LocalLogLine["level"] = "stdout") => {
+      const line: LocalLogLine = { ts: new Date().toTimeString().slice(0, 8), text, level };
+      const list = mockLocalLogs.get(id) ?? [];
+      list.push(line);
+      mockLocalLogs.set(id, list);
+      emit({ type: "log", service_id: id, line });
+    };
+    const setState = (patch: Partial<LocalServiceState>) => {
+      const next: LocalServiceState = {
+        service_id: id, status: "stopped", pid: null, detected_port: null,
+        started_at: null, exit_code: null, port_conflict: false, message: null,
+        ...(mockLocalStates.get(id) ?? {}),
+        ...patch,
+      };
+      mockLocalStates.set(id, next);
+      emit({ type: "state", state: next });
+    };
+    (async () => {
+      if (withBuild && svc.build_command) {
+        setState({ status: "building", message: "正在执行前置编译..." });
+        log(`▶ 执行前置编译: ${svc.build_command}`, "info");
+        await delay(600);
+        log("✓ 前置编译完成，开始启动服务", "ok");
+      }
+      setState({ status: "starting", pid: 18400 + id, started_at: Date.now(), message: "正在启动服务..." });
+      log(`▶ 启动服务 ${svc.name}（mock）`, "info");
+      await delay(700);
+      log(`Started ${svc.name} in 1.82 seconds (port ${svc.port || 8080})`, "ok");
+      setState({ status: "running", detected_port: svc.port || 8080, message: `运行中 (:${svc.port || 8080})` });
+    })();
+  },
+  async stop_local_service({ id }: { id: number }): Promise<void> {
+    const next: LocalServiceState = {
+      service_id: id, status: "stopped", pid: null, detected_port: null,
+      started_at: null, exit_code: 0, port_conflict: false, message: "已停止",
+    };
+    mockLocalStates.set(id, next);
+    mockLocalListeners.forEach((cb) => cb({ type: "state", state: next }));
+  },
+  async stop_all_local_services(): Promise<void> {
+    for (const svc of mockLocalServices) {
+      await mockApi.stop_local_service({ id: svc.id });
+    }
+  },
+  async kill_local_port(): Promise<number> {
+    return 1;
+  },
+  async open_local_url({ url }: { url: string }): Promise<void> {
+    window.open(url, "_blank");
+  },
 };
 
 /* ---------- 统一出口 ---------- */
@@ -250,6 +394,24 @@ export const api = {
   listHistory: (projectId?: number | null) =>
     call<HistoryRecord[]>("list_history", { projectId: projectId ?? null }),
   getHistoryLog: (id: number) => call<string>("get_history_log", { id }),
+  listLocalServices: () => call<LocalService[]>("list_local_services"),
+  saveLocalService: (input: LocalServiceInput) =>
+    call<LocalService>("save_local_service", { input }),
+  batchSaveLocalServices: (inputs: LocalServiceInput[]) =>
+    call<LocalService[]>("batch_save_local_services", { inputs }),
+  deleteLocalService: (id: number) => call<void>("delete_local_service", { id }),
+  scanMavenModules: (rootDir: string) =>
+    call<ScannedMavenModule[]>("scan_maven_modules", { rootDir }),
+  listLocalStates: () => call<LocalServiceState[]>("list_local_states"),
+  getLocalLogs: (serviceId: number) => call<LocalLogLine[]>("get_local_logs", { serviceId }),
+  clearLocalLogs: (serviceId: number) => call<void>("clear_local_logs", { serviceId }),
+  startLocalService: (id: number, withBuild: boolean) =>
+    call<void>("start_local_service", { id, withBuild }),
+  stopLocalService: (id: number) => call<void>("stop_local_service", { id }),
+  stopAllLocalServices: () => call<void>("stop_all_local_services"),
+  killLocalPort: (port: number, serviceId?: number | null) =>
+    call<number>("kill_local_port", { port, serviceId: serviceId ?? null }),
+  openLocalUrl: (url: string) => call<void>("open_local_url", { url }),
 };
 
 /** 开机自启动（Tauri 插件 / 浏览器 mock） */
@@ -299,6 +461,18 @@ export async function onDeployEvent(cb: DeployListener): Promise<() => void> {
   mockListeners.add(cb);
   return () => {
     mockListeners.delete(cb);
+  };
+}
+
+/** 订阅本地运行事件（Tauri event / 浏览器 mock 事件总线） */
+export async function onLocalRunEvent(cb: LocalRunListener): Promise<() => void> {
+  if (isTauri) {
+    const { listen } = await import("@tauri-apps/api/event");
+    return listen<LocalRunEvent>("local-run-event", (e) => cb(e.payload));
+  }
+  mockLocalListeners.add(cb);
+  return () => {
+    mockLocalListeners.delete(cb);
   };
 }
 

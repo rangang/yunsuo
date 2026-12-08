@@ -98,33 +98,37 @@ onMounted(load);
 
     <div v-if="records.length" class="card" style="padding: 6px 10px; flex: 1">
       <table class="table">
-        <tr>
-          <th style="width: 44px">#</th><th>时间</th><th>项目</th><th>环境</th><th>类型</th>
-          <th>服务器</th><th>状态</th><th>耗时</th><th>失败步骤</th><th style="text-align: right">操作</th>
-        </tr>
-        <tr v-for="r in records" :key="r.id">
-          <td class="mono" style="color: var(--faint)">{{ r.id }}</td>
-          <td>{{ r.started_at }}</td>
-          <td><b>{{ projectName(r.project_id) }}</b><div class="sub mono">{{ r.remote_dir }}</div></td>
-          <td><span class="tag" :class="r.env_name === 'default' ? 'gray' : 'red'">{{ r.env_name === "default" ? "默认" : r.env_name }}</span></td>
-          <td><span class="tag" :class="r.kind === 'rollback' ? 'yellow' : 'blue'">{{ r.kind === "rollback" ? "回滚" : "部署" }}</span></td>
-          <td>{{ serverName(r.server_id) }}</td>
-          <td>
-            <span class="tag" :class="r.status === 'success' ? 'green' : r.status === 'failed' ? 'red' : 'gray'">
-              {{ r.status === "success" ? "✓ 成功" : r.status === "failed" ? "✕ 失败" : "○ 已取消" }}
-            </span>
-          </td>
-          <td class="mono">{{ fmtDuration(r.duration_ms) }}</td>
-          <td>
-            <span v-if="r.failed_step" style="color: var(--red)">{{ stepNames[r.failed_step] ?? r.failed_step }}</span>
-            <span v-else style="color: var(--faint)">—</span>
-            <div v-if="r.message && r.status === 'failed'" class="sub">{{ r.message }}</div>
-          </td>
-          <td style="text-align: right; white-space: nowrap">
-            <span v-if="r.log_file" class="link" @click="viewLog(r)">查看日志</span>
-            <template v-if="r.backup_ref && r.kind === 'deploy'">&nbsp;&nbsp;<span class="link" @click="rollbackTo(r)">回滚到此</span></template>
-          </td>
-        </tr>
+        <thead>
+          <tr>
+            <th style="width: 44px">#</th><th>时间</th><th>项目</th><th>环境</th><th>类型</th>
+            <th>服务器</th><th>状态</th><th>耗时</th><th>失败步骤</th><th style="text-align: right">操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="r in records" :key="r.id">
+            <td class="mono" style="color: var(--faint)">{{ r.id }}</td>
+            <td>{{ r.started_at }}</td>
+            <td><b>{{ projectName(r.project_id) }}</b><div class="sub mono">{{ r.remote_dir }}</div></td>
+            <td><span class="tag" :class="r.env_name === 'default' ? 'gray' : 'red'">{{ r.env_name === "default" ? "默认" : r.env_name }}</span></td>
+            <td><span class="tag" :class="r.kind === 'rollback' ? 'yellow' : 'blue'">{{ r.kind === "rollback" ? "回滚" : "部署" }}</span></td>
+            <td>{{ serverName(r.server_id) }}</td>
+            <td>
+              <span class="tag" :class="r.status === 'success' ? 'green' : r.status === 'failed' ? 'red' : 'gray'">
+                {{ r.status === "success" ? "✓ 成功" : r.status === "failed" ? "✕ 失败" : "○ 已取消" }}
+              </span>
+            </td>
+            <td class="mono">{{ fmtDuration(r.duration_ms) }}</td>
+            <td>
+              <span v-if="r.failed_step" style="color: var(--red)">{{ stepNames[r.failed_step] ?? r.failed_step }}</span>
+              <span v-else style="color: var(--faint)">—</span>
+              <div v-if="r.message && r.status === 'failed'" class="sub">{{ r.message }}</div>
+            </td>
+            <td style="text-align: right; white-space: nowrap">
+              <span v-if="r.log_file" class="link" @click="viewLog(r)">查看日志</span>
+              <template v-if="r.backup_ref && r.kind === 'deploy'">&nbsp;&nbsp;<span class="link" @click="rollbackTo(r)">回滚到此</span></template>
+            </td>
+          </tr>
+        </tbody>
       </table>
     </div>
 

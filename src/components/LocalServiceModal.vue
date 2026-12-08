@@ -1,0 +1,296 @@
+<script setup lang="ts">
+import { computed, reactive, ref } from "vue";
+import { api, pickDirectory } from "@/ipc";
+import type { LocalRunMode, LocalService, LocalServiceInput } from "@/ipc/types";
+import { useDialogs } from "@/stores/dialogs";
+
+const props = defineProps<{ service: LocalService | null }>();
+const emit = defineEmits<{ (e: "close"): void; (e: "saved"): void; (e: "deleted"): void }>();
+const dialogs = useDialogs();
+
+const form = reactive({
+  name: props.service?.name ?? "",
+  group_name: props.service?.group_name ?? "",
+  work_dir: props.service?.work_dir ?? "",
+  module_path: props.service?.module_path ?? "",
+  run_mode: (props.service?.run_mode ?? "maven") as LocalRunMode,
+  build_command: props.service?.build_command ?? "",
+  run_command: props.service?.run_command ?? "",
+  spring_profile: props.service?.spring_profile ?? "dev",
+  jvm_args: props.service?.jvm_args ?? "-Xmx512m",
+  env_vars: props.service?.env_vars ?? "",
+  port: props.service?.port ? String(props.service.port) : "",
+  jdwp_port: props.service?.jdwp_port ? String(props.service.jdwp_port) : "",
+  sort_order: String(props.service?.sort_order ?? 1),
+});
+
+const saving = ref(false);
+const error = ref("");
+
+/** 实时预览最终拼接的启动命令，逻辑与后端 runner::compose_run_command 保持一致 */
+const commandPreview = computed(() => {
+  const custom = form.run_command.trim();
+  const mod = form.module_path.trim();
+  const profile = form.spring_profile.trim();
+  const jdwp = parseInt(form.jdwp_port, 10) || 0;
+  let jvm = form.jvm_args.trim();
+  if ((form.run_mode === "maven" || form.run_mode === "jar") && !jvm.includes("file.encoding")) {
+    jvm = `${jvm ? jvm + " " : ""}-Dfile.encoding=UTF-8`;
+  }
+  if (jdwp > 0 && !jvm.includes("jdwp")) {
+    jvm = `${jvm ? jvm + " " : ""}-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=*:${jdwp}`;
+  }
+
+  if (form.run_mode === "maven") {
+    let cmd = custom || (mod ? `mvn spring-boot:run -pl ${mod}` : "mvn spring-boot:run");
+    if (profile && !cmd.includes("spring-boot.run.profiles")) {
+      cmd += ` -Dspring-boot.run.profiles=${profile}`;
+    }
+    if (jvm && !cmd.includes("spring-boot.run.jvmArguments")) {
+      cmd += ` -Dspring-boot.run.jvmArguments="${jvm}"`;
+    }
+    return cmd;
+  }
+  if (form.run_mode === "jar") {
+    if (custom.startsWith("java ") || custom.startsWith('"java"')) return custom;
+    const jar = custom || (mod ? `${mod}/target/*.jar` : "target/*.jar");
+    const parts = ["java"];
+    if (jvm) parts.push(jvm);
+    parts.push("-jar", jar);
+    if (profile) parts.push(`--spring.profiles.active=${profile}`);
+    return parts.join(" ");
+  }
+  return custom || "（请填写自定义启动命令，如 npm run dev）";
+});
+
+function setMode(mode: LocalRunMode) {
+  const prev = form.run_mode;
+  form.run_mode = mode;
+  // 切换模式时清理其他模式残留的自定义命令，避免误执行
+  if (mode === "maven" && prev !== "maven") {
+    form.run_command = "";
+    if (!form.build_command && form.module_path.trim()) {
+      form.build_command = `mvn install -pl ${form.module_path.trim()} -am -DskipTests`;
+    }
+  } else if (mode === "jar" && prev === "custom") {
+    form.run_command = "";
+  } else if (mode === "custom" && !form.run_command) {
+    form.run_command = "npm run dev";
+  }
+}
+
+async function browseDir() {
+  const dir = await pickDirectory();
+  if (!dir) return;
+  form.work_dir = dir;
+  const folderName = dir.split(/[\\/]/).filter(Boolean).pop() ?? "";
+  if (!form.name && folderName) form.name = folderName;
+  if (!form.group_name && folderName) form.group_name = folderName;
+}
+
+async function save() {
+  error.value = "";
+  if (!form.name.trim() || !form.work_dir.trim()) {
+    error.value = "请填写服务名称和工作目录";
+    return;
+  }
+  if (form.run_mode === "custom" && !form.run_command.trim()) {
+    error.value = "自定义模式下请填写启动命令";
+    return;
+  }
+  const port = parseInt(form.port, 10) || 0;
+  const jdwpPort = parseInt(form.jdwp_port, 10) || 0;
+  if (port < 0 || port > 65535 || jdwpPort < 0 || jdwpPort > 65535) {
+    error.value = "端口号必须在 0 ~ 65535 之间";
+    return;
+  }
+  saving.value = true;
+  const input: LocalServiceInput = {
+    id: props.service?.id,
+    name: form.name.trim(),
+    group_name: form.group_name.trim(),
+    work_dir: form.work_dir.trim(),
+    module_path: form.module_path.trim(),
+    run_mode: form.run_mode,
+    build_command: form.build_command.trim(),
+    run_command: form.run_command.trim(),
+    spring_profile: form.spring_profile.trim(),
+    jvm_args: form.jvm_args.trim(),
+    env_vars: form.env_vars.trim(),
+    port,
+    jdwp_port: jdwpPort,
+    sort_order: parseInt(form.sort_order, 10) || 0,
+  };
+  try {
+    await api.saveLocalService(input);
+    emit("saved");
+    emit("close");
+  } catch (e) {
+    error.value = String(e);
+  } finally {
+    saving.value = false;
+  }
+}
+
+async function remove() {
+  if (!props.service) return;
+  const ok = await dialogs.confirm(
+    `确定删除「${props.service.name}」？若正在运行将同时停止其进程。`,
+    { title: "删除本地服务", danger: true },
+  );
+  if (!ok) return;
+  try {
+    await api.deleteLocalService(props.service.id);
+    emit("deleted");
+    emit("close");
+  } catch (e) {
+    error.value = String(e);
+  }
+}
+</script>
+
+<template>
+  <div class="overlay">
+    <div class="modal cfg-modal">
+      <div class="m-title" style="display: flex; align-items: center; gap: 10px; margin-bottom: 6px">
+        <span>{{ service ? "编辑本地服务" : "添加本地服务" }}</span>
+        <span v-if="service" class="tag blue">{{ service.name }}</span>
+      </div>
+      <div class="m-desc">配置本地启动命令、JVM 参数与端口检测，支持一键「编译并重启」</div>
+
+      <div class="mode-tabs">
+        <button type="button" class="mode-tab" :class="{ active: form.run_mode === 'maven' }" @click="setMode('maven')">
+          <b>Maven 快启（推荐）</b>
+          <span>spring-boot:run 增量快启</span>
+        </button>
+        <button type="button" class="mode-tab" :class="{ active: form.run_mode === 'jar' }" @click="setMode('jar')">
+          <b>打包运行 JAR</b>
+          <span>先打包再 java -jar 运行</span>
+        </button>
+        <button type="button" class="mode-tab" :class="{ active: form.run_mode === 'custom' }" @click="setMode('custom')">
+          <b>自定义命令</b>
+          <span>前端 / Python / Go 通用</span>
+        </button>
+      </div>
+
+      <div class="form-grid" style="gap: 12px 18px">
+        <div class="field">
+          <label>服务名称 <span class="req">*</span></label>
+          <input v-model="form.name" class="input" placeholder="如：app-gateway" />
+        </div>
+        <div class="field">
+          <label>所属分组</label>
+          <input v-model="form.group_name" class="input" placeholder="如：my-cloud（用于整组启停）" />
+        </div>
+
+        <div class="field full">
+          <label>工作目录（父项目根目录）<span class="req">*</span></label>
+          <div class="input-wrap">
+            <input v-model="form.work_dir" class="input mono" placeholder="D:\projects\my-cloud" />
+            <button type="button" class="btn ghost sm" @click="browseDir">浏览…</button>
+          </div>
+        </div>
+
+        <template v-if="form.run_mode !== 'custom'">
+          <div class="field">
+            <label>Maven 子模块（-pl，单体可留空）</label>
+            <input v-model="form.module_path" class="input mono" placeholder="如：app-gateway" />
+          </div>
+          <div class="field">
+            <label>Spring Profile</label>
+            <input v-model="form.spring_profile" class="input mono" placeholder="dev" />
+          </div>
+        </template>
+
+        <div v-if="form.run_mode === 'custom' || form.run_mode === 'jar'" class="field full">
+          <label>{{ form.run_mode === "jar" ? "JAR 路径或完整 java 命令" : "启动命令" }} <span v-if="form.run_mode === 'custom'" class="req">*</span></label>
+          <input
+            v-model="form.run_command"
+            class="input mono"
+            :placeholder="form.run_mode === 'jar' ? 'app-gateway/target/app-gateway.jar' : 'npm run dev'"
+          />
+        </div>
+
+        <div class="field">
+          <label>目标端口（用于占用检测与释放）</label>
+          <input v-model="form.port" class="input mono" placeholder="8080" />
+        </div>
+        <div v-if="form.run_mode !== 'custom'" class="field">
+          <label>JDWP 远程调试端口（留空关闭）</label>
+          <input v-model="form.jdwp_port" class="input mono" placeholder="如：5005" />
+        </div>
+        <div v-else class="field">
+          <label>组内启动顺序（数字越小越先启动）</label>
+          <input v-model="form.sort_order" class="input mono" placeholder="1" />
+        </div>
+
+        <template v-if="form.run_mode !== 'custom'">
+          <div class="field">
+            <label>JVM 参数</label>
+            <input v-model="form.jvm_args" class="input mono" placeholder="-Xmx512m -Xms256m" />
+          </div>
+          <div class="field">
+            <label>组内启动顺序（数字越小越先启动）</label>
+            <input v-model="form.sort_order" class="input mono" placeholder="1" />
+          </div>
+        </template>
+
+        <div class="field full">
+          <label>前置编译命令（点「编译并重启」时先执行，可选）</label>
+          <input
+            v-model="form.build_command"
+            class="input mono"
+            placeholder="如：mvn install -pl app-gateway -am -DskipTests"
+          />
+        </div>
+
+        <div class="field full">
+          <label>环境变量（每行 KEY=VALUE，可选）</label>
+          <textarea
+            v-model="form.env_vars"
+            class="input mono"
+            rows="2"
+            placeholder="NACOS_SERVER_ADDR=127.0.0.1:8848"
+            style="resize: vertical; line-height: 1.55"
+          ></textarea>
+        </div>
+
+        <div class="field full">
+          <label>最终启动命令预览</label>
+          <div class="cmd-preview">{{ commandPreview }}</div>
+        </div>
+      </div>
+
+      <div v-if="error" class="m-error">{{ error }}</div>
+
+      <div class="m-actions" style="margin-top: 18px">
+        <button v-if="service" type="button" class="btn danger-ghost" style="margin-right: auto" @click="remove">删除服务</button>
+        <button type="button" class="btn ghost" @click="emit('close')">取消</button>
+        <button type="button" class="btn primary" :disabled="saving" @click="save">
+          {{ saving ? "保存中…" : "保存配置" }}
+        </button>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.cfg-modal { width: 720px; max-width: 92vw; }
+.m-desc { color: var(--muted); font-size: 13px; margin-bottom: 16px; }
+.mode-tabs { display: flex; gap: 8px; margin-bottom: 16px; }
+.mode-tab {
+  flex: 1; text-align: left; padding: 9px 12px; border-radius: 8px;
+  background: var(--elev); border: 1px solid var(--border-light);
+  color: var(--muted); cursor: pointer; font-family: inherit;
+}
+.mode-tab:hover { border-color: var(--blue); }
+.mode-tab.active { background: rgba(31, 111, 235, 0.16); border-color: var(--blue); color: var(--text); }
+.mode-tab b { display: block; font-size: 13px; margin-bottom: 2px; }
+.mode-tab span { font-size: 11px; color: var(--faint); }
+.mode-tab.active span { color: var(--blue); }
+.cmd-preview {
+  background: var(--term); border: 1px solid var(--border); border-radius: 8px;
+  padding: 9px 12px; font-family: var(--mono); font-size: 11.8px; color: var(--blue);
+  line-height: 1.55; word-break: break-all; user-select: text;
+}
+</style>

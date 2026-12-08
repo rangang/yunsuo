@@ -3,7 +3,12 @@ import { ref } from "vue";
 import { api } from "@/ipc";
 import type { Project, Server, TestResult } from "@/ipc/types";
 
-export type View = { kind: "project"; id: number } | { kind: "servers" } | { kind: "history" } | { kind: "settings" };
+export type View =
+  | { kind: "project"; id: number }
+  | { kind: "local-run" }
+  | { kind: "servers" }
+  | { kind: "history" }
+  | { kind: "settings" };
 
 export const useAppStore = defineStore("app", () => {
   const servers = ref<Server[]>([]);

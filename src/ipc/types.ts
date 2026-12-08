@@ -96,3 +96,79 @@ export interface HistoryRecord {
   backup_ref: string | null;
   remote_dir: string | null;
 }
+
+export type LocalRunMode = "maven" | "jar" | "custom";
+
+export interface LocalService {
+  id: number;
+  name: string;
+  group_name: string;
+  work_dir: string;
+  module_path: string;
+  run_mode: LocalRunMode;
+  build_command: string;
+  run_command: string;
+  spring_profile: string;
+  jvm_args: string;
+  env_vars: string;
+  port: number;
+  jdwp_port: number;
+  sort_order: number;
+  created_at: string;
+}
+
+export interface LocalServiceInput {
+  id?: number;
+  name: string;
+  group_name: string;
+  work_dir: string;
+  module_path: string;
+  run_mode: LocalRunMode;
+  build_command: string;
+  run_command: string;
+  spring_profile: string;
+  jvm_args: string;
+  env_vars: string;
+  port: number;
+  jdwp_port: number;
+  sort_order: number;
+}
+
+export interface ScannedMavenModule {
+  name: string;
+  module_path: string;
+  is_bootable: boolean;
+  detected_port: number;
+  reason: string;
+}
+
+export interface LocalLogLine {
+  ts: string;
+  text: string;
+  level: "info" | "stdout" | "stderr" | "warn" | "error" | "ok";
+}
+
+export type LocalServiceStatus =
+  | "stopped"
+  | "building"
+  | "starting"
+  | "running"
+  | "stopping"
+  | "error";
+
+export interface LocalServiceState {
+  service_id: number;
+  status: LocalServiceStatus;
+  pid: number | null;
+  detected_port: number | null;
+  started_at: number | null;
+  exit_code: number | null;
+  port_conflict: boolean;
+  message: string | null;
+}
+
+export type LocalRunEvent =
+  | { type: "state"; state: LocalServiceState }
+  | { type: "log"; service_id: number; line: LocalLogLine }
+  | { type: "log_batch"; service_id: number; lines: LocalLogLine[] }
+  | { type: "cleared"; service_id: number };

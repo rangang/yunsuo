@@ -5,6 +5,7 @@ mod builder;
 mod commands;
 mod model;
 mod pipeline;
+mod runner;
 mod scripts;
 mod ssh;
 mod store;
@@ -36,6 +37,7 @@ fn main() {
             app.manage(commands::AppState {
                 db: Arc::new(Mutex::new(conn)),
                 deploy: Arc::new(Mutex::new(None)),
+                runner: Arc::new(runner::ServiceManager::new()),
                 log_dir,
             });
             app.manage(QuitFlag(Arc::new(AtomicBool::new(false))));
@@ -56,6 +58,7 @@ fn main() {
                         }
                     }
                     "quit" => {
+                        app.state::<commands::AppState>().runner.stop_all(None);
                         app.state::<QuitFlag>().0.store(true, Ordering::Relaxed);
                         app.exit(0);
                     }
@@ -91,6 +94,8 @@ fn main() {
                 if !force_quit && to_tray {
                     api.prevent_close();
                     let _ = window.hide();
+                } else {
+                    app.state::<commands::AppState>().runner.stop_all(None);
                 }
             }
         })
@@ -117,7 +122,26 @@ fn main() {
             commands::rollback,
             commands::list_history,
             commands::get_history_log,
+            commands::list_local_services,
+            commands::save_local_service,
+            commands::batch_save_local_services,
+            commands::delete_local_service,
+            commands::scan_maven_modules,
+            commands::list_local_states,
+            commands::get_local_logs,
+            commands::clear_local_logs,
+            commands::start_local_service,
+            commands::stop_local_service,
+            commands::stop_all_local_services,
+            commands::kill_local_port,
+            commands::open_local_url,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running DeployPilot");
+        .build(tauri::generate_context!())
+        .expect("error while building DeployPilot")
+        .run(|app, event| {
+            // 兜底：无论 Windows 关闭还是 macOS Cmd+Q / Dock 退出，均回收所有本地服务进程树
+            if let tauri::RunEvent::Exit = event {
+                app.state::<commands::AppState>().runner.stop_all(None);
+            }
+        });
 }

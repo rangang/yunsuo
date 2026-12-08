@@ -1,0 +1,717 @@
+<script setup lang="ts">
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { api } from "@/ipc";
+import type { LocalLogLine, LocalService } from "@/ipc/types";
+import { useLocalRunStore } from "@/stores/localRun";
+import { useDialogs } from "@/stores/dialogs";
+import LocalServiceModal from "@/components/LocalServiceModal.vue";
+import ScanMavenModal from "@/components/ScanMavenModal.vue";
+
+const store = useLocalRunStore();
+const dialogs = useDialogs();
+
+const svcFilter = ref("");
+const logSearch = ref("");
+const levelFilter = ref<"all" | "warn" | "error">("all");
+const autoScroll = ref(true);
+const collapsedGroups = ref<Record<string, boolean>>({});
+const termRef = ref<HTMLElement | null>(null);
+const copyHint = ref("");
+const nowMs = ref(Date.now());
+let timer: ReturnType<typeof setInterval> | null = null;
+let scrollRaf = 0;
+
+const showServiceModal = ref(false);
+const editingService = ref<LocalService | null>(null);
+const showScanModal = ref(false);
+
+onMounted(() => {
+  store.ensureInit();
+  timer = setInterval(() => {
+    // 仅在有运行中服务时刷新耗时显示，空闲状态零重渲染开销
+    if (store.runningCount > 0) {
+      nowMs.value = Date.now();
+    }
+  }, 1000);
+});
+
+onUnmounted(() => {
+  if (timer) clearInterval(timer);
+  if (scrollRaf) cancelAnimationFrame(scrollRaf);
+});
+
+const selectedService = computed(
+  () => store.services.find((s) => s.id === store.selectedId) ?? null,
+);
+
+const selectedState = computed(() =>
+  selectedService.value ? store.getState(selectedService.value.id) : null,
+);
+
+const activePort = computed(() => {
+  if (!selectedService.value || !selectedState.value) return 0;
+  return selectedState.value.detected_port || selectedService.value.port || 0;
+});
+
+const rawLogs = computed<LocalLogLine[]>(() =>
+  selectedService.value ? (store.logs[selectedService.value.id] ?? []) : [],
+);
+
+const filteredLogs = computed(() => {
+  const kw = logSearch.value.trim().toLowerCase();
+  return rawLogs.value.filter((line) => {
+    if (levelFilter.value === "error" && line.level !== "error") return false;
+    if (levelFilter.value === "warn" && line.level !== "warn" && line.level !== "error") return false;
+    if (kw && !line.text.toLowerCase().includes(kw)) return false;
+    return true;
+  });
+});
+
+interface ServiceGroup {
+  name: string;
+  items: LocalService[];
+  runningCount: number;
+}
+
+const groupedServices = computed<ServiceGroup[]>(() => {
+  const kw = svcFilter.value.trim().toLowerCase();
+  const map = new Map<string, LocalService[]>();
+  for (const s of store.services) {
+    if (kw) {
+      const st = store.getState(s.id);
+      const portStr = String(st.detected_port || s.port || "");
+      const matched =
+        s.name.toLowerCase().includes(kw) ||
+        s.group_name.toLowerCase().includes(kw) ||
+        s.module_path.toLowerCase().includes(kw) ||
+        portStr.includes(kw);
+      if (!matched) continue;
+    }
+    const g = s.group_name.trim() || "未分组服务";
+    const list = map.get(g) ?? [];
+    list.push(s);
+    map.set(g, list);
+  }
+  return Array.from(map.entries()).map(([name, items]) => ({
+    name,
+    items,
+    runningCount: items.filter((i) => store.getState(i.id).status === "running").length,
+  }));
+});
+
+watch(
+  () => [filteredLogs.value.length, store.selectedId],
+  () => {
+    if (!autoScroll.value || scrollRaf) return;
+    scrollRaf = requestAnimationFrame(async () => {
+      scrollRaf = 0;
+      await nextTick();
+      if (termRef.value && autoScroll.value) {
+        termRef.value.scrollTop = termRef.value.scrollHeight;
+      }
+    });
+  },
+);
+
+function onTermScroll() {
+  const el = termRef.value;
+  if (!el) return;
+  const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 36;
+  autoScroll.value = nearBottom;
+}
+
+function toggleGroup(name: string) {
+  collapsedGroups.value[name] = !collapsedGroups.value[name];
+}
+
+function formatDuration(startedAt: number | null): string {
+  if (!startedAt) return "";
+  const sec = Math.max(0, Math.floor((nowMs.value - startedAt) / 1000));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+function statusLabel(status: string): string {
+  const map: Record<string, string> = {
+    running: "运行中",
+    building: "编译中",
+    starting: "启动中",
+    stopping: "停止中",
+    error: "异常退出",
+    stopped: "已停止",
+  };
+  return map[status] ?? status;
+}
+
+function statusTagClass(status: string): string {
+  if (status === "running") return "green";
+  if (status === "building" || status === "starting" || status === "stopping") return "blue";
+  if (status === "error") return "red";
+  return "gray";
+}
+
+function modeLabel(mode: string): string {
+  if (mode === "maven") return "Maven 快启";
+  if (mode === "jar") return "JAR 运行";
+  return "自定义命令";
+}
+
+function isRunningLike(id: number): boolean {
+  const st = store.getState(id).status;
+  return st === "running" || st === "starting" || st === "building";
+}
+
+function openAddModal() {
+  editingService.value = null;
+  showServiceModal.value = true;
+}
+
+function openEditModal(svc: LocalService) {
+  editingService.value = svc;
+  showServiceModal.value = true;
+}
+
+async function handleStart(id: number, withBuild = false) {
+  try {
+    await store.startService(id, withBuild);
+  } catch (e) {
+    await dialogs.alert(String(e), "启动失败");
+  }
+}
+
+async function handleStop(id: number) {
+  await store.stopService(id);
+}
+
+async function handleStartAll() {
+  const ids = store.services.map((s) => s.id);
+  if (ids.length === 0) return;
+  try {
+    await store.startBatch(ids, false);
+  } catch (e) {
+    await dialogs.alert(String(e), "批量启动失败");
+  }
+}
+
+async function handleStartGroup(group: ServiceGroup) {
+  try {
+    await store.startBatch(
+      group.items.map((i) => i.id),
+      false,
+    );
+  } catch (e) {
+    await dialogs.alert(String(e), "分组启动失败");
+  }
+}
+
+async function handleStopGroup(group: ServiceGroup) {
+  await store.stopBatch(group.items.map((i) => i.id));
+}
+
+async function handleKillPort() {
+  const port = activePort.value;
+  if (!port) return;
+  const ok = await dialogs.confirm(
+    `确定结束占用本机端口 ${port} 的进程？`,
+    { title: "释放端口", danger: true },
+  );
+  if (!ok) return;
+  try {
+    const n = await api.killLocalPort(port, selectedService.value?.id ?? null);
+    await dialogs.alert(
+      n > 0 ? `已结束 ${n} 个占用端口 ${port} 的进程，现在可以重新启动服务。` : `未发现监听端口 ${port} 的进程。`,
+      "端口释放",
+    );
+  } catch (e) {
+    await dialogs.alert(String(e), "释放端口失败");
+  }
+}
+
+function scrollToBottom() {
+  autoScroll.value = true;
+  if (termRef.value) {
+    termRef.value.scrollTop = termRef.value.scrollHeight;
+  }
+}
+
+async function openPortInBrowser() {
+  if (!activePort.value) return;
+  try {
+    await api.openLocalUrl(`http://localhost:${activePort.value}`);
+  } catch (e) {
+    await dialogs.alert(String(e), "打开浏览器失败");
+  }
+}
+
+/** 一键提取最近报错上下文，跳过 Maven 收尾提示，优先定位 Spring Boot 真实根因堆栈 */
+async function copyErrorForAi() {
+  const svc = selectedService.value;
+  if (!svc) return;
+  const lines = rawLogs.value;
+  if (lines.length === 0) {
+    copyHint.value = "暂无日志";
+    setTimeout(() => (copyHint.value = ""), 1800);
+    return;
+  }
+  const isMavenNoise = (text: string) =>
+    text.startsWith("✖ 服务异常退出") ||
+    text.includes("To see the full stack trace") ||
+    text.includes("Re-run Maven using") ||
+    text.includes("For more information about the errors") ||
+    text.includes("[Help 1]") ||
+    text.includes("MojoExecutionException") ||
+    text.includes("Failed to execute goal org.springframework.boot:spring-boot-maven-plugin") ||
+    text.trim() === "[ERROR]";
+
+  // 优先找 Spring Boot 启动失败核心标识或真正的业务 ERROR 行（从后往前找）
+  let anchorIdx = -1;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const t = lines[i].text;
+    if (
+      t.includes("APPLICATION FAILED TO START") ||
+      t.includes("Caused by:") ||
+      t.includes("Exception:")
+    ) {
+      anchorIdx = i;
+      break;
+    }
+  }
+  if (anchorIdx < 0) {
+    for (let i = lines.length - 1; i >= 0; i--) {
+      if (lines[i].level === "error" && !isMavenNoise(lines[i].text)) {
+        anchorIdx = i;
+        break;
+      }
+    }
+  }
+  const slice =
+    anchorIdx >= 0
+      ? lines.slice(Math.max(0, anchorIdx - 20), Math.min(lines.length, anchorIdx + 80))
+      : lines.slice(-100);
+  const header = [
+    `服务: ${svc.name}`,
+    `工作目录: ${svc.work_dir}`,
+    svc.module_path ? `模块: ${svc.module_path}` : "",
+    svc.spring_profile ? `Profile: ${svc.spring_profile}` : "",
+    "--- 日志片段 ---",
+  ]
+    .filter(Boolean)
+    .join("\n");
+  const body = slice.map((l) => `[${l.ts}] ${l.text}`).join("\n");
+  try {
+    await navigator.clipboard.writeText(`${header}\n${body}`);
+    copyHint.value = anchorIdx >= 0 ? "已复制报错堆栈 ✓" : "已复制最近日志 ✓";
+  } catch {
+    copyHint.value = "复制失败";
+  }
+  setTimeout(() => (copyHint.value = ""), 2200);
+}
+</script>
+
+<template>
+  <div class="local-main">
+    <!-- 顶部全局工具栏 -->
+    <div class="local-topbar">
+      <span class="title">本地运行</span>
+      <div class="summary">
+        <span><i class="st-dot running"></i>运行中 <b>{{ store.runningCount }}</b></span>
+        <span v-if="store.startingCount > 0"><i class="st-dot starting"></i>启动中 <b style="color: var(--blue)">{{ store.startingCount }}</b></span>
+        <span v-if="store.errorCount > 0"><i class="st-dot error"></i>异常 <b style="color: var(--red)">{{ store.errorCount }}</b></span>
+        <span>共 {{ store.services.length }} 个服务</span>
+      </div>
+      <div class="top-actions">
+        <button class="btn ghost sm" @click="showScanModal = true">扫描 Maven 多模块</button>
+        <button class="btn ghost sm" @click="openAddModal">＋ 添加服务</button>
+        <button class="btn success sm" :disabled="store.services.length === 0" @click="handleStartAll">▶ 全部启动</button>
+        <button class="btn danger-ghost sm" :disabled="store.activeCount === 0" @click="store.stopAll()">■ 全部停止</button>
+      </div>
+    </div>
+
+    <!-- 主体左右分栏 -->
+    <div class="local-body">
+      <!-- 左侧分组服务树 -->
+      <div class="svc-pane">
+        <div class="svc-search">
+          <input v-model="svcFilter" class="svc-search-input" placeholder="筛选服务名、分组或端口..." />
+        </div>
+
+        <div class="svc-list">
+          <div v-if="store.services.length === 0" class="svc-empty">
+            暂无本地服务，可点击上方按钮导入或添加
+          </div>
+
+          <div v-for="group in groupedServices" :key="group.name" class="svc-group">
+            <div class="svc-group-head" @click="toggleGroup(group.name)">
+              <span class="g-arrow">{{ collapsedGroups[group.name] ? "▸" : "▾" }}</span>
+              <span class="g-name">{{ group.name }}</span>
+              <span class="g-count">{{ group.runningCount }}/{{ group.items.length }}</span>
+              <div v-if="groupedServices.length > 1" class="g-ops" @click.stop>
+                <button class="icon-btn green" title="启动整组" @click="handleStartGroup(group)">▶</button>
+                <button class="icon-btn red" title="停止整组" @click="handleStopGroup(group)">■</button>
+              </div>
+            </div>
+
+            <template v-if="!collapsedGroups[group.name]">
+              <div
+                v-for="svc in group.items"
+                :key="svc.id"
+                class="svc-item"
+                :class="{
+                  active: store.selectedId === svc.id,
+                  stopped: store.getState(svc.id).status === 'stopped',
+                }"
+                @click="store.selectService(svc.id)"
+              >
+                <span class="st-dot" :class="store.getState(svc.id).status"></span>
+                <div class="svc-info">
+                  <div class="svc-name-row">
+                    <span class="svc-name">{{ svc.name }}</span>
+                    <span
+                      v-if="store.getState(svc.id).detected_port || svc.port"
+                      class="svc-port"
+                      :class="{
+                        err: store.getState(svc.id).port_conflict,
+                        muted: store.getState(svc.id).status === 'stopped' && !store.getState(svc.id).port_conflict,
+                      }"
+                    >
+                      :{{ store.getState(svc.id).detected_port || svc.port }}{{ store.getState(svc.id).port_conflict ? " 占用" : "" }}
+                    </span>
+                  </div>
+                  <div class="svc-sub">
+                    <template v-if="store.getState(svc.id).status === 'running'">
+                      <span v-if="svc.spring_profile">{{ svc.spring_profile }}</span>
+                      <span v-if="svc.spring_profile">·</span>
+                      <span>运行 {{ formatDuration(store.getState(svc.id).started_at) }}</span>
+                    </template>
+                    <template v-else-if="store.getState(svc.id).status === 'building' || store.getState(svc.id).status === 'starting'">
+                      <span style="color: var(--blue)">{{ store.getState(svc.id).message || "启动中..." }}</span>
+                    </template>
+                    <template v-else-if="store.getState(svc.id).status === 'error'">
+                      <span style="color: var(--red)">{{ store.getState(svc.id).message || "异常退出" }}</span>
+                    </template>
+                    <template v-else>
+                      <span>已停止</span>
+                      <span v-if="svc.spring_profile">· {{ svc.spring_profile }}</span>
+                    </template>
+                  </div>
+                </div>
+              </div>
+            </template>
+          </div>
+        </div>
+      </div>
+
+      <!-- 右侧日志控制台 -->
+      <div class="console-pane">
+        <template v-if="selectedService && selectedState">
+          <div class="svc-header-card">
+            <div class="svc-header-top">
+              <span class="st-dot" :class="selectedState.status" style="width: 10px; height: 10px"></span>
+              <span class="h-name">{{ selectedService.name }}</span>
+              <span class="tag" :class="statusTagClass(selectedState.status)">{{ statusLabel(selectedState.status) }}</span>
+              <span class="tag blue">{{ modeLabel(selectedService.run_mode) }}</span>
+              <span v-if="selectedService.jdwp_port > 0" class="tag purple">JDWP :{{ selectedService.jdwp_port }}</span>
+
+              <div class="h-btns">
+                <button
+                  v-if="selectedState.port_conflict && activePort > 0"
+                  class="btn danger-ghost sm"
+                  @click="handleKillPort"
+                >释放端口 :{{ activePort }}</button>
+                <button
+                  v-if="selectedService.build_command"
+                  class="btn primary sm"
+                  @click="handleStart(selectedService.id, true)"
+                >{{ isRunningLike(selectedService.id) ? "↻ 编译并重启" : "↻ 编译并启动" }}</button>
+                <button
+                  v-if="!isRunningLike(selectedService.id)"
+                  class="btn success sm"
+                  @click="handleStart(selectedService.id, false)"
+                >▶ 启动</button>
+                <template v-else>
+                  <button class="btn ghost sm" @click="handleStart(selectedService.id, false)">仅重启</button>
+                  <button class="btn danger-ghost sm" @click="handleStop(selectedService.id)">■ 停止</button>
+                </template>
+                <button class="btn ghost sm" @click="openEditModal(selectedService)">配置</button>
+              </div>
+            </div>
+
+            <div class="svc-header-meta">
+              <span v-if="activePort > 0" class="mi">
+                端口
+                <b class="mono port-link" @click="openPortInBrowser">localhost:{{ activePort }} ↗</b>
+              </span>
+              <span v-if="activePort > 0 && selectedState.pid" class="m-sep"></span>
+              <span v-if="selectedState.pid" class="mi">PID <b class="mono">{{ selectedState.pid }}</b></span>
+              <template v-if="selectedService.spring_profile">
+                <span class="m-sep"></span>
+                <span class="mi">Profile <b class="mono">{{ selectedService.spring_profile }}</b></span>
+              </template>
+              <template v-if="selectedService.module_path">
+                <span class="m-sep"></span>
+                <span class="mi">模块 <b class="mono">{{ selectedService.module_path }}</b></span>
+              </template>
+              <template v-if="selectedService.jvm_args">
+                <span class="m-sep"></span>
+                <span class="mi">JVM <b class="mono">{{ selectedService.jvm_args }}</b></span>
+              </template>
+              <span class="mi dir" :title="selectedService.work_dir">
+                目录 <span class="mono" style="color: var(--faint)">{{ selectedService.work_dir }}</span>
+              </span>
+            </div>
+          </div>
+
+          <div class="terminal-wrap">
+            <div class="log-toolbar">
+              <div class="log-search-wrap">
+                <input v-model="logSearch" class="log-search" placeholder="搜索日志关键词..." />
+                <button v-if="logSearch" class="log-search-clear" title="清空搜索" @click="logSearch = ''">×</button>
+              </div>
+              <div class="seg-group">
+                <button class="seg-item" :class="{ active: levelFilter === 'all' }" @click="levelFilter = 'all'">全部</button>
+                <button class="seg-item" :class="{ active: levelFilter === 'warn' }" @click="levelFilter = 'warn'">WARN+</button>
+                <button class="seg-item" :class="{ active: levelFilter === 'error' }" @click="levelFilter = 'error'">ERROR</button>
+              </div>
+              <div class="right-tools">
+                <button class="tool-pill ai" @click="copyErrorForAi">
+                  {{ copyHint || "✦ 复制报错给 AI" }}
+                </button>
+                <button
+                  class="tool-pill"
+                  :class="{ active: autoScroll }"
+                  @click="autoScroll ? (autoScroll = false) : scrollToBottom()"
+                >
+                  {{ autoScroll ? "自动滚底 ✓" : "↓ 回到底部" }}
+                </button>
+                <button class="tool-pill" @click="store.clearLogs(selectedService.id)">清空</button>
+              </div>
+            </div>
+
+            <div ref="termRef" class="term-body" @scroll="onTermScroll">
+              <div v-if="filteredLogs.length === 0" class="term-empty">
+                {{ rawLogs.length === 0 ? "暂无日志，点击右上角「启动」或「编译并重启」开始运行服务" : "没有匹配当前筛选条件的日志" }}
+              </div>
+              <div
+                v-for="(line, idx) in filteredLogs"
+                :key="idx"
+                class="ln"
+                :class="`lv-${line.level}`"
+              >
+                <span class="ln-ts">[{{ line.ts }}]</span>
+                <span class="ln-text">{{ line.text }}</span>
+              </div>
+            </div>
+
+            <div class="term-foot">
+              <span>已缓冲 {{ rawLogs.length }} / 5,000 行</span>
+              <span v-if="logSearch || levelFilter !== 'all'">当前显示 {{ filteredLogs.length }} 行</span>
+              <span style="margin-left: auto" :style="{ color: isRunningLike(selectedService.id) ? 'var(--green)' : 'var(--faint)' }">
+                {{ isRunningLike(selectedService.id) ? "● 进程存活 · 退出云梭时将自动回收" : "○ 服务未运行" }}
+              </span>
+            </div>
+          </div>
+        </template>
+
+        <div v-else class="console-empty">
+          <div class="ce-title">把 IDEA 的本地后端启动搬进云梭</div>
+          <div class="ce-desc">点击右上角「扫描 Maven 多模块」或「＋ 添加服务」，即可开始管理多微服务本地启动与实时日志。</div>
+        </div>
+      </div>
+    </div>
+
+    <LocalServiceModal
+      v-if="showServiceModal"
+      :service="editingService"
+      @close="showServiceModal = false"
+      @saved="store.refresh()"
+      @deleted="store.refresh()"
+    />
+    <ScanMavenModal
+      v-if="showScanModal"
+      @close="showScanModal = false"
+      @imported="store.refresh()"
+    />
+  </div>
+</template>
+
+<style scoped>
+.local-main { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+.local-topbar {
+  height: 54px; flex: none; display: flex; align-items: center; gap: 10px;
+  padding: 0 20px; border-bottom: 1px solid var(--border); background: var(--panel);
+}
+.local-topbar .title { font-size: 16px; font-weight: 700; }
+.local-topbar .summary {
+  display: flex; align-items: center; gap: 12px; margin-left: 8px;
+  font-size: 12.5px; color: var(--muted);
+}
+.local-topbar .summary span { display: inline-flex; align-items: center; gap: 5px; }
+.local-topbar .summary b { color: var(--text); }
+.top-actions { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+
+.local-body { flex: 1; min-height: 0; display: flex; }
+
+/* 左侧服务树 */
+.svc-pane {
+  width: 288px; flex: none; background: var(--bg);
+  border-right: 1px solid var(--border); display: flex; flex-direction: column; overflow: hidden;
+}
+.svc-search { padding: 10px 12px; border-bottom: 1px solid var(--border); }
+.svc-search-input {
+  width: 100%; padding: 6px 10px; border-radius: 7px; font-size: 12.5px;
+  background: var(--elev); border: 1px solid var(--border-light); color: var(--text);
+  outline: none; font-family: inherit;
+}
+.svc-search-input:focus { border-color: var(--blue-deep); }
+.svc-list { flex: 1; overflow-y: auto; padding: 8px 8px 14px; }
+.svc-empty { text-align: center; padding: 36px 12px; color: var(--faint); font-size: 12.8px; }
+
+.svc-group { margin-bottom: 10px; }
+.svc-group-head {
+  display: flex; align-items: center; gap: 6px; padding: 6px 8px;
+  font-size: 11.5px; font-weight: 700; color: var(--muted); cursor: pointer; border-radius: 6px;
+}
+.svc-group-head:hover { background: var(--hover); }
+.g-arrow { width: 10px; font-size: 11px; color: var(--faint); }
+.g-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.g-count { font-weight: 500; color: var(--faint); font-size: 11px; }
+.g-ops { margin-left: auto; display: flex; gap: 4px; }
+
+.icon-btn {
+  width: 22px; height: 22px; border-radius: 5px; border: 1px solid transparent;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: transparent; color: var(--muted); font-size: 11px; cursor: pointer;
+}
+.icon-btn:hover { filter: brightness(1.2); }
+.icon-btn.green { color: var(--green); background: var(--green-dim); }
+.icon-btn.red { color: var(--red); background: var(--red-dim); }
+
+.svc-item {
+  display: flex; align-items: center; gap: 9px; padding: 8px 10px;
+  border-radius: 8px; margin-bottom: 3px; border: 1px solid transparent; cursor: pointer;
+}
+.svc-item:hover { background: var(--hover); }
+.svc-item.active { background: rgba(31, 111, 235, 0.16); border-color: rgba(88, 166, 255, 0.32); }
+
+.st-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; flex: none; }
+.st-dot.running { background: var(--green); box-shadow: 0 0 0 3px rgba(63, 185, 80, 0.2); }
+.st-dot.building, .st-dot.starting, .st-dot.stopping {
+  background: var(--blue); box-shadow: 0 0 0 3px rgba(88, 166, 255, 0.25);
+}
+.st-dot.error { background: var(--red); box-shadow: 0 0 0 3px rgba(248, 81, 73, 0.2); }
+.st-dot.stopped { background: var(--faint); }
+
+.svc-info { flex: 1; min-width: 0; }
+.svc-name-row { display: flex; align-items: center; gap: 6px; }
+.svc-name {
+  font-size: 13px; font-weight: 600; color: var(--text);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.svc-item.stopped .svc-name { color: var(--muted); font-weight: 500; }
+.svc-sub { font-size: 11px; color: var(--faint); margin-top: 2px; display: flex; align-items: center; gap: 6px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.svc-port {
+  font-family: var(--mono); font-size: 11px; padding: 1px 5px; border-radius: 4px;
+  background: var(--elev); color: var(--blue); border: 1px solid var(--border); flex: none;
+}
+.svc-port.muted { color: var(--faint); }
+.svc-port.err { color: var(--red); border-color: rgba(248, 81, 73, 0.35); background: var(--red-dim); }
+
+/* 右侧控制台 */
+.console-pane {
+  flex: 1; min-width: 0; display: flex; flex-direction: column;
+  padding: 16px 20px 18px; gap: 12px; overflow: hidden;
+}
+.svc-header-card {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+  padding: 13px 16px; display: flex; flex-direction: column; gap: 10px; flex: none;
+}
+.svc-header-top { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+.h-name { font-size: 16.5px; font-weight: 700; }
+.h-btns { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+.svc-header-meta {
+  display: flex; align-items: center; gap: 12px; font-size: 12px; color: var(--muted);
+  padding-top: 8px; border-top: 1px solid var(--border); white-space: nowrap; overflow: hidden;
+}
+.mi { display: inline-flex; align-items: center; gap: 5px; flex: none; }
+.mi b { color: var(--text); font-weight: 600; }
+.mi.dir { flex: 1; min-width: 0; justify-content: flex-end; overflow: hidden; }
+.mi.dir .mono { overflow: hidden; text-overflow: ellipsis; }
+.m-sep { width: 1px; height: 12px; background: var(--border-light); flex: none; }
+.port-link { color: var(--blue) !important; cursor: pointer; }
+.port-link:hover { text-decoration: underline; }
+
+.terminal-wrap {
+  flex: 1; min-height: 0; background: var(--term); border: 1px solid var(--border);
+  border-radius: 10px; display: flex; flex-direction: column; overflow: hidden;
+}
+.log-toolbar {
+  display: flex; align-items: center; gap: 8px; padding: 8px 12px;
+  border-bottom: 1px solid var(--border); background: var(--panel); flex: none;
+}
+.log-search-wrap { position: relative; display: flex; align-items: center; }
+.log-search {
+  width: 210px; padding: 4px 24px 4px 9px; border-radius: 6px; font-size: 12px;
+  background: var(--elev); border: 1px solid var(--border-light); color: var(--text);
+  outline: none; font-family: inherit;
+}
+.log-search:focus { border-color: var(--blue-deep); }
+.log-search-clear {
+  position: absolute; right: 5px; background: transparent; border: none;
+  color: var(--faint); font-size: 14px; line-height: 1; cursor: pointer; padding: 0 3px;
+}
+.log-search-clear:hover { color: var(--text); }
+.seg-group {
+  display: inline-flex; background: var(--elev); border: 1px solid var(--border);
+  border-radius: 6px; padding: 2px;
+}
+.seg-item {
+  padding: 2px 9px; border-radius: 4px; color: var(--muted); font-size: 11.5px;
+  background: transparent; border: none; cursor: pointer; font-family: inherit;
+}
+.seg-item.active { background: var(--hover); color: var(--text); font-weight: 600; }
+.right-tools { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+.tool-pill {
+  display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px; border-radius: 6px;
+  background: var(--elev); border: 1px solid var(--border); color: var(--muted);
+  font-size: 11.5px; cursor: pointer; font-family: inherit;
+}
+.tool-pill:hover { filter: brightness(1.15); }
+.tool-pill.active { color: var(--blue); border-color: rgba(88, 166, 255, 0.35); background: rgba(88, 166, 255, 0.1); }
+.tool-pill.ai { color: #d2a8ff; border-color: rgba(188, 140, 255, 0.35); background: rgba(188, 140, 255, 0.1); }
+
+.term-body {
+  flex: 1; overflow-y: auto; padding: 10px 14px;
+  font-family: var(--mono); font-size: 12px; line-height: 1.72; color: #c9d1d9;
+  user-select: text;
+}
+.term-empty { color: var(--faint); font-family: "Segoe UI", "Microsoft YaHei", sans-serif; padding: 20px 4px; }
+.ln {
+  white-space: pre-wrap; word-break: break-all; padding: 0 4px; border-radius: 3px;
+  content-visibility: auto; contain-intrinsic-size: auto 21px;
+}
+.ln-ts { color: #6e7681; margin-right: 8px; user-select: none; }
+.ln.lv-info .ln-text { color: #58a6ff; }
+.ln.lv-ok .ln-text { color: #3fb950; font-weight: 600; }
+.ln.lv-warn { background: rgba(210, 153, 34, 0.08); }
+.ln.lv-warn .ln-text { color: #d29922; }
+.ln.lv-error { background: rgba(248, 81, 73, 0.1); }
+.ln.lv-error .ln-text { color: #f85149; }
+.ln.lv-stderr .ln-text { color: #ffa657; }
+
+.term-foot {
+  height: 28px; flex: none; display: flex; align-items: center; gap: 14px;
+  padding: 0 14px; border-top: 1px solid var(--border); background: var(--panel);
+  font-size: 11.5px; color: var(--faint);
+}
+
+.console-empty {
+  flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  text-align: center; color: var(--muted);
+}
+.ce-title { font-size: 18px; font-weight: 700; color: var(--text); margin-bottom: 8px; }
+.ce-desc { font-size: 13px; max-width: 440px; line-height: 1.6; }
+</style>
