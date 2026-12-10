@@ -42,6 +42,8 @@ struct ServiceRuntime {
     logs: VecDeque<LocalLogLine>,
     /// 递增代次：防止旧进程退出回调覆盖新一次启动的状态
     generation: u64,
+    /// 上次启动时的 Git HEAD 指纹（分支 + commit），用于检测切分支/拉取代码后自动清理 target
+    last_git_head: Option<String>,
 }
 
 impl ServiceRuntime {
@@ -55,12 +57,14 @@ impl ServiceRuntime {
                 started_at: None,
                 exit_code: None,
                 port_conflict: false,
+                stale_target: false,
                 message: None,
             },
             cancel: Arc::new(AtomicBool::new(false)),
             child_pid: Arc::new(Mutex::new(None)),
             logs: VecDeque::with_capacity(256),
             generation: 0,
+            last_git_head: None,
         }
     }
 }
@@ -172,12 +176,13 @@ impl ServiceManager {
         }
     }
 
-    /// 启动或编译并重启本地服务
+    /// 启动或编译并重启本地服务（支持显式清理 target 目录）
     pub fn start_service(
         &self,
         app: AppHandle,
         service: LocalService,
         with_build: bool,
+        clean_target: bool,
         maven_setting: String,
     ) -> Result<(), String> {
         let dir = PathBuf::from(service.work_dir.trim());
@@ -186,18 +191,20 @@ impl ServiceManager {
         }
 
         // 先停止可能存在的旧实例，并清空上次运行的旧日志
-        let old_pid = {
+        let (old_pid, prev_git_head) = {
             let mut map = self.inner.lock().unwrap();
             let rt = map
                 .entry(service.id)
                 .or_insert_with(|| ServiceRuntime::new(service.id));
             rt.cancel.store(true, Ordering::Relaxed);
             let old_pid = rt.child_pid.lock().unwrap().take();
+            let prev_git_head = rt.last_git_head.clone();
             rt.generation += 1;
             rt.cancel = Arc::new(AtomicBool::new(false));
             rt.child_pid = Arc::new(Mutex::new(None));
             rt.logs.clear();
             rt.state.port_conflict = false;
+            rt.state.stale_target = false;
             rt.state.exit_code = None;
             rt.state.detected_port = None;
             rt.state.pid = None;
@@ -212,7 +219,7 @@ impl ServiceManager {
             } else {
                 "正在启动服务...".into()
             });
-            old_pid
+            (old_pid, prev_git_head)
         };
 
         let (generation, cancel, child_pid, init_state) = {
@@ -269,6 +276,83 @@ impl ServiceManager {
             }
 
             let env_pairs = parse_env_vars(&service.env_vars);
+
+            // 步骤 0：Maven 编译产物清理（显式清理 / Git 变更自动清理 / 孤儿资源清理）
+            if service.run_mode.trim() == "maven" {
+                let current_git_head = read_git_head_fingerprint(&dir);
+                if let Some(ref head) = current_git_head {
+                    let mut map = inner.lock().unwrap();
+                    if let Some(rt) = map.get_mut(&service.id) {
+                        if rt.generation == generation {
+                            rt.last_git_head = Some(head.clone());
+                        }
+                    }
+                }
+                let git_changed = match (&prev_git_head, &current_git_head) {
+                    (Some(prev), Some(curr)) => prev != curr,
+                    _ => false,
+                };
+                if clean_target || git_changed {
+                    let reason = if clean_target {
+                        "已手动清理旧编译产物目录"
+                    } else {
+                        "检测到 Git 分支/提交变更，已自动清理旧编译产物目录"
+                    };
+                    match clean_module_target(&dir, &service.module_path) {
+                        Ok(Some(removed)) => {
+                            push_log(
+                                &inner,
+                                &app,
+                                service.id,
+                                generation,
+                                format!("▶ {reason}: {}", removed.display()),
+                                "info",
+                            );
+                        }
+                        Ok(None) => {
+                            if clean_target {
+                                push_log(
+                                    &inner,
+                                    &app,
+                                    service.id,
+                                    generation,
+                                    "▶ target 目录不存在，跳过清理".into(),
+                                    "info",
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            push_log(
+                                &inner,
+                                &app,
+                                service.id,
+                                generation,
+                                format!("⚠ 清理 target 目录失败（将继续启动）: {e}"),
+                                "warn",
+                            );
+                        }
+                    }
+                } else {
+                    // 同分支增量启动时，毫秒级清理 target/classes 中已从源码删除的孤儿资源文件（如 Mapper.xml）
+                    let removed = cleanup_orphan_target_resources(&dir, &service.module_path);
+                    if !removed.is_empty() {
+                        let sample = removed.iter().take(3).cloned().collect::<Vec<_>>().join("、");
+                        let suffix = if removed.len() > 3 {
+                            format!(" 等 {} 个文件", removed.len())
+                        } else {
+                            String::new()
+                        };
+                        push_log(
+                            &inner,
+                            &app,
+                            service.id,
+                            generation,
+                            format!("▶ 已自动清理旧资源残留: {sample}{suffix}"),
+                            "info",
+                        );
+                    }
+                }
+            }
 
             // 步骤 1：可选前置编译（适用于 Maven 多模块改了 common 依赖）
             if with_build && !service.build_command.trim().is_empty() {
@@ -515,10 +599,12 @@ impl ServiceManager {
                             format!("✖ 服务异常退出（退出码 {code}）"),
                             "error",
                         );
-                        let (short_msg, hint) = diag_flags
-                            .lock()
-                            .unwrap()
-                            .summarize(code, has_build_cmd, configured_port);
+                        let (short_msg, hint, is_stale_target) = {
+                            let diag = diag_flags.lock().unwrap();
+                            let stale = service.run_mode.trim() == "maven" && diag.is_stale_target();
+                            let (m, h) = diag.summarize(code, has_build_cmd, configured_port, stale);
+                            (m, h, stale)
+                        };
                         if let Some(h) = hint {
                             push_log(&inner, &app, service.id, generation, format!("💡 诊断提示：{h}"), "warn");
                         }
@@ -527,6 +613,7 @@ impl ServiceManager {
                             s.pid = None;
                             s.started_at = None;
                             s.exit_code = Some(code);
+                            s.stale_target = is_stale_target;
                             s.message = Some(short_msg);
                         });
                     }
@@ -1009,6 +1096,9 @@ struct FailureHints {
     conn_refused: bool,
     app_failed: bool,
     compile_error: bool,
+    saw_mapper_xml_error: bool,
+    saw_class_not_found: bool,
+    saw_target_classes_path: bool,
 }
 
 impl FailureHints {
@@ -1036,9 +1126,36 @@ impl FailureHints {
         if line.contains("COMPILATION ERROR") {
             self.compile_error = true;
         }
+        if line.contains("Error parsing Mapper XML")
+            || line.contains("Could not resolve type alias")
+        {
+            self.saw_mapper_xml_error = true;
+        }
+        if line.contains("ClassNotFoundException")
+            || line.contains("NoClassDefFoundError")
+            || line.contains("NoSuchMethodError")
+            || line.contains("IncompatibleClassChangeError")
+        {
+            self.saw_class_not_found = true;
+        }
+        if line.contains("target\\classes") || line.contains("target/classes") {
+            self.saw_target_classes_path = true;
+        }
     }
 
-    fn summarize(&self, code: i32, has_build_cmd: bool, port: u16) -> (String, Option<String>) {
+    fn is_stale_target(&self) -> bool {
+        (self.saw_mapper_xml_error && self.saw_class_not_found)
+            || (self.saw_target_classes_path
+                && (self.saw_mapper_xml_error || self.saw_class_not_found))
+    }
+
+    fn summarize(
+        &self,
+        code: i32,
+        has_build_cmd: bool,
+        port: u16,
+        stale_target: bool,
+    ) -> (String, Option<String>) {
         if self.missing_dep {
             let action = if has_build_cmd {
                 "请点击右上角「↻ 编译并重启」先编译安装依赖模块（-am）再启动"
@@ -1057,6 +1174,12 @@ impl FailureHints {
                 "目标端口已被占用，请先结束占用进程或在配置中填写端口号以一键释放。".into()
             };
             return ("端口被占用".into(), Some(port_tip));
+        }
+        if stale_target {
+            return (
+                "疑似旧编译产物残留".into(),
+                Some("检测到 target 目录可能存在旧编译产物或已删除的 Mapper/类残留，请点击右上角「清理并重启」清理 target 后重新启动。".into()),
+            );
         }
         if self.compile_error {
             return (
@@ -1078,6 +1201,146 @@ impl FailureHints {
         }
         (format!("异常退出 (code {code})"), None)
     }
+}
+
+/// 定位 Maven 模块根目录；拒绝越界路径（如包含 `..`）防止误删工作目录外部文件
+fn resolve_module_dir(work_dir: &Path, module_path: &str) -> Result<PathBuf, String> {
+    let trimmed = module_path.trim().trim_matches(|c| c == '/' || c == '\\');
+    if trimmed.is_empty() {
+        return Ok(work_dir.to_path_buf());
+    }
+    let rel = Path::new(trimmed);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!("非法的模块路径: {module_path}"));
+    }
+    Ok(work_dir.join(rel))
+}
+
+/// 删除指定 Maven 模块的 target 目录，返回被删除的目录路径
+fn clean_module_target(work_dir: &Path, module_path: &str) -> Result<Option<PathBuf>, String> {
+    let mod_dir = resolve_module_dir(work_dir, module_path)?;
+    let target_dir = mod_dir.join("target");
+    if !target_dir.exists() {
+        return Ok(None);
+    }
+    std::fs::remove_dir_all(&target_dir)
+        .map_err(|e| format!("无法删除 {}: {e}", target_dir.display()))?;
+    Ok(Some(target_dir))
+}
+
+/// 扫描 target/classes 中已从源码删除的孤儿资源文件（如 Mapper.xml / yml / properties），
+/// 仅当 src/main/resources 与 src/main/java 中均不存在对应相对路径时才删除，避免误伤编译期产物
+fn cleanup_orphan_target_resources(work_dir: &Path, module_path: &str) -> Vec<String> {
+    let Ok(mod_dir) = resolve_module_dir(work_dir, module_path) else {
+        return Vec::new();
+    };
+    let classes_dir = mod_dir.join("target").join("classes");
+    if !classes_dir.is_dir() {
+        return Vec::new();
+    }
+    let res_dir = mod_dir.join("src").join("main").join("resources");
+    let java_dir = mod_dir.join("src").join("main").join("java");
+    if !res_dir.is_dir() && !java_dir.is_dir() {
+        return Vec::new();
+    }
+    let mut removed = Vec::new();
+    let mut stack = vec![classes_dir.clone()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(rel) = path.strip_prefix(&classes_dir) else {
+                continue;
+            };
+            // 跳过 META-INF 等编译器/插件自动生成目录
+            if rel
+                .components()
+                .next()
+                .and_then(|c| c.as_os_str().to_str())
+                .map(|s| s.eq_ignore_ascii_case("META-INF"))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if !matches!(ext.as_str(), "xml" | "yml" | "yaml" | "properties") {
+                continue;
+            }
+            if !res_dir.join(rel).exists() && !java_dir.join(rel).exists() {
+                if std::fs::remove_file(&path).is_ok() {
+                    removed.push(rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+    }
+    removed
+}
+
+/// 读取工作目录所属 Git 仓库的 HEAD 指纹（分支引用 + commit hash），纯文件读取不启动外部进程
+fn read_git_head_fingerprint(work_dir: &Path) -> Option<String> {
+    let mut cur = Some(work_dir);
+    let mut git_dir = None;
+    for _ in 0..4 {
+        let dir = cur?;
+        let candidate = dir.join(".git");
+        if candidate.is_dir() {
+            git_dir = Some(candidate);
+            break;
+        }
+        // 兼容 git worktree：.git 为文件，内容形如 `gitdir: <path>`
+        if candidate.is_file() {
+            if let Ok(content) = std::fs::read_to_string(&candidate) {
+                if let Some(rest) = content.trim().strip_prefix("gitdir:") {
+                    let p = PathBuf::from(rest.trim());
+                    let resolved = if p.is_absolute() { p } else { dir.join(p) };
+                    if resolved.is_dir() {
+                        git_dir = Some(resolved);
+                        break;
+                    }
+                }
+            }
+        }
+        cur = dir.parent();
+    }
+    let git_dir = git_dir?;
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let head = head.trim();
+    if let Some(ref_path) = head.strip_prefix("ref:") {
+        let ref_rel = ref_path.trim();
+        if let Ok(hash) = std::fs::read_to_string(git_dir.join(ref_rel)) {
+            return Some(format!("{ref_rel}:{}", hash.trim()));
+        }
+        // packed-refs 兜底
+        if let Ok(packed) = std::fs::read_to_string(git_dir.join("packed-refs")) {
+            for line in packed.lines() {
+                let l = line.trim();
+                if l.is_empty() || l.starts_with('#') || l.starts_with('^') {
+                    continue;
+                }
+                if let Some((hash, name)) = l.split_once(' ') {
+                    if name.trim() == ref_rel {
+                        return Some(format!("{ref_rel}:{}", hash.trim()));
+                    }
+                }
+            }
+        }
+        return Some(ref_rel.to_string());
+    }
+    Some(head.to_string())
 }
 
 /// 检测本机端口是否已被占用（同时探测 IPv4 127.0.0.1 与 IPv6 ::1，兼容 macOS 双栈绑定）
@@ -1403,8 +1666,58 @@ mod tests {
     fn failure_hints_detects_missing_dep() {
         let mut h = FailureHints::default();
         h.inspect("[ERROR] Failed to execute goal on project app-order: Could not resolve dependencies for project com.example:app-order:jar:1.0.0");
-        let (short, tip) = h.summarize(1, true, 8006);
+        let (short, tip) = h.summarize(1, true, 8006, false);
         assert_eq!(short, "缺少本地依赖模块");
         assert!(tip.unwrap().contains("编译并重启"));
+    }
+
+    #[test]
+    fn failure_hints_detects_stale_target_mapper_xml() {
+        let mut h = FailureHints::default();
+        h.inspect(
+            "Caused by: org.apache.ibatis.builder.BuilderException: Error parsing Mapper XML. The XML location is 'file [C:\\proj\\target\\classes\\mapper\\system\\ParentStudentMapper.xml]'. Cause: java.lang.ClassNotFoundException: Cannot find class: com.yjl.system.domain.dto.ParentStudentCandidateDTO",
+        );
+        assert!(h.is_stale_target());
+        let (short, tip) = h.summarize(1, false, 9201, true);
+        assert_eq!(short, "疑似旧编译产物残留");
+        assert!(tip.unwrap().contains("清理并重启"));
+    }
+
+    #[test]
+    fn resolve_module_dir_blocks_parent_traversal() {
+        let root = Path::new("C:\\repo");
+        assert!(resolve_module_dir(root, "../outside").is_err());
+        assert_eq!(
+            resolve_module_dir(root, "yjl-modules/yjl-system").unwrap(),
+            root.join("yjl-modules/yjl-system")
+        );
+    }
+
+    #[test]
+    fn cleanup_orphan_resources_removes_only_deleted() {
+        let base = std::env::temp_dir().join(format!(
+            "deploypilot_orphan_test_{}",
+            Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let mod_dir = base.join("mod-a");
+        let res_mapper = mod_dir.join("src/main/resources/mapper");
+        let tgt_mapper = mod_dir.join("target/classes/mapper");
+        let tgt_meta = mod_dir.join("target/classes/META-INF");
+        std::fs::create_dir_all(&res_mapper).unwrap();
+        std::fs::create_dir_all(&tgt_mapper).unwrap();
+        std::fs::create_dir_all(&tgt_meta).unwrap();
+
+        std::fs::write(res_mapper.join("KeepMapper.xml"), "<mapper/>").unwrap();
+        std::fs::write(tgt_mapper.join("KeepMapper.xml"), "<mapper/>").unwrap();
+        std::fs::write(tgt_mapper.join("StaleMapper.xml"), "<mapper/>").unwrap();
+        std::fs::write(tgt_meta.join("spring.properties"), "a=1").unwrap();
+
+        let removed = cleanup_orphan_target_resources(&base, "mod-a");
+        assert_eq!(removed, vec!["mapper/StaleMapper.xml"]);
+        assert!(tgt_mapper.join("KeepMapper.xml").exists());
+        assert!(!tgt_mapper.join("StaleMapper.xml").exists());
+        assert!(tgt_meta.join("spring.properties").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

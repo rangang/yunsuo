@@ -148,6 +148,16 @@ const mockApi = {
     mockProjects.push(p);
     return { ...p };
   },
+  async clone_project({ input }: { sourceId: number; input: ProjectInput; copyProfiles: boolean }): Promise<Project> {
+    await delay(80);
+    const p: Project = {
+      ...input,
+      id: ++mockSeq,
+      created_at: new Date().toISOString().slice(0, 19).replace("T", " "),
+    };
+    mockProjects.push(p);
+    return { ...p };
+  },
   async delete_project({ id }: { id: number }): Promise<void> {
     const i = mockProjects.findIndex((x) => x.id === id);
     if (i >= 0) mockProjects.splice(i, 1);
@@ -301,7 +311,15 @@ const mockApi = {
     mockLocalLogs.set(serviceId, []);
     mockLocalListeners.forEach((cb) => cb({ type: "cleared", service_id: serviceId }));
   },
-  async start_local_service({ id, withBuild }: { id: number; withBuild: boolean }): Promise<void> {
+  async start_local_service({
+    id,
+    withBuild,
+    cleanTarget = false,
+  }: {
+    id: number;
+    withBuild: boolean;
+    cleanTarget?: boolean;
+  }): Promise<void> {
     const svc = mockLocalServices.find((x) => x.id === id);
     if (!svc) return;
     const emit = (e: LocalRunEvent) => mockLocalListeners.forEach((cb) => cb(e));
@@ -317,7 +335,7 @@ const mockApi = {
     const setState = (patch: Partial<LocalServiceState>) => {
       const next: LocalServiceState = {
         service_id: id, status: "stopped", pid: null, detected_port: null,
-        started_at: null, exit_code: null, port_conflict: false, message: null,
+        started_at: null, exit_code: null, port_conflict: false, stale_target: false, message: null,
         ...(mockLocalStates.get(id) ?? {}),
         ...patch,
       };
@@ -325,6 +343,9 @@ const mockApi = {
       emit({ type: "state", state: next });
     };
     (async () => {
+      if (cleanTarget) {
+        log("▶ 已手动清理旧编译产物目录: target（mock）", "info");
+      }
       if (withBuild && svc.build_command) {
         setState({ status: "building", message: "正在执行前置编译..." });
         log(`▶ 执行前置编译: ${svc.build_command}`, "info");
@@ -341,7 +362,7 @@ const mockApi = {
   async stop_local_service({ id }: { id: number }): Promise<void> {
     const next: LocalServiceState = {
       service_id: id, status: "stopped", pid: null, detected_port: null,
-      started_at: null, exit_code: 0, port_conflict: false, message: "已停止",
+      started_at: null, exit_code: 0, port_conflict: false, stale_target: false, message: "已停止",
     };
     mockLocalStates.set(id, next);
     mockLocalListeners.forEach((cb) => cb({ type: "state", state: next }));
@@ -374,6 +395,8 @@ export const api = {
   testServerDraft: (input: ServerInput) => call<TestResult>("test_server_draft", { input }),
   listProjects: () => call<Project[]>("list_projects"),
   saveProject: (input: ProjectInput) => call<Project>("save_project", { input }),
+  cloneProject: (sourceId: number, input: ProjectInput, copyProfiles = true) =>
+    call<Project>("clone_project", { sourceId, input, copyProfiles }),
   deleteProject: (id: number) => call<void>("delete_project", { id }),
   detectProject: (path: string) => call<DetectResult>("detect_project", { path }),
   getProfile: (projectId: number, serverId: number, envName: string) =>
@@ -405,8 +428,8 @@ export const api = {
   listLocalStates: () => call<LocalServiceState[]>("list_local_states"),
   getLocalLogs: (serviceId: number) => call<LocalLogLine[]>("get_local_logs", { serviceId }),
   clearLocalLogs: (serviceId: number) => call<void>("clear_local_logs", { serviceId }),
-  startLocalService: (id: number, withBuild: boolean) =>
-    call<void>("start_local_service", { id, withBuild }),
+  startLocalService: (id: number, withBuild: boolean, cleanTarget = false) =>
+    call<void>("start_local_service", { id, withBuild, cleanTarget }),
   stopLocalService: (id: number) => call<void>("stop_local_service", { id }),
   stopAllLocalServices: () => call<void>("stop_all_local_services"),
   killLocalPort: (port: number, serviceId?: number | null) =>

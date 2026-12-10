@@ -207,5 +207,6 @@ pub struct LocalServiceState {
     pub started_at: Option<i64>,
     pub exit_code: Option<i32>,
     pub port_conflict: bool,
+    pub stale_target: bool,
     pub message: Option<String>,
 }

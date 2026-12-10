@@ -1,19 +1,22 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, ref, watch } from "vue";
 import { useAppStore } from "@/stores/app";
+import { useDeployStore, type StepState } from "@/stores/deploy";
 import { useDialogs } from "@/stores/dialogs";
-import { api, exportTextFile, onDeployEvent } from "@/ipc";
-import type { DeployEvent, DeployProfile } from "@/ipc/types";
+import { api, exportTextFile } from "@/ipc";
+import type { DeployProfile, Project } from "@/ipc/types";
 import ProjectModal from "@/components/ProjectModal.vue";
 import ProfileModal from "@/components/ProfileModal.vue";
 import ConfirmDeployModal from "@/components/ConfirmDeployModal.vue";
 
 const store = useAppStore();
+const deployStore = useDeployStore();
 const dialogs = useDialogs();
 const project = computed(() =>
   store.view.kind === "project" ? store.projects.find((p) => p.id === (store.view as { id: number }).id) : undefined
 );
 const editing = ref(false);
+const cloning = ref(false);
 const showProfile = ref(false);
 const showConfirm = ref(false);
 
@@ -24,6 +27,7 @@ const env = ref("default");
 const remoteDir = ref("");
 const profile = ref<DeployProfile | null>(null);
 const currentServer = computed(() => store.servers.find((s) => s.id === serverId.value) ?? null);
+let restoringTarget = false;
 
 async function loadProfile() {
   if (serverId.value && project.value) {
@@ -32,16 +36,53 @@ async function loadProfile() {
   }
 }
 
+async function initTarget() {
+  if (!project.value || store.servers.length === 0) return;
+  restoringTarget = true;
+  try {
+    const saved = store.getProjectTarget(project.value.id);
+    const validSavedServer = saved && store.servers.some((s) => s.id === saved.serverId);
+    const targetServerId = validSavedServer ? saved.serverId : store.servers[0].id;
+    const preferredEnv = validSavedServer ? saved.env : "default";
+
+    serverId.value = targetServerId;
+    const list = await api.listEnvironments(project.value.id, targetServerId);
+    envs.value = list.length ? list : ["default"];
+    env.value = envs.value.includes(preferredEnv) ? preferredEnv : envs.value[0];
+    store.setProjectTarget(project.value.id, targetServerId, env.value);
+    await loadProfile();
+  } finally {
+    restoringTarget = false;
+  }
+}
+
 watch(serverId, async (id) => {
+  if (restoringTarget) return;
   if (id && project.value) {
     const list = await api.listEnvironments(project.value.id, id);
     envs.value = list.length ? list : ["default"];
     if (!envs.value.includes(env.value)) env.value = envs.value[0];
+    store.setProjectTarget(project.value.id, id, env.value);
     await loadProfile();
   }
 });
 
-watch(env, () => loadProfile());
+watch(env, async (val) => {
+  if (restoringTarget) return;
+  if (serverId.value && project.value) {
+    store.setProjectTarget(project.value.id, serverId.value, val);
+  }
+  await loadProfile();
+});
+
+watch(
+  () => store.servers.length,
+  (len) => {
+    if (len > 0 && serverId.value === null) {
+      initTarget();
+    }
+  }
+);
 
 async function newEnv() {
   const name = (await dialogs.prompt("新环境名称（如：测试 / 预发 / 生产）", "", "新建环境"))?.trim();
@@ -68,18 +109,28 @@ function onProfileSaved(p: DeployProfile) {
   remoteDir.value = p.remote_dir;
 }
 
-/* ---------- 部署状态 ---------- */
-type StepState = { status: "pending" | "running" | "done" | "failed"; detail: string | null };
-const engineSteps = ref<Record<string, StepState>>({});
-const logs = ref<{ line: string; level: string }[]>([]);
-const progress = ref<{ uploaded: number; total: number; speed_bps: number } | null>(null);
-const result = ref<{ ok: boolean; cancelled: boolean; message: string; duration_ms: number } | null>(null);
-const running = ref(false);
-const mode = ref<"deploy" | "rollback">("deploy");
-const elapsed = ref(0);
-let timer: ReturnType<typeof setInterval> | null = null;
-let unlisten: (() => void) | null = null;
+/* ---------- 部署状态（由全局 deployStore 持久维护，切换项目不丢失） ---------- */
+const deployState = computed(() => deployStore.getState(project.value?.id ?? -1));
+const engineSteps = computed(() => deployState.value.engineSteps);
+const logs = computed(() => deployState.value.logs);
+const progress = computed(() => deployState.value.progress);
+const result = computed(() => deployState.value.result);
+const running = computed(() => deployState.value.running);
+const mode = computed(() => deployState.value.mode);
+const elapsed = computed(() => deployState.value.elapsed);
 const termRef = ref<HTMLElement | null>(null);
+
+function scrollTermToBottom() {
+  nextTick(() => {
+    if (termRef.value) termRef.value.scrollTop = termRef.value.scrollHeight;
+  });
+}
+
+watch(
+  () => deployState.value.logVersion,
+  () => scrollTermToBottom(),
+  { flush: "post" }
+);
 
 function mergeSteps(...names: string[]): StepState {
   const list = names.map((n) => engineSteps.value[n]).filter(Boolean) as StepState[];
@@ -107,52 +158,6 @@ function fmtElapsed(ms: number): string {
   return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
 }
 
-function pushLog(line: string, level: string) {
-  logs.value.push({ line, level });
-  if (logs.value.length > 2000) logs.value.splice(0, logs.value.length - 2000);
-  nextTick(() => {
-    if (termRef.value) termRef.value.scrollTop = termRef.value.scrollHeight;
-  });
-}
-
-function handleEvent(e: DeployEvent) {
-  if (!project.value || e.project_id !== project.value.id) return;
-  switch (e.type) {
-    case "step":
-      engineSteps.value[e.step] = { status: e.status, detail: e.detail };
-      break;
-    case "log":
-      pushLog(e.line, e.level);
-      break;
-    case "progress":
-      progress.value = { uploaded: e.uploaded, total: e.total, speed_bps: e.speed_bps };
-      break;
-    case "finished":
-      running.value = false;
-      if (timer) { clearInterval(timer); timer = null; }
-      result.value = e;
-      store.refresh();
-      break;
-  }
-}
-
-function resetRun(m: "deploy" | "rollback") {
-  mode.value = m;
-  engineSteps.value = {};
-  logs.value = [];
-  progress.value = null;
-  result.value = null;
-  elapsed.value = 0;
-  running.value = true;
-  timer = setInterval(() => { elapsed.value += 1000; }, 1000);
-}
-
-function failLocal(e: unknown) {
-  running.value = false;
-  if (timer) { clearInterval(timer); timer = null; }
-  result.value = { ok: false, cancelled: false, message: String(e), duration_ms: 0 };
-}
-
 function start() {
   if (!project.value || !serverId.value || !remoteDir.value.trim()) return;
   if (profile.value?.is_prod) {
@@ -165,11 +170,11 @@ function start() {
 async function doStart() {
   showConfirm.value = false;
   if (!project.value || !serverId.value) return;
-  resetRun("deploy");
+  deployStore.startRun(project.value.id, "deploy");
   try {
     await api.startDeploy(project.value.id, serverId.value, env.value, remoteDir.value.trim());
   } catch (e) {
-    failLocal(e);
+    deployStore.failLocal(project.value.id, e);
   }
 }
 
@@ -177,16 +182,17 @@ async function rollbackLatest() {
   if (!project.value || !serverId.value) return;
   const ok = await dialogs.confirm("确定回滚到上一版本？\n将恢复最近一次备份并重启服务。", { title: "回滚确认", danger: true });
   if (!ok) return;
-  resetRun("rollback");
+  deployStore.startRun(project.value.id, "rollback");
   try {
     await api.rollback(project.value.id, serverId.value, env.value, null);
   } catch (e) {
-    failLocal(e);
+    deployStore.failLocal(project.value.id, e);
   }
 }
 
 async function cancel() {
-  try { await api.cancelDeploy(); } catch (e) { pushLog(String(e), "error"); }
+  if (!project.value) return;
+  try { await api.cancelDeploy(); } catch (e) { deployStore.pushLog(project.value.id, String(e), "error"); }
 }
 
 async function remove() {
@@ -196,21 +202,29 @@ async function remove() {
     danger: true,
   });
   if (!ok) return;
-  await api.deleteProject(project.value.id);
+  const id = project.value.id;
+  await api.deleteProject(id);
+  deployStore.clearState(id);
+  store.removeProjectTarget(id);
   await store.refresh();
 }
 
-onMounted(async () => {
-  unlisten = await onDeployEvent(handleEvent);
-  if (store.servers.length) serverId.value = store.servers[0].id;
-  if (store.rollbackPending) {
-    store.rollbackPending = false;
-    resetRun("rollback");
+async function onProjectCloned(created?: Project) {
+  if (created && serverId.value) {
+    store.setProjectTarget(created.id, serverId.value, env.value);
   }
-});
-onBeforeUnmount(() => {
-  unlisten?.();
-  if (timer) clearInterval(timer);
+  await store.refresh();
+  if (created) {
+    store.openProject(created.id);
+  }
+}
+
+onMounted(async () => {
+  await deployStore.ensureInit();
+  await initTarget();
+  if (logs.value.length > 0) {
+    scrollTermToBottom();
+  }
 });
 </script>
 
@@ -233,6 +247,7 @@ onBeforeUnmount(() => {
       <div class="head-right">
         <button class="btn ghost sm" :disabled="running || !serverId" @click="showProfile = true">部署配置</button>
         <button class="btn ghost sm" :disabled="running" @click="editing = true">编辑项目</button>
+        <button class="btn ghost sm" :disabled="running" @click="cloning = true">克隆</button>
         <button class="btn danger-ghost sm" :disabled="running" @click="remove">删除</button>
       </div>
     </div>
@@ -323,6 +338,7 @@ onBeforeUnmount(() => {
     </div>
 
     <ProjectModal v-if="editing" :project="project" @close="editing = false" @saved="store.refresh()" />
+    <ProjectModal v-if="cloning" :project="null" :clone-from="project" @close="cloning = false" @saved="onProjectCloned" />
     <ProfileModal
       v-if="showProfile && serverId"
       :project="project"

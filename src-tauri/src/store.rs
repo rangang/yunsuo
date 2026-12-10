@@ -266,9 +266,43 @@ pub fn save_project(conn: &Connection, input: &ProjectInput) -> Result<Project, 
 }
 
 pub fn delete_project(conn: &Connection, id: i64) -> Result<(), String> {
+    conn.execute("DELETE FROM deploy_profile WHERE project_id=?1", params![id])
+        .map_err(|e| e.to_string())?;
     conn.execute("DELETE FROM project WHERE id=?1", params![id])
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// 克隆项目：创建新项目记录，并按需复制原项目的全部部署配置（deploy_profile）
+pub fn clone_project(
+    conn: &Connection,
+    source_id: i64,
+    input: &ProjectInput,
+    copy_profiles: bool,
+) -> Result<Project, String> {
+    // 校验源项目存在
+    let _ = get_project(conn, source_id)?;
+    let mut create_input = ProjectInput {
+        id: None,
+        name: input.name.clone(),
+        kind: input.kind.clone(),
+        local_path: input.local_path.clone(),
+        build_command: input.build_command.clone(),
+        artifact_path: input.artifact_path.clone(),
+        pre_build_command: input.pre_build_command.clone(),
+    };
+    create_input.id = None;
+    let created = save_project(conn, &create_input)?;
+    if copy_profiles {
+        conn.execute(
+            "INSERT INTO deploy_profile (project_id, server_id, env_name, remote_dir, site_dir, jar_name, restart_command, health_check_url, backup_keep, is_prod)
+             SELECT ?1, server_id, env_name, remote_dir, site_dir, jar_name, restart_command, health_check_url, backup_keep, is_prod
+             FROM deploy_profile WHERE project_id = ?2",
+            params![created.id, source_id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(created)
 }
 
 pub fn get_profile(conn: &Connection, project_id: i64, server_id: i64, env_name: &str) -> Result<Option<DeployProfile>, String> {

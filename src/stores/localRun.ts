@@ -19,6 +19,7 @@ export function defaultState(serviceId: number): LocalServiceState {
     started_at: null,
     exit_code: null,
     port_conflict: false,
+    stale_target: false,
     message: null,
   };
 }
@@ -27,6 +28,8 @@ export const useLocalRunStore = defineStore("localRun", () => {
   const services = ref<LocalService[]>([]);
   const states = ref<Record<number, LocalServiceState>>({});
   const logs = ref<Record<number, LocalLogLine[]>>({});
+  /** 每个服务的日志版本号：即使达到 5000 行上限被裁切，新日志仍会递增版本号以触发自动滚底 */
+  const logVersions = ref<Record<number, number>>({});
   const selectedId = ref<number | null>(null);
   const initialized = ref(false);
   let listening = false;
@@ -54,6 +57,10 @@ export const useLocalRunStore = defineStore("localRun", () => {
     return states.value[id] ?? defaultState(id);
   }
 
+  function bumpLogVersion(serviceId: number) {
+    logVersions.value[serviceId] = (logVersions.value[serviceId] ?? 0) + 1;
+  }
+
   function handleEvent(e: LocalRunEvent) {
     if (e.type === "state") {
       states.value[e.state.service_id] = e.state;
@@ -63,6 +70,7 @@ export const useLocalRunStore = defineStore("localRun", () => {
       if (list.length > MAX_FRONT_LOGS) {
         list.splice(0, list.length - MAX_FRONT_LOGS);
       }
+      bumpLogVersion(e.service_id);
     } else if (e.type === "log_batch") {
       if (e.lines.length === 0) return;
       const list = logs.value[e.service_id] ?? (logs.value[e.service_id] = []);
@@ -70,8 +78,10 @@ export const useLocalRunStore = defineStore("localRun", () => {
       if (list.length > MAX_FRONT_LOGS) {
         list.splice(0, list.length - MAX_FRONT_LOGS);
       }
+      bumpLogVersion(e.service_id);
     } else if (e.type === "cleared") {
       logs.value[e.service_id] = [];
+      bumpLogVersion(e.service_id);
     }
   }
 
@@ -109,6 +119,7 @@ export const useLocalRunStore = defineStore("localRun", () => {
       const buffered = await api.getLocalLogs(serviceId);
       if (buffered.length > 0) {
         logs.value[serviceId] = buffered;
+        bumpLogVersion(serviceId);
       }
     }
   }
@@ -118,9 +129,9 @@ export const useLocalRunStore = defineStore("localRun", () => {
     await loadLogsIfEmpty(id);
   }
 
-  async function startService(id: number, withBuild = false) {
+  async function startService(id: number, withBuild = false, cleanTarget = false) {
     selectedId.value = id;
-    await api.startLocalService(id, withBuild);
+    await api.startLocalService(id, withBuild, cleanTarget);
   }
 
   async function stopService(id: number) {
@@ -157,6 +168,7 @@ export const useLocalRunStore = defineStore("localRun", () => {
     services,
     states,
     logs,
+    logVersions,
     selectedId,
     initialized,
     runningCount,

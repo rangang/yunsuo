@@ -20,13 +20,16 @@ const copyHint = ref("");
 const nowMs = ref(Date.now());
 let timer: ReturnType<typeof setInterval> | null = null;
 let scrollRaf = 0;
+let lastScrollTop = 0;
+let programmaticScroll = false;
 
 const showServiceModal = ref(false);
 const editingService = ref<LocalService | null>(null);
 const showScanModal = ref(false);
 
-onMounted(() => {
-  store.ensureInit();
+onMounted(async () => {
+  await store.ensureInit();
+  scheduleScrollToBottom();
   timer = setInterval(() => {
     // 仅在有运行中服务时刷新耗时显示，空闲状态零重渲染开销
     if (store.runningCount > 0) {
@@ -99,25 +102,74 @@ const groupedServices = computed<ServiceGroup[]>(() => {
   }));
 });
 
+const currentLogVersion = computed(() =>
+  selectedService.value ? (store.logVersions[selectedService.value.id] ?? 0) : 0,
+);
+
+function scrollToBottomNow() {
+  const el = termRef.value;
+  if (!el) return;
+  programmaticScroll = true;
+  el.scrollTop = el.scrollHeight;
+  lastScrollTop = el.scrollTop;
+  // 下一帧做二次校准，避免刚渲染的行换行后尚未完全触底，并释放程序滚动标记
+  requestAnimationFrame(() => {
+    if (termRef.value && autoScroll.value) {
+      termRef.value.scrollTop = termRef.value.scrollHeight;
+      lastScrollTop = termRef.value.scrollTop;
+    }
+    programmaticScroll = false;
+  });
+}
+
+function scheduleScrollToBottom() {
+  if (!autoScroll.value) return;
+  if (scrollRaf) cancelAnimationFrame(scrollRaf);
+  scrollRaf = requestAnimationFrame(() => {
+    scrollRaf = 0;
+    if (autoScroll.value) {
+      scrollToBottomNow();
+    }
+  });
+}
+
+// 切换服务时恢复自动滚底并滚动到该服务最新日志位置
 watch(
-  () => [filteredLogs.value.length, store.selectedId],
+  () => store.selectedId,
   () => {
-    if (!autoScroll.value || scrollRaf) return;
-    scrollRaf = requestAnimationFrame(async () => {
-      scrollRaf = 0;
-      await nextTick();
-      if (termRef.value && autoScroll.value) {
-        termRef.value.scrollTop = termRef.value.scrollHeight;
-      }
-    });
+    autoScroll.value = true;
+    lastScrollTop = 0;
+    nextTick(() => scheduleScrollToBottom());
   },
+);
+
+// 监听日志版本号与筛选结果长度变化（flush: 'post' 确保 DOM 已更新完成再滚底）
+watch(
+  () => [currentLogVersion.value, filteredLogs.value.length],
+  () => {
+    if (autoScroll.value) {
+      scheduleScrollToBottom();
+    }
+  },
+  { flush: "post" },
 );
 
 function onTermScroll() {
   const el = termRef.value;
   if (!el) return;
-  const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 36;
-  autoScroll.value = nearBottom;
+  const currentTop = el.scrollTop;
+  if (programmaticScroll) {
+    lastScrollTop = currentTop;
+    return;
+  }
+  const distFromBottom = el.scrollHeight - currentTop - el.clientHeight;
+  if (distFromBottom < 36) {
+    autoScroll.value = true;
+  } else if (currentTop < lastScrollTop - 2) {
+    // 仅在用户主动向上滚动离开底部时才暂停自动滚底，避免新日志撑高容器误关闭自动滚底
+    autoScroll.value = false;
+  }
+  lastScrollTop = currentTop;
 }
 
 function toggleGroup(name: string) {
@@ -175,9 +227,9 @@ function openEditModal(svc: LocalService) {
   showServiceModal.value = true;
 }
 
-async function handleStart(id: number, withBuild = false) {
+async function handleStart(id: number, withBuild = false, cleanTarget = false) {
   try {
-    await store.startService(id, withBuild);
+    await store.startService(id, withBuild, cleanTarget);
   } catch (e) {
     await dialogs.alert(String(e), "启动失败");
   }
@@ -233,9 +285,7 @@ async function handleKillPort() {
 
 function scrollToBottom() {
   autoScroll.value = true;
-  if (termRef.value) {
-    termRef.value.scrollTop = termRef.value.scrollHeight;
-  }
+  scrollToBottomNow();
 }
 
 async function openPortInBrowser() {
@@ -423,6 +473,13 @@ async function copyErrorForAi() {
                   @click="handleKillPort"
                 >释放端口 :{{ activePort }}</button>
                 <button
+                  v-if="selectedService.run_mode === 'maven'"
+                  class="btn sm"
+                  :class="selectedState.stale_target ? 'warn-ghost' : 'ghost'"
+                  title="先删除该模块的 target 目录再重新编译启动，解决切分支/删文件导致的旧产物残留"
+                  @click="handleStart(selectedService.id, false, true)"
+                >{{ isRunningLike(selectedService.id) ? "清理并重启" : "清理并启动" }}</button>
+                <button
                   v-if="selectedService.build_command"
                   class="btn primary sm"
                   @click="handleStart(selectedService.id, true)"
@@ -463,6 +520,16 @@ async function copyErrorForAi() {
                 目录 <span class="mono" style="color: var(--faint)">{{ selectedService.work_dir }}</span>
               </span>
             </div>
+          </div>
+
+          <div v-if="selectedState.stale_target && selectedService.run_mode === 'maven'" class="stale-banner">
+            <span class="stale-text">
+              ⚠ 检测到 <code>target</code> 目录可能存在旧编译产物或已删除的 Mapper/类残留，建议清理后重新启动。
+            </span>
+            <button
+              class="btn warn-ghost sm"
+              @click="handleStart(selectedService.id, false, true)"
+            >清理 target 并重启</button>
           </div>
 
           <div class="terminal-wrap">
@@ -644,6 +711,22 @@ async function copyErrorForAi() {
 .port-link { color: var(--blue) !important; cursor: pointer; }
 .port-link:hover { text-decoration: underline; }
 
+.stale-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 8px 14px; border-radius: 8px; flex: none;
+  background: rgba(210, 153, 34, 0.12); border: 1px solid rgba(210, 153, 34, 0.35);
+  color: #e3b341; font-size: 12.5px;
+}
+.stale-text code {
+  font-family: var(--mono); background: rgba(210, 153, 34, 0.16);
+  padding: 1px 5px; border-radius: 4px; font-size: 12px;
+}
+.btn.warn-ghost {
+  background: rgba(210, 153, 34, 0.14); border: 1px solid rgba(210, 153, 34, 0.45);
+  color: #e3b341;
+}
+.btn.warn-ghost:hover { background: rgba(210, 153, 34, 0.24); }
+
 .terminal-wrap {
   flex: 1; min-height: 0; background: var(--term); border: 1px solid var(--border);
   border-radius: 10px; display: flex; flex-direction: column; overflow: hidden;
@@ -691,7 +774,6 @@ async function copyErrorForAi() {
 .term-empty { color: var(--faint); font-family: "Segoe UI", "Microsoft YaHei", sans-serif; padding: 20px 4px; }
 .ln {
   white-space: pre-wrap; word-break: break-all; padding: 0 4px; border-radius: 3px;
-  content-visibility: auto; contain-intrinsic-size: auto 21px;
 }
 .ln-ts { color: #6e7681; margin-right: 8px; user-select: none; }
 .ln.lv-info .ln-text { color: #58a6ff; }

@@ -1,19 +1,27 @@
 <script setup lang="ts">
-import { reactive, ref } from "vue";
+import { computed, reactive, ref } from "vue";
 import { api, pickDirectory } from "@/ipc";
 import type { Project, ProjectInput } from "@/ipc/types";
 
-const props = defineProps<{ project: Project | null }>();
-const emit = defineEmits<{ (e: "close"): void; (e: "saved"): void }>();
+const props = defineProps<{
+  project: Project | null;
+  /** 若传入则进入「克隆项目」模式，预填源项目配置并创建新项目 */
+  cloneFrom?: Project | null;
+}>();
+const emit = defineEmits<{ (e: "close"): void; (e: "saved", created?: Project): void }>();
+
+const isClone = computed(() => !!props.cloneFrom);
+const source = props.cloneFrom ?? props.project;
 
 const form = reactive({
-  name: props.project?.name ?? "",
-  type: (props.project?.type ?? "frontend") as "frontend" | "java",
-  local_path: props.project?.local_path ?? "",
-  build_command: props.project?.build_command ?? "npm run build",
-  artifact_path: props.project?.artifact_path ?? "dist",
-  pre_build_command: props.project?.pre_build_command ?? "",
+  name: props.cloneFrom ? `${props.cloneFrom.name}-copy` : (source?.name ?? ""),
+  type: (source?.type ?? "frontend") as "frontend" | "java",
+  local_path: source?.local_path ?? "",
+  build_command: source?.build_command ?? "npm run build",
+  artifact_path: source?.artifact_path ?? "dist",
+  pre_build_command: source?.pre_build_command ?? "",
 });
+const copyProfiles = ref(true);
 const saving = ref(false);
 const error = ref("");
 const detected = ref("");
@@ -57,7 +65,7 @@ async function save() {
   }
   saving.value = true;
   const input: ProjectInput = {
-    id: props.project?.id,
+    id: isClone.value ? undefined : props.project?.id,
     name: form.name.trim(),
     type: form.type,
     local_path: form.local_path.trim(),
@@ -66,8 +74,10 @@ async function save() {
     pre_build_command: form.pre_build_command.trim() || null,
   };
   try {
-    await api.saveProject(input);
-    emit("saved");
+    const saved = props.cloneFrom
+      ? await api.cloneProject(props.cloneFrom.id, input, copyProfiles.value)
+      : await api.saveProject(input);
+    emit("saved", saved);
     emit("close");
   } catch (e) {
     error.value = String(e);
@@ -80,7 +90,7 @@ async function save() {
 <template>
   <div class="overlay">
     <div class="modal">
-      <div class="m-title">{{ project ? "编辑项目" : "添加项目" }}</div>
+      <div class="m-title">{{ isClone ? "克隆项目" : project ? "编辑项目" : "添加项目" }}</div>
       <div class="form-grid">
         <div class="field full">
           <label>项目路径 <span class="req">*</span></label>
@@ -113,11 +123,20 @@ async function save() {
           <label>构建前钩子（可选）</label>
           <input v-model="form.pre_build_command" class="input mono" placeholder="如：git pull" />
         </div>
+        <div v-if="isClone" class="field full">
+          <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; font-weight: 500; color: var(--text)">
+            <input v-model="copyProfiles" type="checkbox" style="width: 15px; height: 15px; accent-color: var(--blue)" />
+            同时复制原项目的部署配置（目标服务器、环境、远程目录、重启命令等）
+          </label>
+          <div class="hint">创建后将自动切换到新项目，可按需微调模块路径、远程目录或 JAR 文件名</div>
+        </div>
       </div>
       <div v-if="error" class="m-error">{{ error }}</div>
       <div class="m-actions">
         <button class="btn ghost" @click="emit('close')">取消</button>
-        <button class="btn primary" :disabled="saving" @click="save">{{ saving ? "保存中…" : "保存" }}</button>
+        <button class="btn primary" :disabled="saving" @click="save">
+          {{ saving ? "保存中…" : isClone ? "创建克隆" : "保存" }}
+        </button>
       </div>
     </div>
   </div>

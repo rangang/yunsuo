@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
 import { useAppStore } from "@/stores/app";
+import { useDeployStore } from "@/stores/deploy";
 import { useLocalRunStore } from "@/stores/localRun";
 import Sidebar from "@/components/Sidebar.vue";
 import LocalRunView from "@/views/LocalRunView.vue";
@@ -12,11 +13,13 @@ import ProjectModal from "@/components/ProjectModal.vue";
 import AppDialogs from "@/components/AppDialogs.vue";
 
 const store = useAppStore();
+const deployStore = useDeployStore();
 const localRun = useLocalRunStore();
 const showProjectModal = ref(false);
 
 onMounted(() => {
   store.refresh();
+  deployStore.ensureInit();
   localRun.ensureInit();
 });
 </script>

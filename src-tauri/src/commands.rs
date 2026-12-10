@@ -105,6 +105,17 @@ pub fn save_project(state: State<AppState>, input: ProjectInput) -> Result<Proje
 }
 
 #[tauri::command]
+pub fn clone_project(
+    state: State<AppState>,
+    source_id: i64,
+    input: ProjectInput,
+    copy_profiles: bool,
+) -> Result<Project, String> {
+    let db = state.db.lock().unwrap();
+    store::clone_project(&db, source_id, &input, copy_profiles)
+}
+
+#[tauri::command]
 pub fn delete_project(state: State<AppState>, id: i64) -> Result<(), String> {
     let db = state.db.lock().unwrap();
     store::delete_project(&db, id)
@@ -436,6 +447,7 @@ pub async fn start_local_service(
     app: AppHandle,
     id: i64,
     with_build: bool,
+    clean_target: Option<bool>,
 ) -> Result<(), String> {
     let (service, maven_setting) = {
         let db = state.db.lock().unwrap();
@@ -443,7 +455,13 @@ pub async fn start_local_service(
         let mvn = store::get_setting(&db, "maven_path", "");
         (s, mvn)
     };
-    state.runner.start_service(app, service, with_build, maven_setting)
+    state.runner.start_service(
+        app,
+        service,
+        with_build,
+        clean_target.unwrap_or(false),
+        maven_setting,
+    )
 }
 
 #[tauri::command]

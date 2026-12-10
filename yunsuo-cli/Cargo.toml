@@ -1,6 +1,6 @@
 [package]
 name = "yunsuo-cli"
-version = "0.2.1"
+version = "0.2.2"
 description = "云梭（YunSuo）CLI & MCP Server"
 edition = "2021"
 

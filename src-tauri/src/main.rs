@@ -98,6 +98,7 @@ fn main() {
             commands::test_server_draft,
             commands::list_projects,
             commands::save_project,
+            commands::clone_project,
             commands::delete_project,
             commands::detect_project,
             commands::get_profile,

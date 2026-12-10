@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import { useAppStore } from "@/stores/app";
+import { useDeployStore } from "@/stores/deploy";
 import { useDialogs } from "@/stores/dialogs";
 import { api, exportTextFile } from "@/ipc";
 import type { HistoryRecord } from "@/ipc/types";
 
 const store = useAppStore();
+const deployStore = useDeployStore();
 const dialogs = useDialogs();
 const records = ref<HistoryRecord[]>([]);
 const filterProject = ref<number | null>(null);
@@ -56,12 +58,13 @@ async function rollbackTo(r: HistoryRecord) {
     { title: "回滚确认", danger: true }
   );
   if (!ok) return;
-  store.rollbackPending = true;
+  store.setProjectTarget(r.project_id, r.server_id, r.env_name);
+  deployStore.startRun(r.project_id, "rollback");
   store.openProject(r.project_id);
   try {
     await api.rollback(r.project_id, r.server_id, r.env_name, r.backup_ref);
   } catch (e) {
-    store.rollbackPending = false;
+    deployStore.failLocal(r.project_id, e);
     await dialogs.alert(String(e), "回滚失败");
   }
 }

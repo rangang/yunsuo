@@ -164,6 +164,7 @@ export interface LocalServiceState {
   started_at: number | null;
   exit_code: number | null;
   port_conflict: boolean;
+  stale_target: boolean;
   message: string | null;
 }
 
