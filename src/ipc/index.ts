@@ -42,7 +42,10 @@ type LocalRunListener = (e: LocalRunEvent) => void;
 const mockLocalListeners = new Set<LocalRunListener>();
 type RemoteLogListener = (e: RemoteLogEvent) => void;
 const mockRemoteLogListeners = new Set<RemoteLogListener>();
-const mockRemoteLogTimers = new Map<string, ReturnType<typeof setInterval>>();
+const mockRemoteLogTimers = new Map<
+  string,
+  { init: ReturnType<typeof setTimeout>; tick: ReturnType<typeof setInterval> }
+>();
 let mockRemoteLogSeq = 1;
 
 let mockLocalSeq = 3;
@@ -717,7 +720,8 @@ const mockApi = {
       throw new Error("宝塔 API 模式暂不支持长连接实时流，请使用快照刷新或自动轮询");
     }
     const streamId = `mock-rlog-${++mockRemoteLogSeq}`;
-    setTimeout(() => {
+    const init = setTimeout(() => {
+      if (!mockRemoteLogTimers.has(streamId)) return;
       mockRemoteLogListeners.forEach((cb) => cb({ type: "state", stream_id: streamId, status: "connected", message: null }));
       mockRemoteLogListeners.forEach((cb) =>
         cb({
@@ -731,7 +735,7 @@ const mockApi = {
       );
     }, 100);
     let tickCount = 0;
-    const timer = setInterval(() => {
+    const tick = setInterval(() => {
       tickCount += 1;
       const ts = new Date().toTimeString().slice(0, 8);
       const isErr = tickCount % 4 === 0;
@@ -750,13 +754,14 @@ const mockApi = {
         })
       );
     }, 1500);
-    mockRemoteLogTimers.set(streamId, timer);
+    mockRemoteLogTimers.set(streamId, { init, tick });
     return streamId;
   },
   async stop_remote_log_stream({ streamId }: { streamId: string }): Promise<void> {
-    const t = mockRemoteLogTimers.get(streamId);
-    if (t) {
-      clearInterval(t);
+    const entry = mockRemoteLogTimers.get(streamId);
+    if (entry) {
+      clearTimeout(entry.init);
+      clearInterval(entry.tick);
       mockRemoteLogTimers.delete(streamId);
     }
     mockRemoteLogListeners.forEach((cb) => cb({ type: "state", stream_id: streamId, status: "ended", message: null }));

@@ -7,10 +7,12 @@ import {
   type DiscoveredLogSource,
   type LogDiscoverRequest,
   type LogSource,
+  type RemoteLogEvent,
   type RemoteLogLine,
 } from "@/ipc/types";
 
 const MAX_LOG_LINES = 5000;
+const MAX_PENDING_EVENTS = 128;
 
 const props = defineProps<{
   serverId: number;
@@ -21,11 +23,11 @@ const props = defineProps<{
   initialSource?: LogSource | null;
   savedDefaultSpec?: string;
   canSaveDefault?: boolean;
+  saveDefault?: (logSpec: string) => Promise<boolean>;
 }>();
 
 const emit = defineEmits<{
   (e: "close"): void;
-  (e: "save-default", logSpec: string): void;
 }>();
 
 const isBt = computed(() => props.serverType === "bt");
@@ -36,6 +38,7 @@ const candidates = ref<DiscoveredLogSource[]>([]);
 const currentSource = ref<LogSource | null>(null);
 const selectedSpec = ref("");
 const manualSpec = ref("");
+const savingDefault = ref(false);
 const defaultSavedNotice = ref(false);
 
 /* ---------- 日志内容与过滤 ---------- */
@@ -61,10 +64,15 @@ const btRefreshSec = ref(0);
 const termRef = ref<HTMLElement | null>(null);
 
 let discoverSeq = 0;
+let openSeq = 0;
 let fetchSeq = 0;
 let streamSeq = 0;
 let fetchInFlight = false;
+let streamStartPending = false;
+const pendingStreamEvents = new Map<string, RemoteLogEvent[]>();
 let btTimer: ReturnType<typeof setInterval> | null = null;
+let defaultNoticeTimer: ReturnType<typeof setTimeout> | null = null;
+let copyNoticeTimer: ReturnType<typeof setTimeout> | null = null;
 let unlistenEvent: (() => void) | null = null;
 let disposed = false;
 let programmaticScroll = false;
@@ -175,8 +183,34 @@ function resetBtTimer() {
   }, btRefreshSec.value * 1000);
 }
 
+function applyStreamEvent(ev: RemoteLogEvent) {
+  if (disposed || !activeStreamId.value || ev.stream_id !== activeStreamId.value) return;
+  if (ev.type === "batch") {
+    lines.value.push(...ev.lines);
+    if (lines.value.length > MAX_LOG_LINES) {
+      lines.value.splice(0, lines.value.length - MAX_LOG_LINES);
+    }
+    scrollToBottom();
+  } else if (ev.type === "state") {
+    if (ev.status === "connected") {
+      streamState.value = "connected";
+    } else if (ev.status === "error") {
+      streamState.value = "error";
+      streaming.value = false;
+      activeStreamId.value = null;
+      if (ev.message) error.value = ev.message;
+    } else {
+      streamState.value = "ended";
+      streaming.value = false;
+      activeStreamId.value = null;
+    }
+  }
+}
+
 async function stopStream() {
   streamSeq += 1;
+  streamStartPending = false;
+  pendingStreamEvents.clear();
   streaming.value = false;
   streamState.value = "idle";
   const sid = activeStreamId.value;
@@ -195,18 +229,30 @@ async function startStream() {
   await stopStream();
   const seq = ++streamSeq;
   error.value = "";
-  lines.value = [];
   streaming.value = true;
   streamState.value = "connecting";
+  streamStartPending = true;
+  pendingStreamEvents.clear();
   try {
     const id = await api.startRemoteLogStream(props.serverId, currentSource.value, tailLines.value);
+    streamStartPending = false;
     if (disposed || seq !== streamSeq) {
+      pendingStreamEvents.clear();
       await api.stopRemoteLogStream(id).catch(() => {});
       return;
     }
+    // 建连成功后再清屏并回放握手窗口期内已到达的首批事件（含快速失败退出事件）
+    lines.value = [];
     activeStreamId.value = id;
     streamState.value = "connected";
+    const buffered = pendingStreamEvents.get(id) ?? [];
+    pendingStreamEvents.clear();
+    for (const ev of buffered) {
+      applyStreamEvent(ev);
+    }
   } catch (e) {
+    streamStartPending = false;
+    pendingStreamEvents.clear();
     if (disposed || seq !== streamSeq) return;
     streaming.value = false;
     streamState.value = "error";
@@ -259,16 +305,25 @@ async function loadSnapshot(silent = false) {
 }
 
 async function openSource(source: LogSource) {
+  const oSeq = ++openSeq;
   await stopStream();
+  if (disposed || oSeq !== openSeq) return;
   clearBtTimer();
   currentSource.value = source;
   const spec = formatLogSpec(source);
   selectedSpec.value = candidates.value.some((c) => formatLogSpec(c.source) === spec) ? spec : "";
   manualSpec.value = spec;
+  lines.value = [];
+  error.value = "";
   fileSizeBytes.value = null;
   modifiedAt.value = null;
   defaultSavedNotice.value = false;
+  if (defaultNoticeTimer) {
+    clearTimeout(defaultNoticeTimer);
+    defaultNoticeTimer = null;
+  }
   await loadSnapshot(false);
+  if (disposed || oSeq !== openSeq) return;
   resetBtTimer();
 }
 
@@ -279,6 +334,8 @@ async function discover(openFirstIfEmpty = false) {
     const list = await api.discoverRemoteLogs(props.serverId, props.discoverReq);
     if (disposed || seq !== discoverSeq) return;
     candidates.value = list;
+    // 拿到候选列表即解除下拉框锁定，不等首屏快照完成
+    discovering.value = false;
 
     if (openFirstIfEmpty && !currentSource.value) {
       if (props.initialSource) {
@@ -292,6 +349,7 @@ async function discover(openFirstIfEmpty = false) {
     }
   } catch (e) {
     if (disposed || seq !== discoverSeq) return;
+    discovering.value = false;
     if (!currentSource.value && props.initialSource) {
       await openSource(props.initialSource);
     } else if (!currentSource.value) {
@@ -314,19 +372,36 @@ function onSelectCandidate() {
 function onManualOpen() {
   const parsed = parseLogSpec(manualSpec.value);
   if (!parsed) {
-    error.value = "请输入以 / 开头的远程日志绝对路径，或 journalctl:<服务名> / docker:<容器名>";
+    error.value = "请输入合法的 / 绝对路径（不含 ..），或 journalctl:<服务名> / docker:<容器名>";
     return;
   }
   openSource(parsed);
 }
 
-function onSaveDefault() {
-  if (!currentSpec.value) return;
-  emit("save-default", currentSpec.value);
-  defaultSavedNotice.value = true;
-  setTimeout(() => {
-    defaultSavedNotice.value = false;
-  }, 2000);
+async function onSaveDefault() {
+  if (!currentSpec.value || !props.saveDefault || savingDefault.value) return;
+  savingDefault.value = true;
+  error.value = "";
+  try {
+    const ok = await props.saveDefault(currentSpec.value);
+    if (disposed) return;
+    if (ok) {
+      defaultSavedNotice.value = true;
+      if (defaultNoticeTimer) clearTimeout(defaultNoticeTimer);
+      defaultNoticeTimer = setTimeout(() => {
+        defaultSavedNotice.value = false;
+        defaultNoticeTimer = null;
+      }, 2200);
+    }
+  } catch (e) {
+    if (!disposed) {
+      error.value = `保存默认日志路径失败: ${String(e)}`;
+    }
+  } finally {
+    if (!disposed) {
+      savingDefault.value = false;
+    }
+  }
 }
 
 async function copyErrorForAi() {
@@ -345,15 +420,15 @@ async function copyErrorForAi() {
     let end = errIdx + 1;
     while (end < lines.value.length && end - errIdx < 80) {
       const t = lines.value[end].text;
+      const trimmed = t.trimStart();
       const isStack =
         lines.value[end].level === "error" ||
         t.startsWith("\t") ||
-        t.startsWith("    ") ||
-        t.startsWith("  at ") ||
-        t.startsWith("at ") ||
-        t.startsWith("Caused by:") ||
-        t.startsWith("... ") ||
-        t.startsWith("File \"");
+        t.startsWith("  ") ||
+        trimmed.startsWith("at ") ||
+        trimmed.startsWith("Caused by:") ||
+        trimmed.startsWith("... ") ||
+        trimmed.startsWith('File "');
       if (!isStack) break;
       end += 1;
     }
@@ -368,8 +443,10 @@ async function copyErrorForAi() {
   try {
     await navigator.clipboard.writeText(text);
     copyNotice.value = label;
-    setTimeout(() => {
+    if (copyNoticeTimer) clearTimeout(copyNoticeTimer);
+    copyNoticeTimer = setTimeout(() => {
       copyNotice.value = "";
+      copyNoticeTimer = null;
     }, 2200);
   } catch (e) {
     error.value = `复制失败: ${String(e)}`;
@@ -403,6 +480,10 @@ watch(btRefreshSec, () => {
   resetBtTimer();
 });
 
+watch(autoScroll, (val) => {
+  if (val) scrollToBottom();
+});
+
 watch(tailLines, () => {
   if (!currentSource.value) return;
   if (streaming.value) {
@@ -415,25 +496,17 @@ watch(tailLines, () => {
 onMounted(async () => {
   window.addEventListener("keydown", onKeydown);
   const unlisten = await onRemoteLogEvent((ev) => {
-    if (disposed || !activeStreamId.value || ev.stream_id !== activeStreamId.value) return;
-    if (ev.type === "batch") {
-      lines.value.push(...ev.lines);
-      if (lines.value.length > MAX_LOG_LINES) {
-        lines.value.splice(0, lines.value.length - MAX_LOG_LINES);
-      }
-      scrollToBottom();
-    } else if (ev.type === "state") {
-      if (ev.status === "connected") {
-        streamState.value = "connected";
-      } else if (ev.status === "error") {
-        streamState.value = "error";
-        streaming.value = false;
-        activeStreamId.value = null;
-        if (ev.message) error.value = ev.message;
-      } else {
-        streamState.value = "ended";
-        streaming.value = false;
-        activeStreamId.value = null;
+    if (disposed) return;
+    if (activeStreamId.value && ev.stream_id === activeStreamId.value) {
+      applyStreamEvent(ev);
+      return;
+    }
+    // 实时流握手返回 stream_id 前，先按 stream_id 暂存事件，防止首屏日志或快退报错丢失
+    if (streamStartPending && !activeStreamId.value) {
+      const arr = pendingStreamEvents.get(ev.stream_id) ?? [];
+      if (arr.length < MAX_PENDING_EVENTS) {
+        arr.push(ev);
+        pendingStreamEvents.set(ev.stream_id, arr);
       }
     }
   });
@@ -455,8 +528,13 @@ onMounted(async () => {
 onUnmounted(() => {
   disposed = true;
   discoverSeq += 1;
+  openSeq += 1;
   fetchSeq += 1;
+  streamStartPending = false;
+  pendingStreamEvents.clear();
   clearBtTimer();
+  if (defaultNoticeTimer) clearTimeout(defaultNoticeTimer);
+  if (copyNoticeTimer) clearTimeout(copyNoticeTimer);
   window.removeEventListener("keydown", onKeydown);
   if (unlistenEvent) {
     unlistenEvent();
@@ -528,11 +606,13 @@ onUnmounted(() => {
           {{ discovering ? "嗅探中…" : "重新嗅探" }}
         </button>
         <button
-          v-if="canShowSaveDefault"
-          class="btn primary sm"
+          v-if="canShowSaveDefault || defaultSavedNotice || savingDefault"
+          class="btn sm"
+          :class="defaultSavedNotice ? 'success' : 'primary'"
+          :disabled="savingDefault || defaultSavedNotice"
           @click="onSaveDefault"
         >
-          {{ defaultSavedNotice ? "已设为默认 ✓" : "设为默认" }}
+          {{ savingDefault ? "保存中…" : defaultSavedNotice ? "已设为默认 ✓" : "设为默认" }}
         </button>
       </div>
 

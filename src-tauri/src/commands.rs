@@ -50,15 +50,17 @@ pub async fn save_server(state: State<'_, AppState>, input: ServerInput) -> Resu
         let server = store::get_server(&db, id)?;
         Ok((id, server))
     };
-    // 即使在 update_server 后 vault 写入失败，只要改过旧服务器配置也主动驱逐缓存连接
+    // 即使在 update_server 后 vault 写入失败，只要改过旧服务器配置也主动驱逐缓存连接并停止活跃日志流
     match res {
         Ok((id, server)) => {
             state.ssh_pool.invalidate(id).await;
+            state.remote_logs.stop_by_server(id);
             Ok(server)
         }
         Err(e) => {
             if let Some(id) = existing_id {
                 state.ssh_pool.invalidate(id).await;
+                state.remote_logs.stop_by_server(id);
             }
             Err(e)
         }
@@ -73,6 +75,7 @@ pub async fn delete_server(state: State<'_, AppState>, id: i64) -> Result<(), St
         vault::delete_secret(id)?;
     }
     state.ssh_pool.invalidate(id).await;
+    state.remote_logs.stop_by_server(id);
     Ok(())
 }
 
@@ -714,11 +717,15 @@ pub async fn discover_remote_logs(
     server_id: i64,
     req: LogDiscoverRequest,
 ) -> Result<Vec<DiscoveredLogSource>, String> {
+    let script = remote_log::build_discover_script(&req);
+    // 既无进程 PID 又无有效业务目录（如纯 Systemd/Docker 入口）时跳过无意义的远端执行
+    if script.trim().is_empty() {
+        return Ok(remote_log::parse_discover_output("", &req));
+    }
     let (server, secret) = {
         let db = state.db.lock().unwrap();
         (store::get_server(&db, server_id)?, vault::get_secret(server_id)?)
     };
-    let script = remote_log::build_discover_script(&req);
     let (_code, output) = monitor::exec_on_server(
         &state.ssh_pool,
         &server,

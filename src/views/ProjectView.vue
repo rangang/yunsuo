@@ -235,18 +235,23 @@ function onProfileSaved(p: DeployProfile) {
   remoteDir.value = p.remote_dir;
 }
 
-async function onSaveProjectLogDefault(logSpec: string) {
-  if (!project.value || !serverId.value) return;
+async function onSaveProjectLogDefault(logSpec: string): Promise<boolean> {
+  if (!project.value || !serverId.value) return false;
   if (!profile.value) {
     await dialogs.alert(
       "当前环境尚未保存部署配置，请先点击「部署配置」保存远程目录后再设置默认日志路径。",
       "请先保存部署配置"
     );
-    return;
+    return false;
   }
   const saved = await api.saveProfile({ ...profile.value, log_path: logSpec });
   profile.value = saved;
+  return true;
 }
+
+watch([env, serverId], () => {
+  showRemoteLog.value = false;
+});
 
 /* ---------- 部署状态（由全局 deployStore 持久维护，切换项目不丢失） ---------- */
 const deployState = computed(() => deployStore.getState(project.value?.id ?? -1));
@@ -691,8 +696,8 @@ onUnmounted(() => {
       :initial-source="parseLogSpec(profile?.log_path)"
       :saved-default-spec="profile?.log_path ?? ''"
       :can-save-default="!!profile"
+      :save-default="onSaveProjectLogDefault"
       @close="showRemoteLog = false"
-      @save-default="onSaveProjectLogDefault"
     />
   </div>
 </template>

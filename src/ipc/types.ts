@@ -425,20 +425,37 @@ export type RemoteLogEvent =
   | { type: "batch"; stream_id: string; lines: RemoteLogLine[] }
   | { type: "state"; stream_id: string; status: "connected" | "ended" | "error" | string; message: string | null };
 
-/** 将 log_path 字符串解析为强类型 LogSource */
+function isSafeLogPath(path: string): boolean {
+  if (!path.startsWith("/") || path.length < 2 || path.length > 1024) return false;
+  if (/[\x00-\x1f\x7f]/.test(path)) return false;
+  if (path.split("/").some((seg) => seg === "..")) return false;
+  return true;
+}
+
+function isSafeSystemdUnit(unit: string): boolean {
+  if (!unit || unit.length > 128 || unit.startsWith("-")) return false;
+  return /^[A-Za-z0-9@._:-]+$/.test(unit);
+}
+
+function isSafeDockerId(id: string): boolean {
+  if (!id || id.length > 128 || id.startsWith("-")) return false;
+  return /^[A-Za-z0-9._:-]+$/.test(id);
+}
+
+/** 将 log_path 字符串解析为强类型 LogSource（与后端 remote_log.rs 白名单规则严格对齐） */
 export function parseLogSpec(spec: string | null | undefined): LogSource | null {
   const trimmed = (spec ?? "").trim();
   if (!trimmed) return null;
   if (trimmed.startsWith("journalctl:")) {
     const unit = trimmed.slice("journalctl:".length).trim();
-    if (!unit) return null;
+    if (!isSafeSystemdUnit(unit)) return null;
     return { kind: "systemd", unit: unit.endsWith(".service") ? unit : `${unit}.service` };
   }
   if (trimmed.startsWith("docker:")) {
     const id = trimmed.slice("docker:".length).trim();
-    return id ? { kind: "docker", container_id: id } : null;
+    return isSafeDockerId(id) ? { kind: "docker", container_id: id } : null;
   }
-  if (trimmed.startsWith("/")) {
+  if (isSafeLogPath(trimmed)) {
     return { kind: "file", path: trimmed };
   }
   return null;

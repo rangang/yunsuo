@@ -63,7 +63,7 @@ const logDrawer = ref<{
   initialSource: LogSource | null;
   savedDefaultSpec: string;
   canSaveDefault: boolean;
-  onSaveDefault?: (spec: string) => Promise<void>;
+  onSaveDefault?: (spec: string) => Promise<boolean>;
 } | null>(null);
 
 let refreshSeq = 0;
@@ -515,7 +515,7 @@ function openRemoteServiceLog(item: RemoteServiceStatus) {
         : null),
     savedDefaultSpec: svc.log_path,
     canSaveDefault: true,
-    onSaveDefault: async (spec: string) => {
+    onSaveDefault: async (spec: string): Promise<boolean> => {
       await api.saveRemoteService({
         id: svc.id,
         server_id: svc.server_id,
@@ -530,8 +530,11 @@ function openRemoteServiceLog(item: RemoteServiceStatus) {
         work_dir: svc.work_dir,
         sort_order: svc.sort_order,
       });
+      // 立即同步更新本地快照与抽屉默认态，避免宝塔刷新耗时期间重开抽屉仍带入旧路径
+      item.service.log_path = spec;
       if (logDrawer.value) logDrawer.value.savedDefaultSpec = spec;
       refresh(true);
+      return true;
     },
   };
 }
@@ -549,14 +552,17 @@ function openLinkedProjectLog(proj: LinkedProjectStatus) {
     initialSource: parseLogSpec(proj.log_path),
     savedDefaultSpec: proj.log_path,
     canSaveDefault: true,
-    onSaveDefault: async (spec: string) => {
-      if (!sid) return;
+    onSaveDefault: async (spec: string): Promise<boolean> => {
+      if (!sid) return false;
       const existing = await api.getProfile(proj.project_id, sid, proj.env_name);
-      if (existing) {
-        await api.saveProfile({ ...existing, log_path: spec });
-        if (logDrawer.value) logDrawer.value.savedDefaultSpec = spec;
-        refresh(true);
+      if (!existing) {
+        throw new Error("未找到对应的项目部署配置，无法写入默认日志路径");
       }
+      await api.saveProfile({ ...existing, log_path: spec });
+      proj.log_path = spec;
+      if (logDrawer.value) logDrawer.value.savedDefaultSpec = spec;
+      refresh(true);
+      return true;
     },
   };
 }
@@ -841,7 +847,7 @@ onUnmounted(() => {
                   <span>匹配：{{ item.service.match_type }}={{ item.service.match_value }}</span>
                   <span v-if="item.pids.length">PID {{ item.pids.join(",") }}</span>
                   <span v-if="item.status === 'running'">CPU {{ item.cpu_percent.toFixed(1) }}% · 内存 {{ fmtRssKb(item.rss_kb) }}</span>
-                  <span v-if="item.service.log_path" title="日志路径已保存，后续将在子模块 C 中支持直接查看">日志 {{ item.service.log_path }}</span>
+                  <span v-if="item.service.log_path" title="已配置运行日志路径，点击右侧「日志」即可直接查看">日志 {{ item.service.log_path }}</span>
                 </div>
               </div>
               <div class="svc-ops">
@@ -1254,8 +1260,8 @@ onUnmounted(() => {
         :initial-source="logDrawer.initialSource"
         :saved-default-spec="logDrawer.savedDefaultSpec"
         :can-save-default="logDrawer.canSaveDefault"
+        :save-default="logDrawer.onSaveDefault"
         @close="logDrawer = null"
-        @save-default="(spec) => logDrawer?.onSaveDefault?.(spec)"
       />
     </template>
   </div>

@@ -189,20 +189,63 @@ pub(crate) fn format_log_line(raw: &str, mask_secret: Option<&str>) -> RemoteLog
     RemoteLogLine { text, level }
 }
 
-/// 生成远程日志源自动嗅探只读脚本（扫描进程打开句柄 + 目标目录最新日志文件）
+fn is_too_broad_dir(dir: &str) -> bool {
+    let trimmed = dir.trim_end_matches('/');
+    matches!(
+        trimmed,
+        "" | "/var"
+            | "/usr"
+            | "/etc"
+            | "/home"
+            | "/root"
+            | "/opt"
+            | "/tmp"
+            | "/proc"
+            | "/sys"
+            | "/dev"
+            | "/bin"
+            | "/sbin"
+            | "/lib"
+            | "/lib64"
+            | "/run"
+            | "/srv"
+            | "/mnt"
+            | "/media"
+            | "/boot"
+    )
+}
+
+/// 生成远程日志源自动嗅探只读脚本（扫描进程打开句柄 + 目标目录最新日志文件）。
+/// 若既无有效进程 PID 又无有效业务目录（或目录为系统顶层宽目录），返回空串以跳过无意义的远端执行。
 pub fn build_discover_script(req: &LogDiscoverRequest) -> String {
+    let valid_pid = req.pid.filter(|&p| p > 1);
+    let valid_base_dir = req
+        .base_dir
+        .as_deref()
+        .and_then(|d| validate_log_path(d).ok())
+        .filter(|d| !is_too_broad_dir(d));
+
+    if valid_pid.is_none() && valid_base_dir.is_none() {
+        return String::new();
+    }
+
     let mut s = String::new();
     s.push_str("echo \"===YS_FD===\"\n");
-    if let Some(pid) = req.pid.filter(|&p| p > 1) {
+    if let Some(pid) = valid_pid {
         s.push_str(&format!(
             "if [ -d /proc/{pid}/fd ]; then\n\
+               c=0\n\
                for fd in /proc/{pid}/fd/*; do\n\
                  t=$(readlink \"$fd\" 2>/dev/null || true)\n\
                  case \"$t\" in\n\
+                   *.jar|*.war|*.so|*.so.*|*.class|*.zip|*.gz|*.tgz|*.pyc|*.ttf|*.woff*|/dev/*|/proc/*|/sys/*)\n\
+                     continue ;;\n\
                    /*)\n\
                      if [ -f \"$t\" ]; then\n\
-                       m=$(stat -c '%s\t%Y' \"$t\" 2>/dev/null || printf '0\t0')\n\
+                       m=$(stat -L -c '%s\t%Y' \"$t\" 2>/dev/null || printf '0\t0')\n\
                        printf '%s\t%s\n' \"$t\" \"$m\"\n\
+                       c=$((c+1))\n\
+                       [ \"$c\" -ge 40 ] && break\n\
                      fi ;;\n\
                  esac\n\
                done\n\
@@ -211,16 +254,12 @@ pub fn build_discover_script(req: &LogDiscoverRequest) -> String {
     }
 
     s.push_str("echo \"===YS_FIND===\"\n");
-    if let Some(base_dir) = req
-        .base_dir
-        .as_deref()
-        .and_then(|d| validate_log_path(d).ok())
-    {
+    if let Some(base_dir) = valid_base_dir {
         s.push_str(&format!(
             "BASE={}\n\
              if [ -d \"$BASE\" ]; then\n\
-               find \"$BASE\" -maxdepth 3 -type f \\( -name '*.log' -o -name '*.out' -o -name '*nohup*' \\) 2>/dev/null | while IFS= read -r f; do\n\
-                 m=$(stat -c '%s\t%Y' \"$f\" 2>/dev/null || printf '0\t0')\n\
+               find \"$BASE\" -maxdepth 3 \\( -name .git -o -name node_modules -o -name .backups -o -name target -o -name dist -o -name vendor -o -name __pycache__ \\) -prune -o -type f \\( -name '*.log' -o -name '*.out' -o -name '*nohup*' \\) -print 2>/dev/null | head -n 80 | while IFS= read -r f; do\n\
+                 m=$(stat -L -c '%s\t%Y' \"$f\" 2>/dev/null || printf '0\t0')\n\
                  printf '%s\t%s\n' \"$f\" \"$m\"\n\
                done\n\
              fi\n",
@@ -414,10 +453,10 @@ pub fn build_fetch_script(
             Ok(format!(
                 "F={q_path}\n\
                  if [ ! -e \"$F\" ]; then echo \"YS_LOG_NOT_FOUND\"; exit 2; fi\n\
-                 if [ ! -f \"$F\" ]; then echo \"YS_LOG_NOT_FILE\"; exit 2; fi\n\
+                 if [ ! -f \"$F\" ]; then echo \"YS_LOG_NOT_FILE\"; exit 4; fi\n\
                  if [ ! -r \"$F\" ]; then echo \"YS_LOG_NO_PERM\"; exit 3; fi\n\
                  echo \"===YS_LOG_META===\"\n\
-                 stat -c '%s|%Y' \"$F\" 2>/dev/null || printf '%s|0\\n' \"$(wc -c < \"$F\" 2>/dev/null | tr -d ' ')\"\n\
+                 stat -L -c '%s|%Y' \"$F\" 2>/dev/null || printf '%s|0\\n' \"$(wc -c < \"$F\" 2>/dev/null | tr -d ' ')\"\n\
                  echo \"===YS_LOG_BODY===\"\n\
                  {body_cmd}\n"
             ))
@@ -425,87 +464,155 @@ pub fn build_fetch_script(
         LogSource::Systemd { unit } => {
             let safe_unit = validate_systemd_unit(unit)?;
             let q_unit = sh_quote(&safe_unit);
-            let body_cmd = match kw {
-                Some(k) => format!(
-                    "($SUDO journalctl -u {q_unit} -n {MAX_JOURNAL_GREP_LINES} --no-pager -o short-iso 2>&1 | grep -iF -- {} | tail -n {n}) || true",
-                    sh_quote(k)
-                ),
-                None => format!(
-                    "$SUDO journalctl -u {q_unit} -n {n} --no-pager -o short-iso 2>&1"
-                ),
-            };
-            Ok(format!(
-                "{SUDO_PREFIX_SH}\
-                 if ! command -v journalctl >/dev/null 2>&1; then echo \"服务器未安装 journalctl\"; exit 1; fi\n\
-                 echo \"===YS_LOG_BODY===\"\n\
-                 {body_cmd}\n"
-            ))
+            match kw {
+                Some(k) => {
+                    let q_kw = sh_quote(k);
+                    Ok(format!(
+                        "{SUDO_PREFIX_SH}\
+                         if ! command -v journalctl >/dev/null 2>&1; then echo \"服务器未安装 journalctl\"; exit 127; fi\n\
+                         $SUDO journalctl -u {q_unit} -n 0 --no-pager >/dev/null || exit $?\n\
+                         TMP_RC=\"/tmp/.ys_log_rc_$$\"\n\
+                         rm -f \"$TMP_RC\"\n\
+                         echo \"===YS_LOG_BODY===\"\n\
+                         ( $SUDO journalctl -u {q_unit} -n {MAX_JOURNAL_GREP_LINES} --no-pager -o short-iso 2>&1; echo $? > \"$TMP_RC\" ) | grep -iF -- {q_kw} | tail -n {n}\n\
+                         RC=$(cat \"$TMP_RC\" 2>/dev/null || echo 0)\n\
+                         rm -f \"$TMP_RC\"\n\
+                         [ \"$RC\" -ne 0 ] && exit \"$RC\"\n\
+                         exit 0\n"
+                    ))
+                }
+                None => Ok(format!(
+                    "{SUDO_PREFIX_SH}\
+                     if ! command -v journalctl >/dev/null 2>&1; then echo \"服务器未安装 journalctl\"; exit 127; fi\n\
+                     echo \"===YS_LOG_BODY===\"\n\
+                     $SUDO journalctl -u {q_unit} -n {n} --no-pager -o short-iso 2>&1\n"
+                )),
+            }
         }
         LogSource::Docker { container_id } => {
             let safe_id = validate_docker_id(container_id)?;
             let q_id = sh_quote(&safe_id);
-            let body_cmd = match kw {
-                Some(k) => format!(
-                    "($SUDO docker logs --tail {MAX_JOURNAL_GREP_LINES} {q_id} 2>&1 | grep -iF -- {} | tail -n {n}) || true",
-                    sh_quote(k)
-                ),
-                None => format!("$SUDO docker logs --tail {n} {q_id} 2>&1"),
-            };
-            Ok(format!(
-                "{SUDO_PREFIX_SH}\
-                 if ! command -v docker >/dev/null 2>&1; then echo \"服务器未安装 docker\"; exit 1; fi\n\
-                 echo \"===YS_LOG_BODY===\"\n\
-                 {body_cmd}\n"
-            ))
+            match kw {
+                Some(k) => {
+                    let q_kw = sh_quote(k);
+                    Ok(format!(
+                        "{SUDO_PREFIX_SH}\
+                         if ! command -v docker >/dev/null 2>&1; then echo \"服务器未安装 docker\"; exit 127; fi\n\
+                         $SUDO docker inspect {q_id} >/dev/null || exit $?\n\
+                         TMP_RC=\"/tmp/.ys_log_rc_$$\"\n\
+                         rm -f \"$TMP_RC\"\n\
+                         echo \"===YS_LOG_BODY===\"\n\
+                         ( $SUDO docker logs --tail {MAX_JOURNAL_GREP_LINES} {q_id} 2>&1; echo $? > \"$TMP_RC\" ) | grep -iF -- {q_kw} | tail -n {n}\n\
+                         RC=$(cat \"$TMP_RC\" 2>/dev/null || echo 0)\n\
+                         rm -f \"$TMP_RC\"\n\
+                         [ \"$RC\" -ne 0 ] && exit \"$RC\"\n\
+                         exit 0\n"
+                    ))
+                }
+                None => Ok(format!(
+                    "{SUDO_PREFIX_SH}\
+                     if ! command -v docker >/dev/null 2>&1; then echo \"服务器未安装 docker\"; exit 127; fi\n\
+                     $SUDO docker inspect {q_id} >/dev/null || exit $?\n\
+                     echo \"===YS_LOG_BODY===\"\n\
+                     $SUDO docker logs --tail {n} {q_id} 2>&1\n"
+                )),
+            }
         }
     }
 }
 
-/// 解析快照脚本输出，识别文件缺失/权限错误并执行 ANSI 剥离、脱敏与分级
+#[derive(PartialEq, Eq)]
+enum FetchSection {
+    Preamble,
+    Meta,
+    Body,
+}
+
+fn mask_text(text: &str, mask_secret: Option<&str>) -> String {
+    match mask_secret {
+        Some(sec) if !sec.is_empty() && text.contains(sec) => text.replace(sec, "***"),
+        _ => text.to_string(),
+    }
+}
+
+/// 解析快照脚本输出，严格按节头状态机区分哨兵与正文（防止日志正文污染），
+/// 识别文件缺失/权限错误并执行 ANSI 剥离、脱敏与分级。
 pub fn parse_fetch_output(
     source: &LogSource,
     raw: &str,
     code: i32,
     mask_secret: Option<&str>,
 ) -> Result<RemoteLogSnapshot, String> {
-    if raw.contains("YS_LOG_NOT_FOUND") {
-        return Err(format!("日志文件不存在: {}", format_log_spec(source)));
-    }
-    if raw.contains("YS_LOG_NOT_FILE") {
-        return Err(format!("目标路径不是常规日志文件: {}", format_log_spec(source)));
-    }
-    if raw.contains("YS_LOG_NO_PERM") {
-        return Err(format!(
-            "没有读取该日志文件的权限: {}（请使用有读权限的 SSH 账号或配置权限）",
-            format_log_spec(source)
-        ));
-    }
-
     let mut file_size_bytes: Option<u64> = None;
     let mut modified_at: Option<String> = None;
     let mut body_lines: Vec<RemoteLogLine> = Vec::new();
-    let mut section = "";
+    let mut preamble_lines: Vec<&str> = Vec::new();
+    let mut section = FetchSection::Preamble;
 
     for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed == "===YS_LOG_META===" || trimmed == "===YS_LOG_BODY===" {
-            section = trimmed;
+        if section == FetchSection::Body {
+            // 进入正文节后无条件视为日志文本，不再响应任何哨兵或节头
+            body_lines.push(format_log_line(line, mask_secret));
             continue;
         }
-        if section == "===YS_LOG_META===" && !trimmed.is_empty() {
+        let trimmed = line.trim();
+        if section == FetchSection::Preamble {
+            match trimmed {
+                "YS_LOG_NOT_FOUND" => {
+                    return Err(format!("日志文件不存在: {}", format_log_spec(source)));
+                }
+                "YS_LOG_NOT_FILE" => {
+                    return Err(format!("目标路径不是常规日志文件: {}", format_log_spec(source)));
+                }
+                "YS_LOG_NO_PERM" => {
+                    return Err(format!(
+                        "没有读取该日志文件的权限: {}（请使用有读权限的 SSH 账号或配置权限）",
+                        format_log_spec(source)
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if trimmed == "===YS_LOG_META===" {
+            section = FetchSection::Meta;
+            continue;
+        }
+        if trimmed == "===YS_LOG_BODY===" {
+            section = FetchSection::Body;
+            continue;
+        }
+        if section == FetchSection::Meta && !trimmed.is_empty() {
             if let Some((sz, ts)) = trimmed.split_once('|') {
                 file_size_bytes = sz.trim().parse::<u64>().ok();
                 if let Ok(sec) = ts.trim().parse::<i64>() {
                     modified_at = format_unix_ts(sec);
                 }
             }
-        } else if section == "===YS_LOG_BODY===" {
-            body_lines.push(format_log_line(line, mask_secret));
+        } else if section == FetchSection::Preamble && !trimmed.is_empty() {
+            preamble_lines.push(trimmed);
         }
     }
 
-    if code != 0 && section != "===YS_LOG_BODY===" {
-        let msg: String = strip_ansi(raw.trim()).chars().take(240).collect();
+    if code != 0 {
+        let raw_err = if !preamble_lines.is_empty() {
+            preamble_lines.join(" ")
+        } else {
+            body_lines
+                .iter()
+                .rev()
+                .take(5)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let cleaned = mask_text(&strip_ansi(raw_err.trim()), mask_secret);
+        let msg: String = cleaned.chars().take(240).collect();
+        if msg.is_empty() {
+            return Err(format!("读取日志失败（退出码 {code}）"));
+        }
         return Err(format!("读取日志失败（退出码 {code}）: {msg}"));
     }
 
@@ -618,6 +725,7 @@ pub fn build_stream_script(source: &LogSource, tail_lines: u32) -> Result<String
             Ok(format!(
                 "F={q_path}\n\
                  if [ ! -e \"$F\" ]; then echo \"日志文件不存在: $F\"; exit 2; fi\n\
+                 if [ ! -f \"$F\" ]; then echo \"目标路径不是常规日志文件: $F\"; exit 4; fi\n\
                  if [ ! -r \"$F\" ]; then echo \"没有读取权限: $F\"; exit 3; fi\n\
                  exec tail -n {n} -F -- {q_path}\n"
             ))
@@ -640,6 +748,48 @@ pub fn build_stream_script(source: &LogSource, tail_lines: u32) -> Result<String
                 sh_quote(&safe_id)
             ))
         }
+    }
+}
+
+/// 跟踪 SSH 实时流退出状态，精确区分用户取消、正常退出、远端非零退出与网络意外断连
+#[derive(Default)]
+pub(crate) struct StreamExitTracker {
+    exit_code: Option<u32>,
+    exit_signal: Option<String>,
+}
+
+impl StreamExitTracker {
+    pub(crate) fn on_exit_status(&mut self, code: u32) {
+        self.exit_code = Some(code);
+    }
+
+    pub(crate) fn on_exit_signal(&mut self, signal: &str) {
+        self.exit_signal = Some(signal.to_string());
+    }
+
+    pub(crate) fn finalize(&self, cancelled: bool) -> (String, Option<String>) {
+        if cancelled {
+            return ("ended".into(), None);
+        }
+        if let Some(code) = self.exit_code {
+            return match code {
+                0 => ("ended".into(), None),
+                2 => ("error".into(), Some("日志文件不存在，实时流已停止".into())),
+                3 => ("error".into(), Some("没有读取该日志文件的权限，实时流已停止".into())),
+                4 => ("error".into(), Some("目标路径不是常规日志文件，实时流已停止".into())),
+                c => ("error".into(), Some(format!("远端日志流异常退出（退出码 {c}）"))),
+            };
+        }
+        if let Some(sig) = &self.exit_signal {
+            return (
+                "error".into(),
+                Some(format!("远端日志流被信号终止（{sig}）")),
+            );
+        }
+        (
+            "error".into(),
+            Some("远端日志流连接意外断开".into()),
+        )
     }
 }
 
@@ -674,6 +824,23 @@ impl RemoteLogManager {
 
     pub fn stop_stream(&self, stream_id: &str) {
         if let Some(tx) = self.streams.lock().unwrap().remove(stream_id) {
+            let _ = tx.send(());
+        }
+    }
+
+    /// 停止指定服务器下的所有活跃实时日志流（用于编辑或删除服务器配置时释放旧连接）
+    pub fn stop_by_server(&self, server_id: i64) {
+        let prefix = format!("rlog-{server_id}-");
+        let senders: Vec<oneshot::Sender<()>> = {
+            let mut map = self.streams.lock().unwrap();
+            let keys: Vec<String> = map
+                .keys()
+                .filter(|k| k.starts_with(&prefix))
+                .cloned()
+                .collect();
+            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+        };
+        for tx in senders {
             let _ = tx.send(());
         }
     }
@@ -750,13 +917,13 @@ impl RemoteLogManager {
             let mut batch: Vec<RemoteLogLine> = Vec::new();
             let mut tick = tokio::time::interval(Duration::from_millis(STREAM_FLUSH_MS));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut end_status = "ended".to_string();
-            let mut end_message: Option<String> = None;
+            let mut tracker = StreamExitTracker::default();
+            let mut cancelled = false;
 
             loop {
                 tokio::select! {
                     _ = &mut rx => {
-                        end_status = "ended".into();
+                        cancelled = true;
                         break;
                     }
                     _ = tick.tick() => {
@@ -770,7 +937,8 @@ impl RemoteLogManager {
                     }
                     msg = channel.wait() => {
                         match msg {
-                            Some(russh::ChannelMsg::Data { data }) => {
+                            Some(russh::ChannelMsg::Data { data })
+                            | Some(russh::ChannelMsg::ExtendedData { data, ext: 1 }) => {
                                 batch.extend(decoder.push(&data));
                                 if batch.len() >= STREAM_BATCH_MAX {
                                     let send_lines = std::mem::take(&mut batch);
@@ -780,14 +948,15 @@ impl RemoteLogManager {
                                     );
                                 }
                             }
-                            Some(russh::ChannelMsg::ExtendedData { data, ext: 1 }) => {
-                                batch.extend(decoder.push(&data));
+                            Some(russh::ChannelMsg::ExitStatus { exit_status }) => {
+                                tracker.on_exit_status(exit_status);
                             }
-                            Some(russh::ChannelMsg::ExitStatus { exit_status }) if exit_status != 0 => {
-                                end_status = "error".into();
-                                end_message = Some(format!("远端日志流异常退出（退出码 {exit_status}）"));
+                            Some(russh::ChannelMsg::ExitSignal { signal_name, .. }) => {
+                                tracker.on_exit_signal(&format!("{signal_name:?}"));
                             }
-                            Some(russh::ChannelMsg::Eof | russh::ChannelMsg::Close) | None => {
+                            // 仅在 Close 或通道关闭(None)时退出；Eof 后还可能到达 ExitStatus / ExitSignal
+                            Some(russh::ChannelMsg::Eof) => {}
+                            Some(russh::ChannelMsg::Close) | None => {
                                 break;
                             }
                             _ => {}
@@ -815,6 +984,7 @@ impl RemoteLogManager {
                 .disconnect(russh::Disconnect::ByApplication, "log_stream_closed", "")
                 .await;
             manager.streams.lock().unwrap().remove(&sid);
+            let (end_status, end_message) = tracker.finalize(cancelled);
             let _ = app.emit(
                 REMOTE_LOG_EVENT,
                 RemoteLogEvent::State {
@@ -1063,5 +1233,143 @@ mod tests {
         mgr.stop_all();
         assert!(rx2.try_recv().is_ok());
         assert_eq!(mgr.active_count(), 0);
+    }
+
+    #[test]
+    fn fetch_sentinel_not_polluted_by_body_and_reports_nonzero_systemd_docker_errors() {
+        let f = LogSource::File {
+            path: "/opt/app/app.log".into(),
+        };
+        // 日志正文中包含哨兵字符串与节头文本时，绝不可误判为缺失/无权限或切回 meta 状态
+        let raw_with_sentinel_in_body = "===YS_LOG_META===\n2048|1765420000\n===YS_LOG_BODY===\n\
+            INFO testing YS_LOG_NOT_FOUND in log body\n\
+            YS_LOG_NO_PERM\n\
+            ===YS_LOG_META===\n\
+            INFO line after fake meta header\n";
+        let snap = parse_fetch_output(&f, raw_with_sentinel_in_body, 0, None).unwrap();
+        assert_eq!(snap.file_size_bytes, Some(2048));
+        assert_eq!(snap.lines.len(), 4);
+        assert_eq!(snap.lines[1].text, "YS_LOG_NO_PERM");
+        assert_eq!(snap.lines[2].text, "===YS_LOG_META===");
+        assert_eq!(snap.lines[3].text, "INFO line after fake meta header");
+
+        // Docker/Systemd 已打印 BODY 节头但命令返回非零退出码时，必须返回 Err 并脱敏凭据
+        let dk = LogSource::Docker {
+            container_id: "missing-box".into(),
+        };
+        let raw_err = "===YS_LOG_BODY===\nError response from daemon: No such container: missing-box token=superpw\n";
+        let err = parse_fetch_output(&dk, raw_err, 1, Some("superpw")).unwrap_err();
+        assert!(err.contains("退出码 1"));
+        assert!(err.contains("No such container"));
+        assert!(!err.contains("superpw"));
+        assert!(err.contains("***"));
+
+        // Docker 带 grep 时先探测容器或传递上游退出码，文件使用 stat -L 兼容软链接
+        let f_script = build_fetch_script(&f, 100, None).unwrap();
+        assert!(f_script.contains("stat -L -c"));
+        let dk_script = build_fetch_script(&dk, 100, Some("ERROR")).unwrap();
+        assert!(dk_script.contains("docker inspect"));
+        assert!(!dk_script.contains(") || true"));
+    }
+
+    #[test]
+    fn stream_exit_tracker_distinguishes_normal_exit_error_and_disconnect() {
+        let mut t_ok = StreamExitTracker::default();
+        t_ok.on_exit_status(0);
+        assert_eq!(t_ok.finalize(false), ("ended".to_string(), None));
+
+        let mut t_missing = StreamExitTracker::default();
+        t_missing.on_exit_status(2);
+        let (st, msg) = t_missing.finalize(false);
+        assert_eq!(st, "error");
+        assert!(msg.unwrap().contains("不存在"));
+
+        let mut t_perm = StreamExitTracker::default();
+        t_perm.on_exit_status(3);
+        let (st, msg) = t_perm.finalize(false);
+        assert_eq!(st, "error");
+        assert!(msg.unwrap().contains("权限"));
+
+        let mut t_not_file = StreamExitTracker::default();
+        t_not_file.on_exit_status(4);
+        let (st, msg) = t_not_file.finalize(false);
+        assert_eq!(st, "error");
+        assert!(msg.unwrap().contains("常规"));
+
+        let t_disc = StreamExitTracker::default();
+        let (st, msg) = t_disc.finalize(false);
+        assert_eq!(st, "error");
+        assert!(msg.unwrap().contains("意外断开"));
+
+        let mut t_sig = StreamExitTracker::default();
+        t_sig.on_exit_signal("KILL");
+        let (st, msg) = t_sig.finalize(false);
+        assert_eq!(st, "error");
+        assert!(msg.unwrap().contains("KILL"));
+
+        // 用户主动取消始终归为 ended
+        let t_cancel = StreamExitTracker::default();
+        assert_eq!(t_cancel.finalize(true), ("ended".to_string(), None));
+
+        // 流式脚本包含常规文件 -f 校验
+        let f_s = build_stream_script(
+            &LogSource::File {
+                path: "/opt/app/app.log".into(),
+            },
+            200,
+        )
+        .unwrap();
+        assert!(f_s.contains("[ ! -f \"$F\" ]"));
+
+        // 按 server_id 精确停止该服务器下的活跃流
+        let mgr = RemoteLogManager::new();
+        let (tx1, mut rx1) = tokio::sync::oneshot::channel();
+        let (tx2, mut rx2) = tokio::sync::oneshot::channel();
+        mgr.register_cancel("rlog-10-1".into(), tx1);
+        mgr.register_cancel("rlog-20-2".into(), tx2);
+        mgr.stop_by_server(10);
+        assert!(rx1.try_recv().is_ok());
+        assert!(rx2.try_recv().is_err());
+        assert_eq!(mgr.active_count(), 1);
+    }
+
+    #[test]
+    fn discover_script_skips_empty_or_broad_dir_and_prunes_heavy_dirs() {
+        // 仅 systemd/docker 且无 pid/base_dir 时，不产生无意义远端脚本
+        let req_sd = LogDiscoverRequest {
+            base_dir: None,
+            pid: None,
+            systemd_unit: Some("nginx.service".into()),
+            docker_id: None,
+            restart_command: None,
+            configured_log_path: None,
+        };
+        assert!(build_discover_script(&req_sd).trim().is_empty());
+
+        // 顶层宽系统目录不应触发 find
+        let req_broad = LogDiscoverRequest {
+            base_dir: Some("/var".into()),
+            pid: None,
+            systemd_unit: None,
+            docker_id: None,
+            restart_command: None,
+            configured_log_path: None,
+        };
+        assert!(build_discover_script(&req_broad).trim().is_empty());
+
+        // 正常业务目录应带 prune、stat -L 与 fd 二进制预过滤
+        let req_app = LogDiscoverRequest {
+            base_dir: Some("/opt/apps/order".into()),
+            pid: Some(1234),
+            systemd_unit: None,
+            docker_id: None,
+            restart_command: None,
+            configured_log_path: None,
+        };
+        let s = build_discover_script(&req_app);
+        assert!(s.contains("stat -L -c"));
+        assert!(s.contains("node_modules"));
+        assert!(s.contains("-prune"));
+        assert!(s.contains("*.jar|*.war|*.so"));
     }
 }
