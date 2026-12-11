@@ -352,6 +352,7 @@ pub async fn start_deploy(
             backup_keep: profile.backup_keep,
             is_prod: profile.is_prod,
             strip_root: profile.strip_root,
+            log_path: profile.log_path.clone(),
         })?;
     }
     let control = acquire_control(&state)?;
@@ -720,6 +721,7 @@ mod tests {
             backup_keep: 3,
             is_prod: false,
             strip_root: true,
+            log_path: "".into(),
         }
     }
 

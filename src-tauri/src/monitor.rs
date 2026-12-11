@@ -1402,6 +1402,7 @@ fn match_linked_project(
             site_dir: profile.site_dir,
             jar_name: profile.jar_name,
             restart_command: profile.restart_command,
+            log_path: profile.log_path,
             is_prod: profile.is_prod,
             status,
             pids,
@@ -1472,6 +1473,7 @@ fn match_linked_project(
         site_dir: profile.site_dir,
         jar_name: profile.jar_name,
         restart_command: profile.restart_command,
+        log_path: profile.log_path,
         is_prod: profile.is_prod,
         status,
         pids,
@@ -1480,7 +1482,7 @@ fn match_linked_project(
     }
 }
 
-fn extract_systemd_unit_from_cmd(cmd: &str) -> Option<String> {
+pub(crate) fn extract_systemd_unit_from_cmd(cmd: &str) -> Option<String> {
     let tokens: Vec<&str> = cmd.split_whitespace().collect();
     for (i, tok) in tokens.iter().enumerate() {
         if *tok == "systemctl" {
@@ -1738,6 +1740,7 @@ nginx.service loaded active running Nginx
                     backup_keep: 3,
                     is_prod: true,
                     strip_root: true,
+                    log_path: "".into(),
                 },
                 Project {
                     id: 10,
@@ -1765,6 +1768,7 @@ nginx.service loaded active running Nginx
                     backup_keep: 3,
                     is_prod: false,
                     strip_root: true,
+                    log_path: "".into(),
                 },
                 Project {
                     id: 11,
