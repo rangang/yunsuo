@@ -3,6 +3,7 @@
 
 use deploypilot_lib::default_data_dir;
 use deploypilot_lib::mcp::HeadlessContext;
+use deploypilot_lib::model::DeployOptions;
 use std::path::PathBuf;
 
 fn print_help() {
@@ -17,8 +18,8 @@ fn print_help() {
   list-projects                      列出已配置的项目
   list-servers                       列出已配置的服务器（不含敏感凭据）
   list-envs --project <ID|名称>       列出指定项目已配置的部署环境
-  deploy --project <ID|名称> [--server <ID|名称>] [--env <环境>] [--confirm-prod]
-                                     执行完整一键打包部署流水线
+  deploy --project <ID|名称> [--server <ID|名称>] [--env <环境>] [--skip-build] [--package <路径>] [--confirm-prod]
+                                     执行部署流水线（支持源码跳过构建或指定成品包直传）
   rollback --project <ID|名称> [--server <ID|名称>] [--env <环境>] [--backup <时间戳>] [--confirm-prod]
                                      回滚到最近或指定备份版本
   history [--project <ID|名称>] [--limit <条数>]
@@ -112,8 +113,12 @@ async fn main() {
             let server = take_opt(&raw_args, "--server");
             let env = take_opt(&raw_args, "--env");
             let confirm_prod = has_flag(&raw_args, "--confirm-prod");
+            let options = DeployOptions {
+                skip_build: has_flag(&raw_args, "--skip-build"),
+                package_override: take_opt(&raw_args, "--package"),
+            };
             match ctx
-                .deploy(&project, server.as_deref(), env.as_deref(), confirm_prod)
+                .deploy(&project, server.as_deref(), env.as_deref(), confirm_prod, options)
                 .await
             {
                 Ok(report) => {

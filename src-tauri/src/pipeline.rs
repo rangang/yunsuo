@@ -1,7 +1,7 @@
 //! 部署流水线引擎（M3：prepare → build → package → connect → upload → deploy → verify）。
 //! 每步状态 / 日志 / 进度通过 Tauri event 推给前端；日志落盘 + 历史入库；支持取消与回滚。
-use crate::model::{DeployProfile, Project, Server};
-use crate::{bt, builder, scripts, ssh, store};
+use crate::model::{DeployOptions, DeployProfile, Project, Server};
+use crate::{bt, builder, package, scripts, ssh, store};
 use rusqlite::Connection;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -338,11 +338,12 @@ pub async fn run(
     server: Server,
     secret: Option<String>,
     profile: DeployProfile,
+    options: DeployOptions,
     cancel: Arc<AtomicBool>,
     child_pid: Arc<Mutex<Option<u32>>>,
 ) {
     let _ = run_with_app(
-        Some(app), db, log_dir, project, server, secret, profile, cancel, child_pid,
+        Some(app), db, log_dir, project, server, secret, profile, options, cancel, child_pid,
     ).await;
 }
 
@@ -355,10 +356,11 @@ pub async fn run_headless(
     server: Server,
     secret: Option<String>,
     profile: DeployProfile,
+    options: DeployOptions,
     cancel: Arc<AtomicBool>,
     child_pid: Arc<Mutex<Option<u32>>>,
 ) -> DeployRunOutcome {
-    run_with_app(None, db, log_dir, project, server, secret, profile, cancel, child_pid).await
+    run_with_app(None, db, log_dir, project, server, secret, profile, options, cancel, child_pid).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -370,6 +372,7 @@ async fn run_with_app(
     server: Server,
     secret: Option<String>,
     profile: DeployProfile,
+    options: DeployOptions,
     cancel: Arc<AtomicBool>,
     child_pid: Arc<Mutex<Option<u32>>>,
 ) -> DeployRunOutcome {
@@ -381,7 +384,7 @@ async fn run_with_app(
     let ctx = Ctx { mask: if settings.log_masking { secret.clone() } else { None }, ..ctx };
     let mut current_step = "prepare".to_string();
     let result = run_inner(
-        &ctx, &project, &server, secret.as_deref(), &profile, &cancel, &child_pid, &ts, &mut current_step, &settings,
+        &ctx, &project, &server, secret.as_deref(), &profile, &options, &cancel, &child_pid, &ts, &mut current_step, &settings,
     ).await;
     let backup_ref = if step_index(&current_step) >= step_index("deploy") { Some(ts.as_str()) } else { None };
     finish(
@@ -397,6 +400,7 @@ async fn run_inner(
     server: &Server,
     secret: Option<&str>,
     profile: &DeployProfile,
+    options: &DeployOptions,
     cancel: &Arc<AtomicBool>,
     child_pid: &Arc<Mutex<Option<u32>>>,
     ts: &str,
@@ -408,48 +412,56 @@ async fn run_inner(
 
     // ---- 1. prepare ----
     ctx.step("prepare", "running", None);
-    if !local_dir.is_dir() {
+    let direct_package = package::validate_prepare(project, options).map_err(|e| {
         ctx.step("prepare", "failed", None);
-        return Err(format!("项目路径不存在: {}", project.local_path));
-    }
+        e
+    })?;
     ctx.step("prepare", "done", None);
     check_cancel(cancel)?;
 
     // ---- 2. build ----
     *current_step = "build".into();
-    ctx.step("build", "running", None);
-    if let Some(hook) = project.pre_build_command.as_deref().filter(|s| !s.trim().is_empty()) {
-        let (hook_cmd, _) = builder::prepare_command(hook, &settings.maven_path).map_err(|e| {
+    if direct_package {
+        ctx.log("▶ 成品包直传模式，跳过本地构建", "info");
+        ctx.step("build", "done", Some("跳过".into()));
+    } else if options.skip_build {
+        ctx.log("▶ 已开启「跳过构建」，直接使用本地现有产物", "info");
+        ctx.step("build", "done", Some("已跳过".into()));
+    } else {
+        ctx.step("build", "running", None);
+        if let Some(hook) = project.pre_build_command.as_deref().filter(|s| !s.trim().is_empty()) {
+            let (hook_cmd, _) = builder::prepare_command(hook, &settings.maven_path).map_err(|e| {
+                ctx.step("build", "failed", None);
+                e
+            })?;
+            ctx.log(format!("▶ 构建前钩子: {hook_cmd}"), "info");
+            let code = builder::run_streaming(&local_dir, &hook_cmd, cancel.clone(), child_pid.clone(), |line, err| {
+                ctx.log(line, if err { "stderr" } else { "stdout" });
+            }).await?;
+            if code != 0 {
+                ctx.step("build", "failed", Some(format!("退出码 {code}")));
+                return Err(format!("构建前钩子失败，退出码 {code}"));
+            }
+        }
+        check_cancel(cancel)?;
+        let (build_cmd, resolved_maven) = builder::prepare_command(&project.build_command, &settings.maven_path).map_err(|e| {
             ctx.step("build", "failed", None);
             e
         })?;
-        ctx.log(format!("▶ 构建前钩子: {hook_cmd}"), "info");
-        let code = builder::run_streaming(&local_dir, &hook_cmd, cancel.clone(), child_pid.clone(), |line, err| {
+        if let Some(p) = resolved_maven {
+            ctx.log(format!("已定位 Maven: {p}"), "info");
+        }
+        ctx.log(format!("▶ 构建命令: {build_cmd}"), "info");
+        let build_start = Instant::now();
+        let code = builder::run_streaming(&local_dir, &build_cmd, cancel.clone(), child_pid.clone(), |line, err| {
             ctx.log(line, if err { "stderr" } else { "stdout" });
         }).await?;
         if code != 0 {
             ctx.step("build", "failed", Some(format!("退出码 {code}")));
-            return Err(format!("构建前钩子失败，退出码 {code}"));
+            return Err(format!("构建失败，退出码 {code}"));
         }
+        ctx.step("build", "done", Some(format!("{:.1}s", build_start.elapsed().as_secs_f64())));
     }
-    check_cancel(cancel)?;
-    let (build_cmd, resolved_maven) = builder::prepare_command(&project.build_command, &settings.maven_path).map_err(|e| {
-        ctx.step("build", "failed", None);
-        e
-    })?;
-    if let Some(p) = resolved_maven {
-        ctx.log(format!("已定位 Maven: {p}"), "info");
-    }
-    ctx.log(format!("▶ 构建命令: {build_cmd}"), "info");
-    let build_start = Instant::now();
-    let code = builder::run_streaming(&local_dir, &build_cmd, cancel.clone(), child_pid.clone(), |line, err| {
-        ctx.log(line, if err { "stderr" } else { "stdout" });
-    }).await?;
-    if code != 0 {
-        ctx.step("build", "failed", Some(format!("退出码 {code}")));
-        return Err(format!("构建失败，退出码 {code}"));
-    }
-    ctx.step("build", "done", Some(format!("{:.1}s", build_start.elapsed().as_secs_f64())));
     check_cancel(cancel)?;
 
     // ---- 3. package ----
@@ -457,37 +469,45 @@ async fn run_inner(
     ctx.step("package", "running", None);
     let tmp_dir = std::env::temp_dir().join("deploypilot").join(ts);
     std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
-    let (artifact_file, upload_name) = if project.kind == "frontend" {
-        let dist = local_dir.join(&project.artifact_path);
-        if !dist.is_dir() {
-            ctx.step("package", "failed", None);
-            return Err(format!("产物目录不存在: {}（构建是否成功？）", dist.display()));
+    let (proj_c, prof_c, opts_c, tmp_c) = (project.clone(), profile.clone(), options.clone(), tmp_dir.clone());
+    let prepared = tokio::task::spawn_blocking(move || {
+        package::prepare_artifact(&proj_c, &prof_c, &opts_c, &tmp_c)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| {
+        ctx.step("package", "failed", None);
+        e
+    })?;
+    match &prepared.deploy_kind {
+        package::PreparedDeployKind::Extract { .. } => {
+            if prepared.local_file.starts_with(&tmp_dir) {
+                ctx.log(
+                    format!("{} → {}（{}）", prepared.display_name, prepared.upload_name, mb(prepared.size_bytes)),
+                    "info",
+                );
+            } else {
+                ctx.log(
+                    format!("直传压缩包 {}（{}）", prepared.display_name, mb(prepared.size_bytes)),
+                    "info",
+                );
+            }
         }
-        let zip_path = tmp_dir.join("dist.zip");
-        let (dist2, zip2) = (dist.clone(), zip_path.clone());
-        let size = tokio::task::spawn_blocking(move || zip_dir(&dist2, &zip2))
-            .await.map_err(|e| e.to_string())??;
-        ctx.log(format!("dist → dist.zip（{}）", mb(size)), "info");
-        (zip_path, "dist.zip".to_string())
-    } else {
-        let pattern = local_dir.join(&project.artifact_path).to_string_lossy().replace('\\', "/");
-        let mut candidates: Vec<PathBuf> = glob::glob(&pattern)
-            .map_err(|e| format!("产物路径模式无效: {e}"))?
-            .filter_map(|r| r.ok())
-            .filter(|p| {
-                let n = p.file_name().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
-                p.is_file() && !n.contains("sources") && !n.contains("javadoc")
-                    && !n.starts_with("original") && !n.ends_with(".plain.jar")
-            })
-            .collect();
-        candidates.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
-        let jar = candidates.pop().ok_or_else(|| format!("未找到产物 jar（模式: {pattern}）"))?;
-        let name = jar.file_name().unwrap().to_string_lossy().to_string();
-        let size = std::fs::metadata(&jar).map_err(|e| e.to_string())?.len();
-        ctx.log(format!("定位产物 {name}（{}）", mb(size)), "info");
-        (jar, name)
-    };
-    let total = std::fs::metadata(&artifact_file).map_err(|e| e.to_string())?.len();
+        package::PreparedDeployKind::File { target_name } => {
+            if target_name == &prepared.display_name {
+                ctx.log(format!("定位产物 {}（{}）", prepared.display_name, mb(prepared.size_bytes)), "info");
+            } else {
+                ctx.log(
+                    format!("定位产物 {} → {}（{}）", prepared.display_name, target_name, mb(prepared.size_bytes)),
+                    "info",
+                );
+            }
+        }
+    }
+    let artifact_file = prepared.local_file;
+    let upload_name = prepared.upload_name;
+    let deploy_kind = prepared.deploy_kind;
+    let total = prepared.size_bytes;
     ctx.step("package", "done", Some(mb(total)));
     check_cancel(cancel)?;
 
@@ -531,15 +551,6 @@ async fn run_inner(
         *current_step = "deploy".into();
         ctx.step("deploy", "running", None);
         ctx.log("▶ 远程部署：备份旧版 → 原子替换 → 重启服务", "info");
-        let deploy_kind = if project.effective_deploy_mode() == "extract" {
-            crate::package::PreparedDeployKind::Extract {
-                archive_kind: crate::package::ArchiveKind::Zip,
-            }
-        } else {
-            crate::package::PreparedDeployKind::File {
-                target_name: profile.jar_name.clone(),
-            }
-        };
         let script = scripts::deploy_script(project, profile, ts, &upload_name, &deploy_kind);
         let (code, output) = transport.exec(ctx, &script, 180, cancel)
             .await.map_err(|e| format!("远程部署执行失败: {e}"))?;
@@ -735,30 +746,4 @@ async fn run_rollback_with_app(
         &ctx, &db, &log_dir, project.id, &project.name, server.id, &profile.env_name,
         "rollback", &started_at, start, result, &current_step, &format!("rollback_{log_ts}"), backup_ts.as_deref(), &profile.remote_dir,
     )
-}
-
-/// 递归压缩目录（阻塞任务，在 spawn_blocking 中执行）
-fn zip_dir(src: &Path, dest: &Path) -> Result<u64, String> {
-    let file = std::fs::File::create(dest).map_err(|e| e.to_string())?;
-    let mut zw = zip::ZipWriter::new(file);
-    let opts: zip::write::SimpleFileOptions =
-        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-    let mut stack = vec![src.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let entries = std::fs::read_dir(&dir).map_err(|e| e.to_string())?;
-        for entry in entries {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else {
-                let rel = path.strip_prefix(src).unwrap().to_string_lossy().replace('\\', "/");
-                zw.start_file(rel, opts).map_err(|e| e.to_string())?;
-                let mut f = std::fs::File::open(&path).map_err(|e| e.to_string())?;
-                std::io::copy(&mut f, &mut zw).map_err(|e| e.to_string())?;
-            }
-        }
-    }
-    zw.finish().map_err(|e| e.to_string())?;
-    Ok(std::fs::metadata(dest).map_err(|e| e.to_string())?.len())
 }

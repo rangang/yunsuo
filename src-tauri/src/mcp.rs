@@ -4,7 +4,7 @@
 //! 2. 生产环境默认开启安全护栏（is_prod=true 必须显式传入 confirm_prod=true），防止 AI 误触发线上发版。
 //! 3. 零额外第三方 MCP 依赖，保持二进制轻量化。
 
-use crate::model::{DeployProfile, HistoryRecord, Project, Server};
+use crate::model::{DeployOptions, DeployProfile, HistoryRecord, Project, Server};
 use crate::{pipeline, store, vault};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -230,13 +230,14 @@ impl HeadlessContext {
         }
     }
 
-    /// 执行完整一键部署流水线（含生产环境二次确认护栏）
+    /// 执行完整一键部署流水线（含生产环境二次确认护栏，支持跳过构建或临时指定成品包）
     pub async fn deploy(
         &self,
         project_selector: &str,
         server_selector: Option<&str>,
         env_name: Option<&str>,
         confirm_prod: bool,
+        options: DeployOptions,
     ) -> Result<HeadlessActionReport, String> {
         let (project, server, profile) =
             self.resolve_target(project_selector, server_selector, env_name)?;
@@ -259,6 +260,7 @@ impl HeadlessContext {
             server.clone(),
             secret,
             profile.clone(),
+            options,
             cancel,
             child_pid,
         )
@@ -480,7 +482,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "list_projects",
-            "description": "列出云梭（YunSuo）已配置的所有本地项目（含 ID、名称、前后端类型、本地路径与构建命令）。",
+            "description": "列出云梭（YunSuo）已配置的所有项目（含 ID、名称、源码/成品包来源、部署模式、路径与构建命令）。",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
         {
@@ -501,13 +503,15 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "deploy",
-            "description": "触发云梭一键部署流水线（构建 → 打包 → SFTP/宝塔 API 上传 → 备份 → 原子替换 → 重启 → 健康检查）。若目标环境 is_prod=true，必须先向用户确认并获得明确同意后再传 confirm_prod=true。",
+            "description": "触发云梭一键部署流水线（支持源码构建部署、跳过构建及成品包直传）。若目标环境 is_prod=true，必须先向用户确认并获得明确同意后再传 confirm_prod=true。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "project": { "type": "string", "description": "项目 ID 或名称" },
                     "server": { "type": "string", "description": "可选：服务器 ID 或名称（项目有多个目标时必填）" },
                     "env": { "type": "string", "description": "可选：环境名称，如 test / staging / prod" },
+                    "skip_build": { "type": "boolean", "description": "可选：源码项目是否跳过本地构建直接上传已有产物", "default": false },
+                    "package_path": { "type": "string", "description": "可选：本次临时指定本地成品包文件或目录绝对路径（自动跳过构建）" },
                     "confirm_prod": { "type": "boolean", "description": "生产环境二次确认标志；仅在用户明确确认后设为 true", "default": false }
                 },
                 "required": ["project"]
@@ -563,7 +567,17 @@ async fn handle_tool_call(ctx: &HeadlessContext, name: &str, args: &Value) -> Va
                 .get("confirm_prod")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            ctx.deploy(project, server, env, confirm_prod)
+            let options = DeployOptions {
+                skip_build: args
+                    .get("skip_build")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                package_override: args
+                    .get("package_path")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            };
+            ctx.deploy(project, server, env, confirm_prod, options)
                 .await
                 .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
         }

@@ -101,6 +101,7 @@ fn main() {
             commands::clone_project,
             commands::delete_project,
             commands::detect_project,
+            commands::inspect_package,
             commands::get_profile,
             commands::save_profile,
             commands::list_environments,
