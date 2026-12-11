@@ -4,6 +4,14 @@ fn default_server_type() -> String {
     "ssh".into()
 }
 
+fn default_source_type() -> String {
+    "source".into()
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Server {
     pub id: i64,
@@ -45,11 +53,35 @@ pub struct Project {
     pub name: String,
     #[serde(rename = "type")]
     pub kind: String,
+    pub source_type: String,
+    pub deploy_mode: String,
     pub local_path: String,
     pub build_command: String,
     pub artifact_path: String,
     pub pre_build_command: Option<String>,
     pub created_at: String,
+}
+
+impl Project {
+    /// 判断是否为成品包直传项目（无源码、跳过本地构建）
+    pub fn is_package_source(&self) -> bool {
+        self.source_type == "package"
+    }
+
+    /// 返回生效的远程部署模式："extract"（解压覆盖目录）或 "file"（单文件原子替换）
+    pub fn effective_deploy_mode(&self) -> &str {
+        match self.deploy_mode.as_str() {
+            "extract" => "extract",
+            "file" => "file",
+            _ => {
+                if self.kind == "frontend" {
+                    "extract"
+                } else {
+                    "file"
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -58,8 +90,15 @@ pub struct ProjectInput {
     pub name: String,
     #[serde(rename = "type")]
     pub kind: String,
+    #[serde(default = "default_source_type")]
+    pub source_type: String,
+    #[serde(default)]
+    pub deploy_mode: String,
+    #[serde(default)]
     pub local_path: String,
+    #[serde(default)]
     pub build_command: String,
+    #[serde(default)]
     pub artifact_path: String,
     pub pre_build_command: Option<String>,
 }
@@ -93,6 +132,7 @@ pub struct DeployProfile {
     pub health_check_url: String,
     pub backup_keep: i64,
     pub is_prod: bool,
+    pub strip_root: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -107,6 +147,32 @@ pub struct ProfileInput {
     pub health_check_url: String,
     pub backup_keep: i64,
     pub is_prod: bool,
+    #[serde(default = "default_true")]
+    pub strip_root: bool,
+}
+
+/// 成品包本地探测结果（供添加项目与部署页选包/拖放自动识别）
+#[derive(Debug, Clone, Serialize)]
+pub struct PackageInspectResult {
+    pub path: String,
+    pub name: String,
+    pub exists: bool,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    pub modified_at: Option<String>,
+    pub suggested_project_name: String,
+    pub suggested_type: String,
+    pub suggested_deploy_mode: String,
+    pub format_label: String,
+}
+
+/// 单次部署附加选项：支持源码跳过构建或临时替换成品包
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeployOptions {
+    #[serde(default)]
+    pub skip_build: bool,
+    #[serde(default)]
+    pub package_override: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

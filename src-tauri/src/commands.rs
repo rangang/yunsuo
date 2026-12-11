@@ -325,6 +325,7 @@ pub async fn start_deploy(
             health_check_url: profile.health_check_url.clone(),
             backup_keep: profile.backup_keep,
             is_prod: profile.is_prod,
+            strip_root: profile.strip_root,
         })?;
     }
     let control = acquire_control(&state)?;
