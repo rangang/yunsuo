@@ -7,6 +7,7 @@ import { api, exportTextFile, onFileDrop, pickDirectory, pickFile } from "@/ipc"
 import {
   effectiveDeployMode,
   isPackageProject,
+  parseLogSpec,
   type DeployProfile,
   type PackageInspectResult,
   type Project,
@@ -14,6 +15,7 @@ import {
 import ProjectModal from "@/components/ProjectModal.vue";
 import ProfileModal from "@/components/ProfileModal.vue";
 import ConfirmDeployModal from "@/components/ConfirmDeployModal.vue";
+import RemoteLogDrawer from "@/components/RemoteLogDrawer.vue";
 
 const store = useAppStore();
 const deployStore = useDeployStore();
@@ -28,6 +30,7 @@ const editing = ref(false);
 const cloning = ref(false);
 const showProfile = ref(false);
 const showConfirm = ref(false);
+const showRemoteLog = ref(false);
 
 /* ---------- 成品包 / 跳过构建状态（随组件按项目 ID 隔离挂载，绝不跨项目串联） ---------- */
 const packageOverride = ref<string | null>(null);
@@ -232,6 +235,19 @@ function onProfileSaved(p: DeployProfile) {
   remoteDir.value = p.remote_dir;
 }
 
+async function onSaveProjectLogDefault(logSpec: string) {
+  if (!project.value || !serverId.value) return;
+  if (!profile.value) {
+    await dialogs.alert(
+      "当前环境尚未保存部署配置，请先点击「部署配置」保存远程目录后再设置默认日志路径。",
+      "请先保存部署配置"
+    );
+    return;
+  }
+  const saved = await api.saveProfile({ ...profile.value, log_path: logSpec });
+  profile.value = saved;
+}
+
 /* ---------- 部署状态（由全局 deployStore 持久维护，切换项目不丢失） ---------- */
 const deployState = computed(() => deployStore.getState(project.value?.id ?? -1));
 const engineSteps = computed(() => deployState.value.engineSteps);
@@ -396,7 +412,8 @@ onMounted(async () => {
     scrollTermToBottom();
   }
   const unlisten = await onFileDrop((ev) => {
-    const blocked = running.value || editing.value || cloning.value || showProfile.value || showConfirm.value;
+    const blocked =
+      running.value || editing.value || cloning.value || showProfile.value || showConfirm.value || showRemoteLog.value;
     if (blocked) {
       dragOver.value = false;
       return;
@@ -453,6 +470,7 @@ onUnmounted(() => {
         </div>
       </div>
       <div class="head-right">
+        <button class="btn ghost sm" :disabled="!serverId" @click="showRemoteLog = true">运行日志</button>
         <button class="btn ghost sm" :disabled="running || !serverId" @click="showProfile = true">部署配置</button>
         <button class="btn ghost sm" :disabled="running" @click="editing = true">编辑项目</button>
         <button class="btn ghost sm" :disabled="running" @click="cloning = true">克隆</button>
@@ -658,6 +676,23 @@ onUnmounted(() => {
       :package-target-name="pkgInfo?.name"
       @cancel="showConfirm = false"
       @confirm="doStart"
+    />
+    <RemoteLogDrawer
+      v-if="showRemoteLog && currentServer"
+      :server-id="currentServer.id"
+      :server-name="currentServer.name"
+      :server-type="currentServer.server_type"
+      :title="`${project.name}（${env === 'default' ? '默认环境' : env}）`"
+      :discover-req="{
+        base_dir: remoteDir.trim() || profile?.remote_dir || null,
+        restart_command: profile?.restart_command || null,
+        configured_log_path: profile?.log_path || null,
+      }"
+      :initial-source="parseLogSpec(profile?.log_path)"
+      :saved-default-spec="profile?.log_path ?? ''"
+      :can-save-default="!!profile"
+      @close="showRemoteLog = false"
+      @save-default="onSaveProjectLogDefault"
     />
   </div>
 </template>

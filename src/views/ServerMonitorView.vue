@@ -3,19 +3,23 @@ import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { api } from "@/ipc";
 import { useAppStore } from "@/stores/app";
 import { useDialogs } from "@/stores/dialogs";
-import type {
-  DockerContainer,
-  LinkedProjectStatus,
-  RemoteProcess,
-  RemoteService,
-  RemoteServiceStatus,
-  ServerActionRequest,
-  ServerActionResult,
-  ServerSnapshot,
-  ServiceCategory,
-  SystemdService,
+import {
+  parseLogSpec,
+  type DockerContainer,
+  type LinkedProjectStatus,
+  type LogDiscoverRequest,
+  type LogSource,
+  type RemoteProcess,
+  type RemoteService,
+  type RemoteServiceStatus,
+  type ServerActionRequest,
+  type ServerActionResult,
+  type ServerSnapshot,
+  type ServiceCategory,
+  type SystemdService,
 } from "@/ipc/types";
 import RemoteServiceModal, { type RemoteServicePrefill } from "@/components/RemoteServiceModal.vue";
+import RemoteLogDrawer from "@/components/RemoteLogDrawer.vue";
 
 type TabKind = "services" | "processes" | "systemd" | "docker";
 
@@ -47,10 +51,19 @@ const systemdFilter = ref<"all" | "active" | "failed" | "inactive">("all");
 const systemdQuery = ref("");
 const systemdHideSystem = ref(true);
 
-/* ---------- 固定服务弹窗 ---------- */
+/* ---------- 固定服务弹窗 & 远程日志抽屉 ---------- */
 const serviceModal = ref<{
   service: RemoteService | null;
   prefill: RemoteServicePrefill | null;
+} | null>(null);
+
+const logDrawer = ref<{
+  title: string;
+  discoverReq: LogDiscoverRequest;
+  initialSource: LogSource | null;
+  savedDefaultSpec: string;
+  canSaveDefault: boolean;
+  onSaveDefault?: (spec: string) => Promise<void>;
 } | null>(null);
 
 let refreshSeq = 0;
@@ -164,6 +177,7 @@ watch(selectedServerId, (id, prev) => {
   snapshot.value = null;
   error.value = "";
   actionBanner.value = null;
+  logDrawer.value = null;
   expandedPid.value = null;
   procCategory.value = "all";
   procQuery.value = "";
@@ -475,8 +489,110 @@ function pinFromProject(item: LinkedProjectStatus) {
     match_value: isExtract ? "nginx.service" : item.jar_name || item.remote_dir,
     work_dir: item.remote_dir,
     restart_command: item.restart_command,
+    log_path: item.log_path,
   };
   serviceModal.value = { service: null, prefill };
+}
+
+function openRemoteServiceLog(item: RemoteServiceStatus) {
+  const svc = item.service;
+  const fallbackUnit =
+    item.matched_unit ?? (svc.match_type === "systemd" ? svc.match_value : null);
+  const parsed = parseLogSpec(svc.log_path);
+  logDrawer.value = {
+    title: svc.name,
+    discoverReq: {
+      base_dir: svc.work_dir || null,
+      pid: item.pids[0] ?? null,
+      systemd_unit: fallbackUnit,
+      restart_command: svc.restart_command || null,
+      configured_log_path: svc.log_path || null,
+    },
+    initialSource:
+      parsed ??
+      (fallbackUnit
+        ? { kind: "systemd", unit: fallbackUnit.endsWith(".service") ? fallbackUnit : `${fallbackUnit}.service` }
+        : null),
+    savedDefaultSpec: svc.log_path,
+    canSaveDefault: true,
+    onSaveDefault: async (spec: string) => {
+      await api.saveRemoteService({
+        id: svc.id,
+        server_id: svc.server_id,
+        name: svc.name,
+        category: svc.category,
+        match_type: svc.match_type,
+        match_value: svc.match_value,
+        start_command: svc.start_command,
+        stop_command: svc.stop_command,
+        restart_command: svc.restart_command,
+        log_path: spec,
+        work_dir: svc.work_dir,
+        sort_order: svc.sort_order,
+      });
+      if (logDrawer.value) logDrawer.value.savedDefaultSpec = spec;
+      refresh(true);
+    },
+  };
+}
+
+function openLinkedProjectLog(proj: LinkedProjectStatus) {
+  const sid = selectedServerId.value;
+  logDrawer.value = {
+    title: `${proj.project_name}（${proj.env_name === "default" ? "默认环境" : proj.env_name}）`,
+    discoverReq: {
+      base_dir: proj.remote_dir || null,
+      pid: proj.pids[0] ?? null,
+      restart_command: proj.restart_command || null,
+      configured_log_path: proj.log_path || null,
+    },
+    initialSource: parseLogSpec(proj.log_path),
+    savedDefaultSpec: proj.log_path,
+    canSaveDefault: true,
+    onSaveDefault: async (spec: string) => {
+      if (!sid) return;
+      const existing = await api.getProfile(proj.project_id, sid, proj.env_name);
+      if (existing) {
+        await api.saveProfile({ ...existing, log_path: spec });
+        if (logDrawer.value) logDrawer.value.savedDefaultSpec = spec;
+        refresh(true);
+      }
+    },
+  };
+}
+
+function openProcessLog(p: RemoteProcess) {
+  logDrawer.value = {
+    title: `${p.display_name}（PID ${p.pid}）`,
+    discoverReq: {
+      base_dir: p.cwd || null,
+      pid: p.pid,
+      systemd_unit: p.systemd_unit,
+    },
+    initialSource: null,
+    savedDefaultSpec: "",
+    canSaveDefault: false,
+  };
+}
+
+function openSystemdLog(u: SystemdService) {
+  logDrawer.value = {
+    title: u.unit,
+    discoverReq: { systemd_unit: u.unit },
+    initialSource: { kind: "systemd", unit: u.unit },
+    savedDefaultSpec: "",
+    canSaveDefault: false,
+  };
+}
+
+function openDockerLog(c: DockerContainer) {
+  logDrawer.value = {
+    title: `容器 ${c.name}`,
+    discoverReq: { docker_id: c.id },
+    initialSource: { kind: "docker", container_id: c.id },
+    savedDefaultSpec: "",
+    canSaveDefault: false,
+  };
 }
 
 onMounted(() => {
@@ -729,6 +845,9 @@ onUnmounted(() => {
                 </div>
               </div>
               <div class="svc-ops">
+                <button class="btn ghost sm" :disabled="acting" @click="openRemoteServiceLog(item)">
+                  日志
+                </button>
                 <button
                   v-if="item.service.category === 'nginx'"
                   class="btn ghost sm"
@@ -820,6 +939,9 @@ onUnmounted(() => {
                 </div>
               </div>
               <div class="svc-ops">
+                <button class="btn ghost sm" :disabled="acting" @click="openLinkedProjectLog(proj)">
+                  日志
+                </button>
                 <button
                   v-if="proj.deploy_mode === 'extract'"
                   class="btn ghost sm"
@@ -925,6 +1047,9 @@ onUnmounted(() => {
                     </td>
                     <td class="mono muted">{{ fmtUptime(p.uptime_secs) }}</td>
                     <td class="ops-cell" @click.stop>
+                      <button class="btn ghost sm" :disabled="acting" @click="openProcessLog(p)">
+                        日志
+                      </button>
                       <button
                         v-if="p.category === 'nginx'"
                         class="btn ghost sm"
@@ -1027,6 +1152,9 @@ onUnmounted(() => {
                   </td>
                   <td class="muted">{{ u.description || "-" }}</td>
                   <td class="ops-cell">
+                    <button class="btn ghost sm" :disabled="acting" @click="openSystemdLog(u)">
+                      日志
+                    </button>
                     <button
                       v-if="u.active_state !== 'active'"
                       class="btn primary sm"
@@ -1088,6 +1216,9 @@ onUnmounted(() => {
                   </td>
                   <td class="mono muted" style="font-size: 12px">{{ c.ports || "-" }}</td>
                   <td class="ops-cell">
+                    <button class="btn ghost sm" :disabled="acting" @click="openDockerLog(c)">
+                      日志
+                    </button>
                     <button v-if="!c.running" class="btn primary sm" :disabled="acting" @click="onDockerOp(c, 'start')">
                       启动
                     </button>
@@ -1112,6 +1243,19 @@ onUnmounted(() => {
         :prefill="serviceModal.prefill"
         @close="serviceModal = null"
         @saved="refresh(true)"
+      />
+      <RemoteLogDrawer
+        v-if="logDrawer && currentServer"
+        :server-id="currentServer.id"
+        :server-name="currentServer.name"
+        :server-type="currentServer.server_type"
+        :title="logDrawer.title"
+        :discover-req="logDrawer.discoverReq"
+        :initial-source="logDrawer.initialSource"
+        :saved-default-spec="logDrawer.savedDefaultSpec"
+        :can-save-default="logDrawer.canSaveDefault"
+        @close="logDrawer = null"
+        @save-default="(spec) => logDrawer?.onSaveDefault?.(spec)"
       />
     </template>
   </div>
