@@ -54,6 +54,8 @@ const serviceModal = ref<{
 } | null>(null);
 
 let refreshSeq = 0;
+let refreshInFlight = false;
+let actionSeq = 0;
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 let reloadTimer: ReturnType<typeof setTimeout> | null = null;
 let disposed = false;
@@ -99,7 +101,7 @@ function resetAutoRefresh() {
     return;
   }
   pollTimer = setInterval(() => {
-    if (!loading.value && !acting.value && !serviceModal.value) {
+    if (!refreshInFlight && !loading.value && !acting.value && !serviceModal.value) {
       refresh(true);
     }
   }, autoRefreshSec.value * 1000);
@@ -109,6 +111,7 @@ async function refresh(silent = false) {
   const sid = selectedServerId.value;
   if (!sid) return;
   const seq = ++refreshSeq;
+  refreshInFlight = true;
   if (!silent) {
     loading.value = true;
     error.value = "";
@@ -134,6 +137,7 @@ async function refresh(silent = false) {
     error.value = String(e);
   } finally {
     if (!disposed && seq === refreshSeq) {
+      refreshInFlight = false;
       loading.value = false;
     }
   }
@@ -153,6 +157,9 @@ function initSelectedServer() {
 watch(selectedServerId, (id, prev) => {
   if (id === prev) return;
   clearTimers();
+  refreshInFlight = false;
+  actionSeq += 1;
+  acting.value = false;
   autoRefreshSec.value = 0;
   snapshot.value = null;
   error.value = "";
@@ -269,6 +276,16 @@ function barLevel(pct: number): string {
   return "normal";
 }
 
+function isProtectedSystemdUnit(unit: string): boolean {
+  const lower = unit.toLowerCase();
+  return (
+    lower === "ssh.service" ||
+    lower === "sshd.service" ||
+    lower === "bt.service" ||
+    lower === "bt-panel.service"
+  );
+}
+
 /* ---------- 运维动作执行与安全确认 ---------- */
 async function runAction(
   action: ServerActionRequest,
@@ -286,14 +303,15 @@ async function runAction(
       title: `${prodPrefix}${confirm.title}`,
       danger: confirm.danger,
     });
-    if (!ok) return;
+    if (!ok || disposed || sid !== selectedServerId.value || acting.value) return;
   }
 
+  const seq = ++actionSeq;
   acting.value = true;
   actionBanner.value = null;
   try {
     const res = await api.executeServerAction(sid, action);
-    if (disposed || sid !== selectedServerId.value) return;
+    if (disposed || seq !== actionSeq || sid !== selectedServerId.value) return;
     actionBanner.value = { ...res, showOutput: !res.ok && !!res.output };
     if (reloadTimer) clearTimeout(reloadTimer);
     reloadTimer = setTimeout(() => {
@@ -302,7 +320,7 @@ async function runAction(
       }
     }, 800);
   } catch (e) {
-    if (disposed || sid !== selectedServerId.value) return;
+    if (disposed || seq !== actionSeq || sid !== selectedServerId.value) return;
     actionBanner.value = {
       ok: false,
       exit_code: -1,
@@ -312,7 +330,9 @@ async function runAction(
       showOutput: true,
     };
   } finally {
-    acting.value = false;
+    if (!disposed && seq === actionSeq) {
+      acting.value = false;
+    }
   }
 }
 
@@ -466,6 +486,8 @@ onMounted(() => {
 onUnmounted(() => {
   disposed = true;
   refreshSeq += 1;
+  refreshInFlight = false;
+  actionSeq += 1;
   clearTimers();
 });
 </script>
@@ -992,6 +1014,7 @@ onUnmounted(() => {
                         {{ categoryMeta[u.category]?.label ?? u.category }}
                       </span>
                       <span class="p-main-name">{{ u.unit }}</span>
+                      <span v-if="isProtectedSystemdUnit(u.unit)" class="tag red" title="远程访问关键服务，禁止停止">受保护</span>
                     </div>
                   </td>
                   <td>
@@ -1026,7 +1049,8 @@ onUnmounted(() => {
                     <button
                       v-if="u.active_state === 'active'"
                       class="btn danger-ghost sm"
-                      :disabled="acting"
+                      :disabled="acting || isProtectedSystemdUnit(u.unit)"
+                      :title="isProtectedSystemdUnit(u.unit) ? '禁止停止远程访问关键服务，防止服务器失联' : ''"
                       @click="onSystemdOp(u.unit, 'stop')"
                     >
                       停止

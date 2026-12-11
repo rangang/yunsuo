@@ -44,20 +44,22 @@ impl SshPool {
             .clone()
     }
 
-    /// 驱逐并断开指定服务器的缓存会话（服务器编辑或删除后调用）
+    /// 驱逐并后台断开指定服务器的缓存会话（不阻塞编辑/删除服务器操作）
     pub async fn invalidate(&self, server_id: i64) {
         let removed = {
             let mut map = self.slots.lock().unwrap();
             map.remove(&server_id)
         };
         if let Some(slot) = removed {
-            let mut guard = slot.lock().await;
-            if let Some(sess) = guard.take() {
-                let _ = sess
-                    .handle
-                    .disconnect(russh::Disconnect::ByApplication, "invalidated", "")
-                    .await;
-            }
+            tokio::spawn(async move {
+                let mut guard = slot.lock().await;
+                if let Some(sess) = guard.take() {
+                    let _ = sess
+                        .handle
+                        .disconnect(russh::Disconnect::ByApplication, "invalidated", "")
+                        .await;
+                }
+            });
         }
     }
 
@@ -188,25 +190,34 @@ fn sh_quote(s: &str) -> String {
 fn validate_systemd_unit(unit: &str) -> Result<String, String> {
     let trimmed = unit.trim();
     if trimmed.is_empty()
+        || trimmed.starts_with('-')
         || trimmed.contains("..")
         || !trimmed
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
     {
-        return Err("systemd 服务名包含非法字符（仅允许 ASCII 字母、数字及 . _ - @）".into());
+        return Err("systemd 服务名包含非法字符（不能以 - 开头，仅允许 ASCII 字母、数字及 . _ - @）".into());
     }
     Ok(normalize_unit(trimmed))
+}
+
+fn is_protected_systemd_unit(unit: &str) -> bool {
+    matches!(
+        unit.to_lowercase().as_str(),
+        "ssh.service" | "sshd.service" | "bt.service" | "bt-panel.service"
+    )
 }
 
 fn validate_docker_id(id: &str) -> Result<String, String> {
     let trimmed = id.trim();
     if trimmed.is_empty()
+        || trimmed.starts_with('-')
         || trimmed.contains("..")
         || !trimmed
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     {
-        return Err("Docker 容器标识包含非法字符".into());
+        return Err("Docker 容器标识包含非法字符（不能以 - 开头）".into());
     }
     Ok(trimmed.to_string())
 }
@@ -220,6 +231,9 @@ pub fn build_action_script(
     match action {
         ServerActionRequest::Systemd { unit, op } => {
             let safe_unit = validate_systemd_unit(unit)?;
+            if op == "stop" && is_protected_systemd_unit(&safe_unit) {
+                return Err(format!("禁止停止关键远程访问服务（{safe_unit}），防止服务器失联"));
+            }
             let op_label = match op.as_str() {
                 "start" => "启动",
                 "stop" => "停止",
@@ -254,7 +268,7 @@ pub fn build_action_script(
                 "kill" => ("9", "强制终止 (SIGKILL)"),
                 _ => return Err(format!("不支持的进程信号: {signal}")),
             };
-            // NOTE: 远端二次核验进程名，防止 PID 复用或误操作干掉 sshd / systemd / 宝塔主进程导致失联
+            // NOTE: 远端二次核验进程名，覆盖 OpenSSH 9.8+ sshd-session 与宝塔 task.py，防服务器失联
             let script = format!(
                 "{SUDO_PREFIX_SH}\
                  PID={pid}\n\
@@ -263,10 +277,10 @@ pub fn build_action_script(
                  P_COMM=$(tr '[:upper:]' '[:lower:]' < \"/proc/$PID/comm\" 2>/dev/null | tr -d '\\n' || true)\n\
                  P_CMD=$(tr '\\0' ' ' < \"/proc/$PID/cmdline\" 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)\n\
                  case \"$P_COMM\" in\n\
-                   sshd|systemd|init|bt-panel|bt-task) echo \"PROTECTED_PROCESS: $P_COMM\"; exit 1 ;;\n\
+                   sshd*|systemd|init|bt-panel|bt-task) echo \"PROTECTED_PROCESS: $P_COMM\"; exit 1 ;;\n\
                  esac\n\
                  case \"$P_CMD\" in\n\
-                   */sshd*|*bt-panel*|*bt-task*) echo \"PROTECTED_PROCESS: $P_CMD\"; exit 1 ;;\n\
+                   */sshd*|*sshd-session*|*bt-panel*|*bt-task*|*panel/task.py*) echo \"PROTECTED_PROCESS: $P_CMD\"; exit 1 ;;\n\
                  esac\n\
                  $SUDO kill -{sig_num} \"$PID\" 2>&1\n"
             );
@@ -301,6 +315,9 @@ pub fn build_action_script(
                 }
                 _ if svc.match_type == "systemd" && !svc.match_value.trim().is_empty() => {
                     let safe_unit = validate_systemd_unit(&svc.match_value)?;
+                    if op == "stop" && is_protected_systemd_unit(&safe_unit) {
+                        return Err(format!("禁止停止关键远程访问服务（{safe_unit}），防止服务器失联"));
+                    }
                     format!(
                         "{SUDO_PREFIX_SH}$SUDO systemctl {op} {} 2>&1\n",
                         sh_quote(&safe_unit)
@@ -393,7 +410,7 @@ fi
 echo "===YS_PROC_META==="
 PIDS=$(ps -eo pid=,rss=,comm= --sort=-rss 2>/dev/null | awk '$2>0{print $1}' | head -n 80)
 if [ -z "$PIDS" ]; then
-  PIDS=$(ps -eo pid=,rss= 2>/dev/null | awk '$2>0{print $1}' | head -n 80)
+  PIDS=$(ps -eo rss=,pid= 2>/dev/null | sort -rn | awk '$1>0{print $2}' | head -n 80)
 fi
 for p in $PIDS; do
   CWD=$(readlink "/proc/$p/cwd" 2>/dev/null | tr '\t\r\n' '   ' || true)
@@ -407,9 +424,9 @@ for p in $PIDS; do
 done
 
 echo "===YS_SYSTEMD==="
-if command -v systemctl >/dev/null 2>&1; then
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
   echo "HAS_SYSTEMD=1"
-  systemctl list-units --type=service --all --no-pager --no-legend --plain 2>/dev/null | head -n 300 || true
+  systemctl list-units --type=service --state=loaded --no-pager --no-legend --plain 2>/dev/null | head -n 1000 || true
 fi
 
 echo "===YS_DOCKER==="
@@ -687,10 +704,14 @@ fn parse_ports(lines: &[&str]) -> (HashMap<u32, Vec<u16>>, usize) {
         } else if cols[0].starts_with("tcp") || cols[0].starts_with("udp") {
             if let Some(port) = extract_port_from_addr(cols[3]) {
                 all_ports.insert(port);
-                if let Some(last) = cols.last() {
-                    if let Some((pid_str, _)) = last.split_once('/') {
-                        if let Ok(pid) = pid_str.parse::<u32>() {
-                            map.entry(pid).or_default().insert(port);
+                // 兼容 netstat 第 7 列含空格的进程名（如 `101/nginx: master`）
+                for tok in cols.iter().skip(5) {
+                    if let Some((pid_str, prog)) = tok.split_once('/') {
+                        if !prog.is_empty() && pid_str.chars().all(|c| c.is_ascii_digit()) {
+                            if let Ok(pid) = pid_str.parse::<u32>() {
+                                map.entry(pid).or_default().insert(port);
+                                break;
+                            }
                         }
                     }
                 }
@@ -895,10 +916,13 @@ fn detect_system_and_protected(pid: u32, comm: &str, args: &str) -> (bool, bool)
     let lc = comm.to_lowercase();
     let la = args.to_lowercase();
     let protected = pid <= 1
-        || matches!(lc.as_str(), "sshd" | "systemd" | "init" | "bt-panel" | "bt-task")
+        || lc.starts_with("sshd")
+        || matches!(lc.as_str(), "systemd" | "init" | "bt-panel" | "bt-task")
         || la.contains("/sshd")
+        || la.contains("sshd-session")
         || la.contains("bt-panel")
-        || la.contains("bt-task");
+        || la.contains("bt-task")
+        || la.contains("panel/task.py");
 
     let is_system = protected
         || lc.starts_with("systemd-")
@@ -934,8 +958,22 @@ fn classify_process(comm: &str, args: &str, cwd: &str) -> (String, String) {
     let lc = comm.to_lowercase();
     let la = args.to_lowercase();
 
-    // 1. Nginx
-    if lc == "nginx" || la.contains("nginx:") || la.contains("/nginx") {
+    // 1. Nginx（严格匹配进程名、首词可执行文件 basename 或官方进程标题，避免日志查看/配置路径误判）
+    let first_bin = args
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(':')
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+    if lc == "nginx"
+        || first_bin == "nginx"
+        || la.contains("nginx: master process")
+        || la.contains("nginx: worker process")
+        || la.contains("nginx: cache ")
+    {
         return ("nginx".into(), "Nginx".into());
     }
 
@@ -1929,5 +1967,124 @@ nginx.service loaded active running Nginx
         pool.invalidate(1).await;
         let slot1_new = pool.slot_for(1);
         assert!(!std::sync::Arc::ptr_eq(&slot1, &slot1_new));
+    }
+
+    #[tokio::test]
+    async fn ssh_pool_invalidate_does_not_block_on_busy_slot() {
+        let pool = SshPool::new();
+        let busy_slot = pool.slot_for(99);
+        let _held_guard = busy_slot.lock().await;
+
+        // 即使旧槽位正卡在网络请求锁内，invalidate 也必须立即返回，不阻塞编辑/删除服务器
+        let res = tokio::time::timeout(Duration::from_millis(200), pool.invalidate(99)).await;
+        assert!(res.is_ok(), "invalidate blocked on busy slot");
+
+        let fresh_slot = pool.slot_for(99);
+        assert!(!std::sync::Arc::ptr_eq(&busy_slot, &fresh_slot));
+        assert!(fresh_slot.try_lock().is_ok());
+    }
+
+    #[test]
+    fn protect_openssh98_systemd_ssh_and_block_leading_dash_options() {
+        use crate::model::ServerActionRequest;
+
+        let (sys1, prot1) = detect_system_and_protected(500, "sshd-session", "sshd-session: root@pts/0");
+        assert!(sys1 && prot1);
+        let (sys2, prot2) =
+            detect_system_and_protected(501, "python3", "/www/server/panel/pyenv/bin/python /www/server/panel/task.py");
+        assert!(sys2 && prot2);
+
+        let (_, kill_script) = build_action_script(
+            &ServerActionRequest::ProcessSignal {
+                pid: 1234,
+                signal: "kill".into(),
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(kill_script.contains("sshd*"));
+        assert!(kill_script.contains("panel/task.py"));
+
+        // 禁止通过 systemd 停止 ssh/sshd 服务导致失联
+        assert!(build_action_script(
+            &ServerActionRequest::Systemd {
+                unit: "sshd.service".into(),
+                op: "stop".into(),
+            },
+            None,
+            None
+        )
+        .is_err());
+        assert!(build_action_script(
+            &ServerActionRequest::Systemd {
+                unit: "ssh".into(),
+                op: "stop".into(),
+            },
+            None,
+            None
+        )
+        .is_err());
+
+        // 拒绝以 '-' 开头防止参数/选项注入
+        assert!(build_action_script(
+            &ServerActionRequest::Systemd {
+                unit: "-f".into(),
+                op: "restart".into(),
+            },
+            None,
+            None
+        )
+        .is_err());
+        assert!(build_action_script(
+            &ServerActionRequest::Docker {
+                container_id: "--all".into(),
+                op: "stop".into(),
+            },
+            None,
+            None
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn parse_netstat_with_spaces_and_strict_nginx_classification() {
+        let raw = r#"
+===YS_SYS===
+HOSTNAME=legacy-box
+===YS_PORTS===
+tcp        0      0 0.0.0.0:80              0.0.0.0:*               LISTEN      101/nginx: master
+tcp6       0      0 :::443                  :::*                    LISTEN      101/nginx: master
+===YS_PROCS===
+ 101    1 root      0.1  0.2   10000   100 nginx           nginx: master process /usr/sbin/nginx
+ 201    1 root      0.1  0.1    2000   100 tail            tail -f /var/log/nginx/error.log
+ 202    1 root      1.0  3.0  300000   100 java            java -Dnginx.conf=/etc/nginx/nginx.conf -jar /opt/demo/demo.jar
+ 203    1 root      0.5  1.0   80000   100 node            node /opt/nginx-ui/server.js
+===YS_PROC_META===
+===YS_SYSTEMD===
+===YS_DOCKER===
+"#;
+        let parsed = parse_probe(raw);
+        let nginx = parsed.processes.iter().find(|p| p.pid == 101).unwrap();
+        assert_eq!(nginx.category, "nginx");
+        assert_eq!(nginx.ports, vec![80, 443]);
+
+        let tail = parsed.processes.iter().find(|p| p.pid == 201).unwrap();
+        assert_eq!(tail.category, "other");
+
+        let java = parsed.processes.iter().find(|p| p.pid == 202).unwrap();
+        assert_eq!(java.category, "java");
+
+        let node = parsed.processes.iter().find(|p| p.pid == 203).unwrap();
+        assert_eq!(node.category, "node");
+    }
+
+    #[test]
+    fn probe_script_checks_systemd_runtime_and_sorts_fallback_meta() {
+        let script = build_probe_script();
+        assert!(script.contains("[ -d /run/systemd/system ]"));
+        assert!(script.contains("--state=loaded"));
+        assert!(!script.contains("head -n 300"));
+        assert!(script.contains("sort -rn"));
     }
 }

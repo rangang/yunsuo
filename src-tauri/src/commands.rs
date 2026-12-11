@@ -29,7 +29,8 @@ pub fn list_servers(state: State<AppState>) -> Result<Vec<Server>, String> {
 
 #[tauri::command]
 pub async fn save_server(state: State<'_, AppState>, input: ServerInput) -> Result<Server, String> {
-    let (id, server) = {
+    let existing_id = input.id;
+    let res: Result<(i64, Server), String> = {
         let db = state.db.lock().unwrap();
         let id = match input.id {
             Some(id) => {
@@ -45,11 +46,21 @@ pub async fn save_server(state: State<'_, AppState>, input: ServerInput) -> Resu
             }
         }
         let server = store::get_server(&db, id)?;
-        (id, server)
+        Ok((id, server))
     };
-    // 凭据或地址可能已变更，主动驱逐该服务器的缓存 SSH 会话
-    state.ssh_pool.invalidate(id).await;
-    Ok(server)
+    // 即使在 update_server 后 vault 写入失败，只要改过旧服务器配置也主动驱逐缓存连接
+    match res {
+        Ok((id, server)) => {
+            state.ssh_pool.invalidate(id).await;
+            Ok(server)
+        }
+        Err(e) => {
+            if let Some(id) = existing_id {
+                state.ssh_pool.invalidate(id).await;
+            }
+            Err(e)
+        }
+    }
 }
 
 #[tauri::command]
@@ -553,8 +564,11 @@ pub fn save_remote_service(
     if input.match_value.is_empty() {
         return Err("请填写状态匹配值（systemd 服务名、进程关键字或监听端口）".into());
     }
-    if input.match_type == "port" && input.match_value.parse::<u16>().is_err() {
-        return Err("监听端口必须是 1~65535 之间的整数".into());
+    if input.match_type == "port" {
+        match input.match_value.parse::<u16>() {
+            Ok(p) if p > 0 => {}
+            _ => return Err("监听端口必须是 1~65535 之间的整数".into()),
+        }
     }
     let db = state.db.lock().unwrap();
     store::save_remote_service(&db, &input)
