@@ -5,6 +5,7 @@ pub mod builder;
 pub mod commands;
 pub mod mcp;
 pub mod model;
+pub mod package;
 pub mod pipeline;
 pub mod runner;
 pub mod scripts;
