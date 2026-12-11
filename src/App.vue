@@ -5,6 +5,7 @@ import { useDeployStore } from "@/stores/deploy";
 import { useLocalRunStore } from "@/stores/localRun";
 import Sidebar from "@/components/Sidebar.vue";
 import LocalRunView from "@/views/LocalRunView.vue";
+import ServerMonitorView from "@/views/ServerMonitorView.vue";
 import ServersView from "@/views/ServersView.vue";
 import ProjectView from "@/views/ProjectView.vue";
 import HistoryView from "@/views/HistoryView.vue";
@@ -29,6 +30,7 @@ onMounted(() => {
     <Sidebar @add-project="showProjectModal = true" />
     <ProjectView v-if="store.view.kind === 'project'" :key="store.view.id" />
     <LocalRunView v-else-if="store.view.kind === 'local-run'" />
+    <ServerMonitorView v-else-if="store.view.kind === 'monitor'" />
     <ServersView v-else-if="store.view.kind === 'servers'" />
     <HistoryView v-else-if="store.view.kind === 'history'" />
     <SettingsView v-else />
