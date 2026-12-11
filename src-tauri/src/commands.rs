@@ -1,20 +1,23 @@
 use crate::model::{
     DeployOptions, DeployProfile, DetectResult, HistoryRecord, LocalLogLine, LocalService,
     LocalServiceInput, LocalServiceState, PackageInspectResult, ProfileInput, Project,
-    ProjectInput, ScannedMavenModule, Server, ServerInput, TestResult,
+    ProjectInput, RemoteService, RemoteServiceInput, ScannedMavenModule, Server,
+    ServerActionRequest, ServerActionResult, ServerInput, ServerSnapshot, TestResult,
 };
 use crate::pipeline::DeployControl;
-use crate::{bt, builder, package, runner, ssh, store, vault};
+use crate::{bt, builder, monitor, package, runner, ssh, store, vault};
 use rusqlite::Connection;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tauri::{AppHandle, State};
 
 pub struct AppState {
     pub db: Arc<Mutex<Connection>>,
     pub deploy: Arc<Mutex<Option<DeployControl>>>,
     pub runner: Arc<runner::ServiceManager>,
+    pub ssh_pool: Arc<monitor::SshPool>,
     pub log_dir: PathBuf,
 }
 
@@ -25,29 +28,39 @@ pub fn list_servers(state: State<AppState>) -> Result<Vec<Server>, String> {
 }
 
 #[tauri::command]
-pub fn save_server(state: State<AppState>, input: ServerInput) -> Result<Server, String> {
-    let db = state.db.lock().unwrap();
-    let id = match input.id {
-        Some(id) => {
-            store::update_server(&db, id, &input)?;
-            id
+pub async fn save_server(state: State<'_, AppState>, input: ServerInput) -> Result<Server, String> {
+    let (id, server) = {
+        let db = state.db.lock().unwrap();
+        let id = match input.id {
+            Some(id) => {
+                store::update_server(&db, id, &input)?;
+                id
+            }
+            None => store::insert_server(&db, &input)?,
+        };
+        if let Some(secret) = input.secret.as_deref() {
+            if !secret.is_empty() {
+                vault::set_secret(id, secret)?;
+                store::set_has_credential(&db, id, true)?;
+            }
         }
-        None => store::insert_server(&db, &input)?,
+        let server = store::get_server(&db, id)?;
+        (id, server)
     };
-    if let Some(secret) = input.secret.as_deref() {
-        if !secret.is_empty() {
-            vault::set_secret(id, secret)?;
-            store::set_has_credential(&db, id, true)?;
-        }
-    }
-    store::get_server(&db, id)
+    // 凭据或地址可能已变更，主动驱逐该服务器的缓存 SSH 会话
+    state.ssh_pool.invalidate(id).await;
+    Ok(server)
 }
 
 #[tauri::command]
-pub fn delete_server(state: State<AppState>, id: i64) -> Result<(), String> {
-    let db = state.db.lock().unwrap();
-    store::delete_server(&db, id)?;
-    vault::delete_secret(id)
+pub async fn delete_server(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    {
+        let db = state.db.lock().unwrap();
+        store::delete_server(&db, id)?;
+        vault::delete_secret(id)?;
+    }
+    state.ssh_pool.invalidate(id).await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -514,6 +527,166 @@ pub fn open_local_url(url: String) -> Result<(), String> {
         .spawn()
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/* ==================== 服务器运行监控与固定常用服务 ==================== */
+
+#[tauri::command]
+pub fn list_remote_services(
+    state: State<AppState>,
+    server_id: i64,
+) -> Result<Vec<RemoteService>, String> {
+    let db = state.db.lock().unwrap();
+    store::list_remote_services(&db, server_id)
+}
+
+#[tauri::command]
+pub fn save_remote_service(
+    state: State<AppState>,
+    mut input: RemoteServiceInput,
+) -> Result<RemoteService, String> {
+    input.name = input.name.trim().to_string();
+    input.match_value = input.match_value.trim().to_string();
+    if input.name.is_empty() {
+        return Err("请填写服务名称".into());
+    }
+    if input.match_value.is_empty() {
+        return Err("请填写状态匹配值（systemd 服务名、进程关键字或监听端口）".into());
+    }
+    if input.match_type == "port" && input.match_value.parse::<u16>().is_err() {
+        return Err("监听端口必须是 1~65535 之间的整数".into());
+    }
+    let db = state.db.lock().unwrap();
+    store::save_remote_service(&db, &input)
+}
+
+#[tauri::command]
+pub fn delete_remote_service(state: State<AppState>, id: i64) -> Result<(), String> {
+    let db = state.db.lock().unwrap();
+    store::delete_remote_service(&db, id)
+}
+
+#[tauri::command]
+pub async fn get_server_snapshot(
+    state: State<'_, AppState>,
+    server_id: i64,
+) -> Result<ServerSnapshot, String> {
+    let (server, secret, remote_services, linked_profiles) = {
+        let db = state.db.lock().unwrap();
+        let server = store::get_server(&db, server_id)?;
+        let secret = vault::get_secret(server_id)?;
+        let remote_services = store::list_remote_services(&db, server_id)?;
+        let profiles = store::list_profiles_by_server(&db, server_id)?;
+        let mut linked = Vec::with_capacity(profiles.len());
+        for prof in profiles {
+            if let Ok(proj) = store::get_project(&db, prof.project_id) {
+                linked.push((prof, proj));
+            }
+        }
+        (server, secret, remote_services, linked)
+    };
+
+    let start = Instant::now();
+    let script = monitor::build_probe_script();
+    let (code, output) = monitor::exec_on_server(
+        &state.ssh_pool,
+        &server,
+        secret.as_deref(),
+        &script,
+        25,
+        true,
+    )
+    .await?;
+    let latency_ms = start.elapsed().as_millis() as u64;
+    if code != 0 && !output.contains("===YS_SYS===") {
+        let snippet: String = output.trim().chars().take(240).collect();
+        return Err(format!("服务器采集失败（退出码 {code}）: {snippet}"));
+    }
+
+    let probe = monitor::parse_probe(&output);
+    let sampled_at = chrono::Local::now().format("%H:%M:%S").to_string();
+    Ok(monitor::assemble_snapshot(
+        &server,
+        sampled_at,
+        latency_ms,
+        probe,
+        remote_services,
+        linked_profiles,
+    ))
+}
+
+#[tauri::command]
+pub async fn execute_server_action(
+    state: State<'_, AppState>,
+    server_id: i64,
+    action: ServerActionRequest,
+) -> Result<ServerActionResult, String> {
+    let (server, secret, remote_service, linked_profile, mask_secret) = {
+        let db = state.db.lock().unwrap();
+        let server = store::get_server(&db, server_id)?;
+        let secret = vault::get_secret(server_id)?;
+        let mask_secret = store::get_setting(&db, "log_masking", "1") == "1";
+        let remote_service = match &action {
+            ServerActionRequest::RemoteServiceOp { service_id, .. } => {
+                let svc = store::get_remote_service(&db, *service_id)?;
+                if svc.server_id != server_id {
+                    return Err("目标固定服务不属于当前服务器".into());
+                }
+                Some(svc)
+            }
+            _ => None,
+        };
+        let linked_profile = match &action {
+            ServerActionRequest::ProjectRestart {
+                project_id,
+                env_name,
+            } => store::get_profile(&db, *project_id, server_id, env_name)?,
+            _ => None,
+        };
+        (server, secret, remote_service, linked_profile, mask_secret)
+    };
+
+    let (summary, script) =
+        monitor::build_action_script(&action, remote_service.as_ref(), linked_profile.as_ref())?;
+    let start = Instant::now();
+    let (code, mut output) = monitor::exec_on_server(
+        &state.ssh_pool,
+        &server,
+        secret.as_deref(),
+        &script,
+        30,
+        false,
+    )
+    .await?;
+    let duration_ms = start.elapsed().as_millis() as u64;
+
+    if mask_secret {
+        if let Some(sec) = secret.as_deref().filter(|s| !s.is_empty()) {
+            output = output.replace(sec, "***");
+        }
+    }
+
+    if output.contains("PROTECTED_PROCESS") {
+        return Ok(ServerActionResult {
+            ok: false,
+            exit_code: if code == 0 { 1 } else { code },
+            output: output.trim().to_string(),
+            duration_ms,
+            summary: format!("{summary} 被安全拦截：禁止终止系统或面板关键进程"),
+        });
+    }
+
+    Ok(ServerActionResult {
+        ok: code == 0,
+        exit_code: code,
+        output: output.trim().to_string(),
+        duration_ms,
+        summary: if code == 0 {
+            format!("{summary} 成功")
+        } else {
+            format!("{summary} 失败（退出码 {code}）")
+        },
+    })
 }
 
 #[cfg(test)]
