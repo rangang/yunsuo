@@ -276,3 +276,191 @@ pub struct LocalServiceState {
     pub stale_target: bool,
     pub message: Option<String>,
 }
+
+fn default_service_category() -> String {
+    "other".into()
+}
+
+fn default_match_type() -> String {
+    "keyword".into()
+}
+
+/// 远程服务器固定/常用服务配置（停机时仍展示，支持一键启停与日志路径预留）
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoteService {
+    pub id: i64,
+    pub server_id: i64,
+    pub name: String,
+    pub category: String,
+    pub match_type: String,
+    pub match_value: String,
+    pub start_command: String,
+    pub stop_command: String,
+    pub restart_command: String,
+    pub log_path: String,
+    pub work_dir: String,
+    pub sort_order: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RemoteServiceInput {
+    pub id: Option<i64>,
+    pub server_id: i64,
+    pub name: String,
+    #[serde(default = "default_service_category")]
+    pub category: String,
+    #[serde(default = "default_match_type")]
+    pub match_type: String,
+    #[serde(default)]
+    pub match_value: String,
+    #[serde(default)]
+    pub start_command: String,
+    #[serde(default)]
+    pub stop_command: String,
+    #[serde(default)]
+    pub restart_command: String,
+    #[serde(default)]
+    pub log_path: String,
+    #[serde(default)]
+    pub work_dir: String,
+    #[serde(default)]
+    pub sort_order: i64,
+}
+
+/// 服务器系统资源概览
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SystemSummary {
+    pub hostname: String,
+    pub os_name: String,
+    pub uptime_secs: u64,
+    pub load_avg: [f64; 3],
+    pub cpu_cores: u32,
+    pub cpu_percent: Option<f64>,
+    pub mem_total_mb: u64,
+    pub mem_used_mb: u64,
+    pub mem_percent: f64,
+    pub disk_mount: String,
+    pub disk_total_gb: f64,
+    pub disk_used_gb: f64,
+    pub disk_percent: f64,
+}
+
+/// 服务器上发现的单个运行进程（Nginx worker 折叠至 master）
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoteProcess {
+    pub pid: u32,
+    pub ppid: u32,
+    pub user: String,
+    pub category: String,
+    pub display_name: String,
+    pub comm: String,
+    pub args: String,
+    pub cpu_percent: f64,
+    pub mem_percent: f64,
+    pub rss_kb: u64,
+    pub uptime_secs: Option<u64>,
+    pub ports: Vec<u16>,
+    pub cwd: String,
+    pub systemd_unit: Option<String>,
+    pub worker_count: u32,
+    pub is_system: bool,
+    pub protected: bool,
+}
+
+/// 服务器上的 systemd 服务条目
+#[derive(Debug, Clone, Serialize)]
+pub struct SystemdService {
+    pub unit: String,
+    pub load_state: String,
+    pub active_state: String,
+    pub sub_state: String,
+    pub description: String,
+    pub category: String,
+    pub is_system: bool,
+}
+
+/// 服务器上的 Docker 容器摘要
+#[derive(Debug, Clone, Serialize)]
+pub struct DockerContainer {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub status: String,
+    pub running: bool,
+    pub ports: String,
+}
+
+/// 固定常用服务结合实时快照计算出的运行态
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoteServiceStatus {
+    pub service: RemoteService,
+    pub status: String,
+    pub pids: Vec<u32>,
+    pub ports: Vec<u16>,
+    pub cpu_percent: f64,
+    pub rss_kb: u64,
+    pub matched_unit: Option<String>,
+}
+
+/// 绑定到该服务器的云梭项目及其实时推断状态
+#[derive(Debug, Clone, Serialize)]
+pub struct LinkedProjectStatus {
+    pub project_id: i64,
+    pub project_name: String,
+    pub project_type: String,
+    pub deploy_mode: String,
+    pub env_name: String,
+    pub remote_dir: String,
+    pub site_dir: String,
+    pub jar_name: String,
+    pub restart_command: String,
+    pub is_prod: bool,
+    pub status: String,
+    pub pids: Vec<u32>,
+    pub ports: Vec<u16>,
+    pub detail: String,
+}
+
+/// 服务器完整监控快照
+#[derive(Debug, Clone, Serialize)]
+pub struct ServerSnapshot {
+    pub server_id: i64,
+    pub server_name: String,
+    pub server_type: String,
+    pub is_prod_server: bool,
+    pub sampled_at: String,
+    pub latency_ms: u64,
+    pub system: SystemSummary,
+    pub processes: Vec<RemoteProcess>,
+    pub systemd_services: Vec<SystemdService>,
+    pub has_systemd: bool,
+    pub docker_containers: Vec<DockerContainer>,
+    pub has_docker: bool,
+    pub remote_services: Vec<RemoteServiceStatus>,
+    pub linked_projects: Vec<LinkedProjectStatus>,
+    pub total_listening_ports: usize,
+    pub active_business_procs: usize,
+}
+
+/// 受控服务器运维动作（白名单枚举，禁止前端透传裸 shell）
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ServerActionRequest {
+    Systemd { unit: String, op: String },
+    NginxReload,
+    ProcessSignal { pid: u32, signal: String },
+    RemoteServiceOp { service_id: i64, op: String },
+    ProjectRestart { project_id: i64, env_name: String },
+    Docker { container_id: String, op: String },
+}
+
+/// 服务器运维动作执行结果
+#[derive(Debug, Clone, Serialize)]
+pub struct ServerActionResult {
+    pub ok: bool,
+    pub exit_code: i32,
+    pub output: String,
+    pub duration_ms: u64,
+    pub summary: String,
+}
