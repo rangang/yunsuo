@@ -219,3 +219,164 @@ export type LocalRunEvent =
   | { type: "log"; service_id: number; line: LocalLogLine }
   | { type: "log_batch"; service_id: number; lines: LocalLogLine[] }
   | { type: "cleared"; service_id: number };
+
+/* ==================== 服务器运行监控与固定常用服务 ==================== */
+
+export type ServiceCategory =
+  | "nginx"
+  | "nacos"
+  | "java"
+  | "python"
+  | "node"
+  | "database"
+  | "other";
+
+export type RemoteServiceMatchType = "systemd" | "keyword" | "port";
+
+export interface RemoteService {
+  id: number;
+  server_id: number;
+  name: string;
+  category: ServiceCategory;
+  match_type: RemoteServiceMatchType;
+  match_value: string;
+  start_command: string;
+  stop_command: string;
+  restart_command: string;
+  log_path: string;
+  work_dir: string;
+  sort_order: number;
+  created_at: string;
+}
+
+export interface RemoteServiceInput {
+  id?: number;
+  server_id: number;
+  name: string;
+  category: ServiceCategory;
+  match_type: RemoteServiceMatchType;
+  match_value: string;
+  start_command: string;
+  stop_command: string;
+  restart_command: string;
+  log_path: string;
+  work_dir: string;
+  sort_order: number;
+}
+
+export interface SystemSummary {
+  hostname: string;
+  os_name: string;
+  uptime_secs: number;
+  load_avg: [number, number, number];
+  cpu_cores: number;
+  cpu_percent: number | null;
+  mem_total_mb: number;
+  mem_used_mb: number;
+  mem_percent: number;
+  disk_mount: string;
+  disk_total_gb: number;
+  disk_used_gb: number;
+  disk_percent: number;
+}
+
+export interface RemoteProcess {
+  pid: number;
+  ppid: number;
+  user: string;
+  category: ServiceCategory;
+  display_name: string;
+  comm: string;
+  args: string;
+  cpu_percent: number;
+  mem_percent: number;
+  rss_kb: number;
+  uptime_secs: number | null;
+  ports: number[];
+  cwd: string;
+  systemd_unit: string | null;
+  worker_count: number;
+  is_system: boolean;
+  protected: boolean;
+}
+
+export interface SystemdService {
+  unit: string;
+  load_state: string;
+  active_state: string;
+  sub_state: string;
+  description: string;
+  category: ServiceCategory;
+  is_system: boolean;
+}
+
+export interface DockerContainer {
+  id: string;
+  name: string;
+  image: string;
+  status: string;
+  running: boolean;
+  ports: string;
+}
+
+export interface RemoteServiceStatus {
+  service: RemoteService;
+  status: "running" | "stopped" | "failed" | string;
+  pids: number[];
+  ports: number[];
+  cpu_percent: number;
+  rss_kb: number;
+  matched_unit: string | null;
+}
+
+export interface LinkedProjectStatus {
+  project_id: number;
+  project_name: string;
+  project_type: ProjectType;
+  deploy_mode: "extract" | "file";
+  env_name: string;
+  remote_dir: string;
+  site_dir: string;
+  jar_name: string;
+  restart_command: string;
+  is_prod: boolean;
+  status: "running" | "stopped" | "failed" | "nginx_running" | "unknown" | string;
+  pids: number[];
+  ports: number[];
+  detail: string;
+}
+
+export interface ServerSnapshot {
+  server_id: number;
+  server_name: string;
+  server_type: "ssh" | "bt";
+  is_prod_server: boolean;
+  sampled_at: string;
+  latency_ms: number;
+  system: SystemSummary;
+  processes: RemoteProcess[];
+  systemd_services: SystemdService[];
+  has_systemd: boolean;
+  docker_containers: DockerContainer[];
+  has_docker: boolean;
+  remote_services: RemoteServiceStatus[];
+  linked_projects: LinkedProjectStatus[];
+  total_listening_ports: number;
+  active_business_procs: number;
+}
+
+export type ServerActionRequest =
+  | { kind: "systemd"; unit: string; op: "start" | "stop" | "restart" | "reload" }
+  | { kind: "nginx_reload" }
+  | { kind: "process_signal"; pid: number; signal: "term" | "kill" }
+  | { kind: "remote_service_op"; service_id: number; op: "start" | "stop" | "restart" }
+  | { kind: "project_restart"; project_id: number; env_name: string }
+  | { kind: "docker"; container_id: string; op: "start" | "stop" | "restart" };
+
+export interface ServerActionResult {
+  ok: boolean;
+  exit_code: number;
+  output: string;
+  duration_ms: number;
+  summary: string;
+}

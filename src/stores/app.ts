@@ -6,6 +6,7 @@ import type { Project, Server, TestResult } from "@/ipc/types";
 export type View =
   | { kind: "project"; id: number }
   | { kind: "local-run" }
+  | { kind: "monitor" }
   | { kind: "servers" }
   | { kind: "history" }
   | { kind: "settings" };
@@ -47,6 +48,8 @@ export const useAppStore = defineStore("app", () => {
   const projectTargets = ref<Record<number, ProjectTarget>>(loadSavedTargets());
   /** 服务器连接测试结果（跨页面保留） */
   const serverTests = ref<Record<number, { status: "testing" | "done"; result?: TestResult }>>({});
+  /** 服务器监控页当前选中的服务器 ID */
+  const monitorServerId = ref<number | null>(null);
 
   function getProjectTarget(projectId: number): ProjectTarget | null {
     return projectTargets.value[projectId] ?? null;
@@ -83,6 +86,11 @@ export const useAppStore = defineStore("app", () => {
     view.value = { kind: "project", id };
   }
 
+  function openServerMonitor(serverId: number) {
+    monitorServerId.value = serverId;
+    view.value = { kind: "monitor" };
+  }
+
   return {
     servers,
     projects,
@@ -91,10 +99,12 @@ export const useAppStore = defineStore("app", () => {
     projectStatus,
     projectTargets,
     serverTests,
+    monitorServerId,
     getProjectTarget,
     setProjectTarget,
     removeProjectTarget,
     refresh,
     openProject,
+    openServerMonitor,
   };
 });

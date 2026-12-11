@@ -98,6 +98,7 @@ function testClass(s: Server): string {
           <button class="btn ghost sm" :disabled="tests[s.id]?.status === 'testing'" @click="test(s)">
             {{ tests[s.id]?.status === "testing" ? "连接中…" : "测试连接" }}
           </button>
+          <button class="btn ghost sm" @click="store.openServerMonitor(s.id)">运行监控</button>
           <span class="spacer"></span>
           <button class="icon-btn" title="编辑" @click="modal = { mode: 'edit', server: s }">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5z" /></svg>
