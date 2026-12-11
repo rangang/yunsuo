@@ -133,6 +133,7 @@ pub struct DeployProfile {
     pub backup_keep: i64,
     pub is_prod: bool,
     pub strip_root: bool,
+    pub log_path: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -149,6 +150,8 @@ pub struct ProfileInput {
     pub is_prod: bool,
     #[serde(default = "default_true")]
     pub strip_root: bool,
+    #[serde(default)]
+    pub log_path: String,
 }
 
 /// 成品包本地探测结果（供添加项目与部署页选包/拖放自动识别）
@@ -415,6 +418,7 @@ pub struct LinkedProjectStatus {
     pub site_dir: String,
     pub jar_name: String,
     pub restart_command: String,
+    pub log_path: String,
     pub is_prod: bool,
     pub status: String,
     pub pids: Vec<u32>,
@@ -463,4 +467,75 @@ pub struct ServerActionResult {
     pub output: String,
     pub duration_ms: u64,
     pub summary: String,
+}
+
+/* ==================== 远程项目与服务日志查看 ==================== */
+
+/// 受控远程日志源（禁止前端传入裸命令）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LogSource {
+    File { path: String },
+    Systemd { unit: String },
+    Docker { container_id: String },
+}
+
+/// 远程日志自动嗅探上下文请求
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct LogDiscoverRequest {
+    #[serde(default)]
+    pub base_dir: Option<String>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub systemd_unit: Option<String>,
+    #[serde(default)]
+    pub docker_id: Option<String>,
+    #[serde(default)]
+    pub restart_command: Option<String>,
+    #[serde(default)]
+    pub configured_log_path: Option<String>,
+}
+
+/// 嗅探到的候选日志源
+#[derive(Debug, Clone, Serialize)]
+pub struct DiscoveredLogSource {
+    pub source: LogSource,
+    pub label: String,
+    pub origin: String,
+    pub size_bytes: Option<u64>,
+    pub modified_at: Option<String>,
+}
+
+/// 单行远程日志（已剥离 ANSI 与敏感信息脱敏）
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoteLogLine {
+    pub text: String,
+    pub level: String,
+}
+
+/// 远程日志快照返回结果
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoteLogSnapshot {
+    pub source: LogSource,
+    pub source_label: String,
+    pub lines: Vec<RemoteLogLine>,
+    pub file_size_bytes: Option<u64>,
+    pub modified_at: Option<String>,
+    pub truncated: bool,
+}
+
+/// SSH 实时跟随推送事件（通过 Tauri event `remote-log-event` 推送）
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RemoteLogEvent {
+    Batch {
+        stream_id: String,
+        lines: Vec<RemoteLogLine>,
+    },
+    State {
+        stream_id: String,
+        status: String,
+        message: Option<String>,
+    },
 }

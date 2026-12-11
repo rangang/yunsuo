@@ -8,6 +8,7 @@ pub mod model;
 pub mod monitor;
 pub mod package;
 pub mod pipeline;
+pub mod remote_log;
 pub mod runner;
 pub mod scripts;
 pub mod ssh;

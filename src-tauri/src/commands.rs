@@ -1,11 +1,12 @@
 use crate::model::{
-    DeployOptions, DeployProfile, DetectResult, HistoryRecord, LocalLogLine, LocalService,
-    LocalServiceInput, LocalServiceState, PackageInspectResult, ProfileInput, Project,
-    ProjectInput, RemoteService, RemoteServiceInput, ScannedMavenModule, Server,
-    ServerActionRequest, ServerActionResult, ServerInput, ServerSnapshot, TestResult,
+    DeployOptions, DeployProfile, DetectResult, DiscoveredLogSource, HistoryRecord,
+    LocalLogLine, LocalService, LocalServiceInput, LocalServiceState, LogDiscoverRequest,
+    LogSource, PackageInspectResult, ProfileInput, Project, ProjectInput, RemoteLogSnapshot,
+    RemoteService, RemoteServiceInput, ScannedMavenModule, Server, ServerActionRequest,
+    ServerActionResult, ServerInput, ServerSnapshot, TestResult,
 };
 use crate::pipeline::DeployControl;
-use crate::{bt, builder, monitor, package, runner, ssh, store, vault};
+use crate::{bt, builder, monitor, package, remote_log, runner, ssh, store, vault};
 use rusqlite::Connection;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +19,7 @@ pub struct AppState {
     pub deploy: Arc<Mutex<Option<DeployControl>>>,
     pub runner: Arc<runner::ServiceManager>,
     pub ssh_pool: Arc<monitor::SshPool>,
+    pub remote_logs: Arc<remote_log::RemoteLogManager>,
     pub log_dir: PathBuf,
 }
 
@@ -48,15 +50,17 @@ pub async fn save_server(state: State<'_, AppState>, input: ServerInput) -> Resu
         let server = store::get_server(&db, id)?;
         Ok((id, server))
     };
-    // 即使在 update_server 后 vault 写入失败，只要改过旧服务器配置也主动驱逐缓存连接
+    // 即使在 update_server 后 vault 写入失败，只要改过旧服务器配置也主动驱逐缓存连接并停止活跃日志流
     match res {
         Ok((id, server)) => {
             state.ssh_pool.invalidate(id).await;
+            state.remote_logs.stop_by_server(id);
             Ok(server)
         }
         Err(e) => {
             if let Some(id) = existing_id {
                 state.ssh_pool.invalidate(id).await;
+                state.remote_logs.stop_by_server(id);
             }
             Err(e)
         }
@@ -71,6 +75,7 @@ pub async fn delete_server(state: State<'_, AppState>, id: i64) -> Result<(), St
         vault::delete_secret(id)?;
     }
     state.ssh_pool.invalidate(id).await;
+    state.remote_logs.stop_by_server(id);
     Ok(())
 }
 
@@ -352,6 +357,7 @@ pub async fn start_deploy(
             backup_keep: profile.backup_keep,
             is_prod: profile.is_prod,
             strip_root: profile.strip_root,
+            log_path: profile.log_path.clone(),
         })?;
     }
     let control = acquire_control(&state)?;
@@ -703,6 +709,93 @@ pub async fn execute_server_action(
     })
 }
 
+/* ==================== 远程项目与服务日志查看 ==================== */
+
+#[tauri::command]
+pub async fn discover_remote_logs(
+    state: State<'_, AppState>,
+    server_id: i64,
+    req: LogDiscoverRequest,
+) -> Result<Vec<DiscoveredLogSource>, String> {
+    let script = remote_log::build_discover_script(&req);
+    // 既无进程 PID 又无有效业务目录（如纯 Systemd/Docker 入口）时跳过无意义的远端执行
+    if script.trim().is_empty() {
+        return Ok(remote_log::parse_discover_output("", &req));
+    }
+    let (server, secret) = {
+        let db = state.db.lock().unwrap();
+        (store::get_server(&db, server_id)?, vault::get_secret(server_id)?)
+    };
+    let (_code, output) = monitor::exec_on_server(
+        &state.ssh_pool,
+        &server,
+        secret.as_deref(),
+        &script,
+        20,
+        true,
+    )
+    .await?;
+    Ok(remote_log::parse_discover_output(&output, &req))
+}
+
+#[tauri::command]
+pub async fn fetch_remote_log(
+    state: State<'_, AppState>,
+    server_id: i64,
+    source: LogSource,
+    tail_lines: u32,
+    grep: Option<String>,
+) -> Result<RemoteLogSnapshot, String> {
+    let (server, secret, mask_on) = {
+        let db = state.db.lock().unwrap();
+        (
+            store::get_server(&db, server_id)?,
+            vault::get_secret(server_id)?,
+            store::get_setting(&db, "log_masking", "1") == "1",
+        )
+    };
+    let script = remote_log::build_fetch_script(&source, tail_lines, grep.as_deref())?;
+    let (code, output) = monitor::exec_on_server(
+        &state.ssh_pool,
+        &server,
+        secret.as_deref(),
+        &script,
+        25,
+        true,
+    )
+    .await?;
+    let mask = if mask_on { secret.as_deref() } else { None };
+    remote_log::parse_fetch_output(&source, &output, code, mask)
+}
+
+#[tauri::command]
+pub async fn start_remote_log_stream(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    server_id: i64,
+    source: LogSource,
+    tail_lines: u32,
+) -> Result<String, String> {
+    let (server, secret, mask_on) = {
+        let db = state.db.lock().unwrap();
+        (
+            store::get_server(&db, server_id)?,
+            vault::get_secret(server_id)?,
+            store::get_setting(&db, "log_masking", "1") == "1",
+        )
+    };
+    let mask_secret = if mask_on { secret.clone() } else { None };
+    state
+        .remote_logs
+        .start_stream(app, server, secret, source, tail_lines, mask_secret)
+        .await
+}
+
+#[tauri::command]
+pub fn stop_remote_log_stream(state: State<AppState>, stream_id: String) {
+    state.remote_logs.stop_stream(&stream_id);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -720,6 +813,7 @@ mod tests {
             backup_keep: 3,
             is_prod: false,
             strip_root: true,
+            log_path: "".into(),
         }
     }
 

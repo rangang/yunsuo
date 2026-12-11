@@ -462,6 +462,7 @@ mod tests {
             backup_keep: 3,
             is_prod: false,
             strip_root: true,
+            log_path: "".into(),
         }
     }
 

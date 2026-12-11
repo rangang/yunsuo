@@ -42,6 +42,7 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
             backup_keep INTEGER NOT NULL DEFAULT 3,
             is_prod INTEGER NOT NULL DEFAULT 0,
             strip_root INTEGER NOT NULL DEFAULT 1,
+            log_path TEXT NOT NULL DEFAULT '',
             UNIQUE(project_id, server_id, env_name)
         );
         CREATE TABLE IF NOT EXISTS deploy_record (
@@ -111,6 +112,7 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
         "ALTER TABLE project ADD COLUMN source_type TEXT NOT NULL DEFAULT 'source'",
         "ALTER TABLE project ADD COLUMN deploy_mode TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE deploy_profile ADD COLUMN strip_root INTEGER NOT NULL DEFAULT 1",
+        "ALTER TABLE deploy_profile ADD COLUMN log_path TEXT NOT NULL DEFAULT ''",
     ] {
         let _ = conn.execute_batch(col);
     }
@@ -131,10 +133,11 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
                 backup_keep INTEGER NOT NULL DEFAULT 3,
                 is_prod INTEGER NOT NULL DEFAULT 0,
                 strip_root INTEGER NOT NULL DEFAULT 1,
+                log_path TEXT NOT NULL DEFAULT '',
                 UNIQUE(project_id, server_id, env_name)
             );
-            INSERT INTO deploy_profile_new (project_id, server_id, env_name, remote_dir, site_dir, jar_name, restart_command, health_check_url, backup_keep, is_prod, strip_root)
-                SELECT project_id, server_id, 'default', remote_dir, 'current', 'app.jar', restart_command, health_check_url, backup_keep, is_prod, 1 FROM deploy_profile;
+            INSERT INTO deploy_profile_new (project_id, server_id, env_name, remote_dir, site_dir, jar_name, restart_command, health_check_url, backup_keep, is_prod, strip_root, log_path)
+                SELECT project_id, server_id, 'default', remote_dir, 'current', 'app.jar', restart_command, health_check_url, backup_keep, is_prod, 1, '' FROM deploy_profile;
             DROP TABLE deploy_profile;
             ALTER TABLE deploy_profile_new RENAME TO deploy_profile;",
         )?;
@@ -324,8 +327,8 @@ pub fn clone_project(
     let created = save_project(conn, &create_input)?;
     if copy_profiles {
         conn.execute(
-            "INSERT INTO deploy_profile (project_id, server_id, env_name, remote_dir, site_dir, jar_name, restart_command, health_check_url, backup_keep, is_prod, strip_root)
-             SELECT ?1, server_id, env_name, remote_dir, site_dir, jar_name, restart_command, health_check_url, backup_keep, is_prod, strip_root
+            "INSERT INTO deploy_profile (project_id, server_id, env_name, remote_dir, site_dir, jar_name, restart_command, health_check_url, backup_keep, is_prod, strip_root, log_path)
+             SELECT ?1, server_id, env_name, remote_dir, site_dir, jar_name, restart_command, health_check_url, backup_keep, is_prod, strip_root, log_path
              FROM deploy_profile WHERE project_id = ?2",
             params![created.id, source_id],
         )
@@ -336,7 +339,7 @@ pub fn clone_project(
 
 pub fn get_profile(conn: &Connection, project_id: i64, server_id: i64, env_name: &str) -> Result<Option<DeployProfile>, String> {
     conn.query_row(
-        "SELECT project_id, server_id, env_name, remote_dir, site_dir, jar_name, restart_command, health_check_url, backup_keep, is_prod, strip_root
+        "SELECT project_id, server_id, env_name, remote_dir, site_dir, jar_name, restart_command, health_check_url, backup_keep, is_prod, strip_root, log_path
          FROM deploy_profile WHERE project_id=?1 AND server_id=?2 AND env_name=?3",
         params![project_id, server_id, env_name],
         |row| {
@@ -352,6 +355,7 @@ pub fn get_profile(conn: &Connection, project_id: i64, server_id: i64, env_name:
                 backup_keep: row.get(8)?,
                 is_prod: row.get::<_, i64>(9)? != 0,
                 strip_root: row.get::<_, i64>(10)? != 0,
+                log_path: row.get(11)?,
             })
         },
     )
@@ -361,12 +365,12 @@ pub fn get_profile(conn: &Connection, project_id: i64, server_id: i64, env_name:
 
 pub fn save_profile(conn: &Connection, input: &ProfileInput) -> Result<DeployProfile, String> {
     conn.execute(
-        "INSERT INTO deploy_profile (project_id, server_id, env_name, remote_dir, site_dir, jar_name, restart_command, health_check_url, backup_keep, is_prod, strip_root)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+        "INSERT INTO deploy_profile (project_id, server_id, env_name, remote_dir, site_dir, jar_name, restart_command, health_check_url, backup_keep, is_prod, strip_root, log_path)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
          ON CONFLICT(project_id, server_id, env_name) DO UPDATE SET
            remote_dir=excluded.remote_dir, site_dir=excluded.site_dir, jar_name=excluded.jar_name, restart_command=excluded.restart_command,
-           health_check_url=excluded.health_check_url, backup_keep=excluded.backup_keep, is_prod=excluded.is_prod, strip_root=excluded.strip_root",
-        params![input.project_id, input.server_id, input.env_name, input.remote_dir, input.site_dir, input.jar_name, input.restart_command, input.health_check_url, input.backup_keep, input.is_prod as i64, input.strip_root as i64],
+           health_check_url=excluded.health_check_url, backup_keep=excluded.backup_keep, is_prod=excluded.is_prod, strip_root=excluded.strip_root, log_path=excluded.log_path",
+        params![input.project_id, input.server_id, input.env_name, input.remote_dir, input.site_dir, input.jar_name, input.restart_command, input.health_check_url, input.backup_keep, input.is_prod as i64, input.strip_root as i64, input.log_path],
     )
     .map_err(|e| e.to_string())?;
     get_profile(conn, input.project_id, input.server_id, &input.env_name)?
@@ -388,7 +392,7 @@ pub fn list_environments(conn: &Connection, project_id: i64, server_id: i64) -> 
 pub fn list_profiles_by_project(conn: &Connection, project_id: i64) -> Result<Vec<DeployProfile>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT project_id, server_id, env_name, remote_dir, site_dir, jar_name, restart_command, health_check_url, backup_keep, is_prod, strip_root
+            "SELECT project_id, server_id, env_name, remote_dir, site_dir, jar_name, restart_command, health_check_url, backup_keep, is_prod, strip_root, log_path
              FROM deploy_profile WHERE project_id=?1 ORDER BY server_id, env_name",
         )
         .map_err(|e| e.to_string())?;
@@ -406,6 +410,7 @@ pub fn list_profiles_by_project(conn: &Connection, project_id: i64) -> Result<Ve
                 backup_keep: row.get(8)?,
                 is_prod: row.get::<_, i64>(9)? != 0,
                 strip_root: row.get::<_, i64>(10)? != 0,
+                log_path: row.get(11)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -417,7 +422,7 @@ pub fn list_profiles_by_project(conn: &Connection, project_id: i64) -> Result<Ve
 pub fn list_profiles_by_server(conn: &Connection, server_id: i64) -> Result<Vec<DeployProfile>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT project_id, server_id, env_name, remote_dir, site_dir, jar_name, restart_command, health_check_url, backup_keep, is_prod, strip_root
+            "SELECT project_id, server_id, env_name, remote_dir, site_dir, jar_name, restart_command, health_check_url, backup_keep, is_prod, strip_root, log_path
              FROM deploy_profile WHERE server_id=?1 ORDER BY project_id, env_name",
         )
         .map_err(|e| e.to_string())?;
@@ -435,6 +440,7 @@ pub fn list_profiles_by_server(conn: &Connection, server_id: i64) -> Result<Vec<
                 backup_keep: row.get(8)?,
                 is_prod: row.get::<_, i64>(9)? != 0,
                 strip_root: row.get::<_, i64>(10)? != 0,
+                log_path: row.get(11)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -854,6 +860,7 @@ mod tests {
                 backup_keep: 5,
                 is_prod: false,
                 strip_root: false,
+                log_path: "".into(),
             },
         )
         .unwrap();
@@ -1038,6 +1045,7 @@ mod tests {
                 backup_keep: 3,
                 is_prod: true,
                 strip_root: true,
+                log_path: "".into(),
             },
         )
         .unwrap();
@@ -1055,6 +1063,7 @@ mod tests {
                 backup_keep: 3,
                 is_prod: false,
                 strip_root: true,
+                log_path: "".into(),
             },
         )
         .unwrap();
@@ -1063,5 +1072,86 @@ mod tests {
         assert_eq!(s10.len(), 1);
         assert_eq!(s10[0].project_id, 1);
         assert!(s10[0].is_prod);
+    }
+
+    #[test]
+    fn deploy_profile_log_path_roundtrip_and_legacy_default() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE deploy_profile (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id INTEGER NOT NULL, server_id INTEGER NOT NULL,
+                env_name TEXT NOT NULL DEFAULT 'default',
+                remote_dir TEXT NOT NULL, site_dir TEXT NOT NULL DEFAULT 'current',
+                jar_name TEXT NOT NULL DEFAULT 'app.jar',
+                restart_command TEXT NOT NULL DEFAULT '',
+                health_check_url TEXT NOT NULL DEFAULT '',
+                backup_keep INTEGER NOT NULL DEFAULT 3,
+                is_prod INTEGER NOT NULL DEFAULT 0,
+                strip_root INTEGER NOT NULL DEFAULT 1,
+                UNIQUE(project_id, server_id, env_name)
+            );
+            INSERT INTO deploy_profile (project_id, server_id, env_name, remote_dir)
+                VALUES (1, 1, 'default', '/opt/legacy');",
+        )
+        .unwrap();
+        init(&conn).unwrap();
+        let legacy = get_profile(&conn, 1, 1, "default").unwrap().unwrap();
+        assert_eq!(legacy.log_path, "");
+
+        let proj = save_project(
+            &conn,
+            &ProjectInput {
+                id: None,
+                name: "order".into(),
+                kind: "java".into(),
+                source_type: "source".into(),
+                deploy_mode: "file".into(),
+                local_path: "D:\\order".into(),
+                build_command: "mvn package".into(),
+                artifact_path: "target/*.jar".into(),
+                pre_build_command: None,
+            },
+        )
+        .unwrap();
+        let saved = save_profile(
+            &conn,
+            &ProfileInput {
+                project_id: proj.id,
+                server_id: 2,
+                env_name: "prod".into(),
+                remote_dir: "/opt/order".into(),
+                site_dir: "current".into(),
+                jar_name: "app.jar".into(),
+                restart_command: "systemctl restart order".into(),
+                health_check_url: "".into(),
+                backup_keep: 3,
+                is_prod: true,
+                strip_root: true,
+                log_path: "/opt/order/logs/app.log".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(saved.log_path, "/opt/order/logs/app.log");
+
+        let cloned = clone_project(
+            &conn,
+            proj.id,
+            &ProjectInput {
+                id: None,
+                name: "order-copy".into(),
+                kind: "java".into(),
+                source_type: "source".into(),
+                deploy_mode: "file".into(),
+                local_path: "D:\\order".into(),
+                build_command: "mvn package".into(),
+                artifact_path: "target/*.jar".into(),
+                pre_build_command: None,
+            },
+            true,
+        )
+        .unwrap();
+        let cloned_prof = get_profile(&conn, cloned.id, 2, "prod").unwrap().unwrap();
+        assert_eq!(cloned_prof.log_path, "/opt/order/logs/app.log");
     }
 }

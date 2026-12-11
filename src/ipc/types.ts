@@ -125,6 +125,7 @@ export interface DeployProfile {
   backup_keep: number;
   is_prod: boolean;
   strip_root: boolean;
+  log_path: string;
 }
 
 export interface HistoryRecord {
@@ -339,6 +340,7 @@ export interface LinkedProjectStatus {
   site_dir: string;
   jar_name: string;
   restart_command: string;
+  log_path: string;
   is_prod: boolean;
   status: "running" | "stopped" | "failed" | "nginx_running" | "unknown" | string;
   pids: number[];
@@ -379,4 +381,89 @@ export interface ServerActionResult {
   output: string;
   duration_ms: number;
   summary: string;
+}
+
+/* ==================== 远程项目与服务日志查看 ==================== */
+
+export type LogSource =
+  | { kind: "file"; path: string }
+  | { kind: "systemd"; unit: string }
+  | { kind: "docker"; container_id: string };
+
+export interface LogDiscoverRequest {
+  base_dir?: string | null;
+  pid?: number | null;
+  systemd_unit?: string | null;
+  docker_id?: string | null;
+  restart_command?: string | null;
+  configured_log_path?: string | null;
+}
+
+export interface DiscoveredLogSource {
+  source: LogSource;
+  label: string;
+  origin: "configured" | "proc_fd" | "systemd" | "docker" | "dir_scan" | string;
+  size_bytes: number | null;
+  modified_at: string | null;
+}
+
+export interface RemoteLogLine {
+  text: string;
+  level: "error" | "warn" | "info" | "stdout" | string;
+}
+
+export interface RemoteLogSnapshot {
+  source: LogSource;
+  source_label: string;
+  lines: RemoteLogLine[];
+  file_size_bytes: number | null;
+  modified_at: string | null;
+  truncated: boolean;
+}
+
+export type RemoteLogEvent =
+  | { type: "batch"; stream_id: string; lines: RemoteLogLine[] }
+  | { type: "state"; stream_id: string; status: "connected" | "ended" | "error" | string; message: string | null };
+
+function isSafeLogPath(path: string): boolean {
+  if (!path.startsWith("/") || path.length < 2 || path.length > 1024) return false;
+  if (/[\x00-\x1f\x7f]/.test(path)) return false;
+  if (path.split("/").some((seg) => seg === "..")) return false;
+  return true;
+}
+
+function isSafeSystemdUnit(unit: string): boolean {
+  if (!unit || unit.length > 128 || unit.startsWith("-")) return false;
+  return /^[A-Za-z0-9@._:-]+$/.test(unit);
+}
+
+function isSafeDockerId(id: string): boolean {
+  if (!id || id.length > 128 || id.startsWith("-")) return false;
+  return /^[A-Za-z0-9._:-]+$/.test(id);
+}
+
+/** 将 log_path 字符串解析为强类型 LogSource（与后端 remote_log.rs 白名单规则严格对齐） */
+export function parseLogSpec(spec: string | null | undefined): LogSource | null {
+  const trimmed = (spec ?? "").trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("journalctl:")) {
+    const unit = trimmed.slice("journalctl:".length).trim();
+    if (!isSafeSystemdUnit(unit)) return null;
+    return { kind: "systemd", unit: unit.endsWith(".service") ? unit : `${unit}.service` };
+  }
+  if (trimmed.startsWith("docker:")) {
+    const id = trimmed.slice("docker:".length).trim();
+    return isSafeDockerId(id) ? { kind: "docker", container_id: id } : null;
+  }
+  if (isSafeLogPath(trimmed)) {
+    return { kind: "file", path: trimmed };
+  }
+  return null;
+}
+
+/** 将 LogSource 转为持久化用 log_path 规格字符串 */
+export function formatLogSpec(source: LogSource): string {
+  if (source.kind === "file") return source.path.trim();
+  if (source.kind === "systemd") return `journalctl:${source.unit.trim()}`;
+  return `docker:${source.container_id.trim()}`;
 }
