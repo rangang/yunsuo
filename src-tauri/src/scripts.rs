@@ -10,10 +10,13 @@ fn q(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// 精确匹配 YYYYMMDD_HHMMSS 时间戳，防止同目录下 `app` 与 `app.jar` 备份产生前缀碰撞
+const TS_GLOB: &str = "[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9]";
+
 fn cleanup_extract_backups(keep: i64) -> String {
     let n = keep.max(1);
     format!(
-        "(cd \"$APP_DIR/.backups\" && ls -1t *.tar.gz 2>/dev/null || true) | tail -n +{} | while read -r f; do if [ -n \"$f\" ]; then rm -f \"$APP_DIR/.backups/$f\"; fi; done\n",
+        "(cd \"$APP_DIR/.backups\" && ls -1t -- *.tar.gz 2>/dev/null || true) | tail -n +{} | while read -r f; do if [ -n \"$f\" ]; then rm -f \"$APP_DIR/.backups/$f\"; fi; done\n",
         n + 1
     )
 }
@@ -21,7 +24,7 @@ fn cleanup_extract_backups(keep: i64) -> String {
 fn cleanup_file_backups(keep: i64) -> String {
     let n = keep.max(1);
     format!(
-        "(cd \"$APP_DIR/.backups\" && ls -1t \"${{TARGET}}.\"*\".bak\" 2>/dev/null || true) | tail -n +{} | while read -r f; do if [ -n \"$f\" ]; then rm -f \"$APP_DIR/.backups/$f\"; fi; done\n",
+        "(cd \"$APP_DIR/.backups\" && ls -1t -- \"${{TARGET}}.\"{TS_GLOB}\".bak\" 2>/dev/null || true) | tail -n +{} | while read -r f; do if [ -n \"$f\" ]; then rm -f \"$APP_DIR/.backups/$f\"; fi; done\n",
         n + 1
     )
 }
@@ -133,7 +136,7 @@ pub fn rollback_script(project: &Project, profile: &DeployProfile, backup_ts: Op
         match backup_ts {
             Some(ts) => s.push_str(&format!("BACKUP={}\n", q(&format!("{ts}.tar.gz")))),
             None => s.push_str(
-                "BACKUP=$(cd \"$APP_DIR/.backups\" && ls -1t *.tar.gz 2>/dev/null | head -n 1 || true)\n",
+                "BACKUP=$(cd \"$APP_DIR/.backups\" && ls -1t -- *.tar.gz 2>/dev/null | head -n 1 || true)\n",
             ),
         }
         s.push_str(
@@ -162,12 +165,12 @@ pub fn rollback_script(project: &Project, profile: &DeployProfile, backup_ts: Op
                     ));
                 }
                 None => {
-                    s.push_str(
-                        "BACKUP=$(cd \"$APP_DIR/.backups\" && ls -1t \"${TARGET}.\"*\".bak\" 2>/dev/null | head -n 1 || true)\n\
+                    s.push_str(&format!(
+                        "BACKUP=$(cd \"$APP_DIR/.backups\" && ls -1t -- \"${{TARGET}}.\"{TS_GLOB}\".bak\" 2>/dev/null | head -n 1 || true)\n\
                          if [ -z \"$BACKUP\" ]; then\n\
-                           BACKUP=$(cd \"$APP_DIR/.backups\" && ls -1t app_*.jar 2>/dev/null | head -n 1 || true)\n\
-                         fi\n",
-                    );
+                           BACKUP=$(cd \"$APP_DIR/.backups\" && ls -1t -- app_*.jar 2>/dev/null | head -n 1 || true)\n\
+                         fi\n"
+                    ));
                 }
             }
         } else {
@@ -177,7 +180,7 @@ pub fn rollback_script(project: &Project, profile: &DeployProfile, backup_ts: Op
                     let q_ts = q(ts);
                     s.push_str(&format!(
                         "TS={q_ts}\n\
-                         BACKUP=$(cd \"$APP_DIR/.backups\" && ls -1t *\".${{TS}}.bak\" 2>/dev/null | head -n 1 || true)\n\
+                         BACKUP=$(cd \"$APP_DIR/.backups\" && ls -1t -- *\".${{TS}}.bak\" 2>/dev/null | head -n 1 || true)\n\
                          if [ -n \"$BACKUP\" ]; then\n\
                            TARGET=\"${{BACKUP%.${{TS}}.bak}}\"\n\
                          elif [ -f \"$APP_DIR/.backups/app_${{TS}}.jar\" ]; then\n\
@@ -187,23 +190,24 @@ pub fn rollback_script(project: &Project, profile: &DeployProfile, backup_ts: Op
                     ));
                 }
                 None => {
-                    s.push_str(
-                        "BACKUP=$(cd \"$APP_DIR/.backups\" && ls -1t *.[0-9]*_[0-9]*.bak 2>/dev/null | head -n 1 || true)\n\
+                    s.push_str(&format!(
+                        "BACKUP=$(cd \"$APP_DIR/.backups\" && ls -1t -- *.{TS_GLOB}.bak 2>/dev/null | head -n 1 || true)\n\
                          if [ -n \"$BACKUP\" ]; then\n\
-                           TARGET=$(printf '%s' \"$BACKUP\" | sed 's/\\.[0-9]\\{8\\}_[0-9]\\{6\\}\\.bak$//')\n\
+                           TARGET=$(printf '%s' \"$BACKUP\" | sed 's/\\.[0-9]\\{{8\\}}_[0-9]\\{{6\\}}\\.bak$//')\n\
                          else\n\
-                           BACKUP=$(cd \"$APP_DIR/.backups\" && ls -1t app_*.jar 2>/dev/null | head -n 1 || true)\n\
+                           BACKUP=$(cd \"$APP_DIR/.backups\" && ls -1t -- app_*.jar 2>/dev/null | head -n 1 || true)\n\
                            if [ -n \"$BACKUP\" ]; then TARGET=\"app.jar\"; fi\n\
-                         fi\n",
-                    );
+                         fi\n"
+                    ));
                 }
             }
         }
         s.push_str(
             "if [ -z \"$BACKUP\" ] || [ -z \"$TARGET\" ] || [ ! -f \"$APP_DIR/.backups/$BACKUP\" ]; then echo \"NO_BACKUP\"; exit 1; fi\n\
-             if [ -x \"$APP_DIR/$TARGET\" ]; then WAS_EXEC=1; else WAS_EXEC=0; fi\n\
-             cp -p \"$APP_DIR/.backups/$BACKUP\" \"$APP_DIR/$TARGET\"\n\
-             if [ \"$WAS_EXEC\" -eq 1 ]; then chmod +x \"$APP_DIR/$TARGET\"; fi\n\
+             RB_TMP=\"$APP_DIR/.${TARGET}.rollback_tmp.$$\"\n\
+             cp -p \"$APP_DIR/.backups/$BACKUP\" \"$RB_TMP\"\n\
+             if [ -x \"$APP_DIR/$TARGET\" ]; then chmod +x \"$RB_TMP\"; fi\n\
+             mv -f \"$RB_TMP\" \"$APP_DIR/$TARGET\"\n\
              echo \"[rollback] file restored: $BACKUP -> $TARGET\"\n",
         );
     }
@@ -320,5 +324,35 @@ mod tests {
         assert!(s_empty.contains("NO_BACKUP"));
         assert!(s_empty.contains(".bak"));
         assert!(s_empty.contains("DEPLOY_OK"));
+    }
+
+    #[test]
+    fn file_backup_matching_prevents_prefix_collision_and_rollback_is_atomic() {
+        let ts_glob = "[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9]";
+        let dep = deploy_script(
+            &mk_project("package", "file"),
+            &mk_profile("app", true),
+            "20261211_120000",
+            "app",
+            &PreparedDeployKind::File {
+                target_name: "app".into(),
+            },
+        );
+        assert!(
+            dep.contains(ts_glob),
+            "cleanup should anchor backup glob to timestamp to avoid app vs app.jar collision: {dep}"
+        );
+        assert!(dep.contains("ls -1t --"));
+
+        let rb = rollback_script(&mk_project("package", "file"), &mk_profile("app", true), None);
+        assert!(
+            rb.contains(ts_glob),
+            "rollback latest lookup should anchor to timestamp: {rb}"
+        );
+        assert!(rb.contains("ls -1t --"));
+        assert!(
+            rb.contains("mv -f ") && rb.contains(".rollback_tmp"),
+            "file rollback must restore via temp file + atomic mv -f to avoid ETXTBSY: {rb}"
+        );
     }
 }

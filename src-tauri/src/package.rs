@@ -157,8 +157,12 @@ fn prepare_extract_artifact(
         }
         p
     } else {
+        let artifact_rel = project.artifact_path.trim();
+        if artifact_rel.is_empty() {
+            return Err("产物路径未配置，请在「编辑项目」中填写产物路径".into());
+        }
         let local_dir = PathBuf::from(&project.local_path);
-        let direct = local_dir.join(&project.artifact_path);
+        let direct = local_dir.join(artifact_rel);
         if direct.exists() {
             direct
         } else {
@@ -248,8 +252,12 @@ fn prepare_file_artifact(
         }
         p
     } else {
+        let artifact_rel = project.artifact_path.trim();
+        if artifact_rel.is_empty() {
+            return Err("产物路径未配置，请在「编辑项目」中填写产物路径".into());
+        }
         let local_dir = PathBuf::from(&project.local_path);
-        let direct = local_dir.join(&project.artifact_path);
+        let direct = local_dir.join(artifact_rel);
         if direct.is_file() {
             direct
         } else {
@@ -596,5 +604,25 @@ mod tests {
         assert!(validate_safe_filename("../a.jar").is_err());
         assert!(validate_safe_filename("a/b.jar").is_err());
         assert!(validate_safe_filename("a b.jar").is_err());
+    }
+
+    #[test]
+    fn source_mode_rejects_empty_artifact_path() {
+        let dir = std::env::temp_dir().join(format!("ys_pkg_empty_art_{}", std::process::id()));
+        let tmp = dir.join("tmp");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let p_extract = mk_project("source", "frontend", "extract", &dir.to_string_lossy(), "   ");
+        let err = prepare_artifact(&p_extract, &mk_profile(""), &DeployOptions::default(), &tmp)
+            .unwrap_err();
+        assert!(err.contains("产物路径"), "unexpected: {err}");
+
+        let p_file = mk_project("source", "java", "file", &dir.to_string_lossy(), "");
+        let err2 = prepare_artifact(&p_file, &mk_profile("app.jar"), &DeployOptions::default(), &tmp)
+            .unwrap_err();
+        assert!(err2.contains("产物路径"), "unexpected: {err2}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

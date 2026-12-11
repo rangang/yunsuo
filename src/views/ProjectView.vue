@@ -34,10 +34,12 @@ const packageOverride = ref<string | null>(null);
 const skipBuild = ref(false);
 const pkgInfo = ref<PackageInspectResult | null>(null);
 const pkgInspecting = ref(false);
+const pkgInspectError = ref("");
 const dragOver = ref(false);
 const savingDefaultPkg = ref(false);
 let inspectSeq = 0;
 let unlistenDrop: (() => void) | null = null;
+let disposed = false;
 
 const effectivePackagePath = computed(() => {
   if (packageOverride.value?.trim()) return packageOverride.value.trim();
@@ -55,11 +57,13 @@ const canSetAsDefault = computed(
     packageOverride.value!.trim() !== (project.value?.artifact_path.trim() ?? "")
 );
 const canDeployPackage = computed(() => {
-  if (isPkg.value) {
-    return !!effectivePackagePath.value && pkgInfo.value?.exists !== false;
-  }
-  if (hasOverride.value) {
-    return pkgInfo.value?.exists !== false;
+  if (isPkg.value || hasOverride.value) {
+    return (
+      !!effectivePackagePath.value &&
+      !pkgInspecting.value &&
+      !pkgInspectError.value &&
+      pkgInfo.value?.exists === true
+    );
   }
   return true;
 });
@@ -68,8 +72,9 @@ watch(
   effectivePackagePath,
   async (path) => {
     const seq = ++inspectSeq;
+    pkgInfo.value = null;
+    pkgInspectError.value = "";
     if (!path) {
-      pkgInfo.value = null;
       pkgInspecting.value = false;
       return;
     }
@@ -79,9 +84,10 @@ watch(
       if (seq === inspectSeq) {
         pkgInfo.value = info;
       }
-    } catch {
+    } catch (e) {
       if (seq === inspectSeq) {
         pkgInfo.value = null;
+        pkgInspectError.value = String(e);
       }
     } finally {
       if (seq === inspectSeq) {
@@ -366,6 +372,12 @@ async function remove() {
   await store.refresh();
 }
 
+async function onProjectEdited() {
+  packageOverride.value = null;
+  skipBuild.value = false;
+  await store.refresh();
+}
+
 async function onProjectCloned(created?: Project) {
   if (created && serverId.value) {
     store.setProjectTarget(created.id, serverId.value, env.value);
@@ -379,10 +391,11 @@ async function onProjectCloned(created?: Project) {
 onMounted(async () => {
   await deployStore.ensureInit();
   await initTarget();
+  if (disposed) return;
   if (logs.value.length > 0) {
     scrollTermToBottom();
   }
-  unlistenDrop = await onFileDrop((ev) => {
+  const unlisten = await onFileDrop((ev) => {
     const blocked = running.value || editing.value || cloning.value || showProfile.value || showConfirm.value;
     if (blocked) {
       dragOver.value = false;
@@ -399,9 +412,15 @@ onMounted(async () => {
       }
     }
   });
+  if (disposed) {
+    unlisten();
+  } else {
+    unlistenDrop = unlisten;
+  }
 });
 
 onUnmounted(() => {
+  disposed = true;
   if (unlistenDrop) {
     unlistenDrop();
     unlistenDrop = null;
@@ -461,7 +480,7 @@ onUnmounted(() => {
       </div>
 
       <!-- 成品包直传项目：待部署成品包卡片条 -->
-      <div v-if="isPkg" class="pkg-bar" :class="{ missing: pkgInfo && !pkgInfo.exists, empty: !effectivePackagePath }">
+      <div v-if="isPkg" class="pkg-bar" :class="{ missing: !!pkgInspectError || (pkgInfo && !pkgInfo.exists), empty: !effectivePackagePath }">
         <div class="pkg-main">
           <template v-if="effectivePackagePath">
             <div class="pkg-head">
@@ -473,6 +492,7 @@ onUnmounted(() => {
                 {{ fmtSize(pkgInfo.size_bytes) }}<template v-if="pkgInfo.modified_at"> · {{ pkgInfo.modified_at }}</template>
               </span>
               <span v-else-if="pkgInspecting" class="pkg-meta">读取中…</span>
+              <span v-else-if="pkgInspectError" class="pkg-err">探测失败：{{ pkgInspectError }}</span>
               <span v-else-if="pkgInfo && !pkgInfo.exists" class="pkg-err">文件或目录不存在，请重新选择</span>
             </div>
             <div class="pkg-path mono">{{ effectivePackagePath }}</div>
@@ -499,7 +519,7 @@ onUnmounted(() => {
       </div>
 
       <!-- 源码项目：临时包覆写提示条（仅在用户临时选包或拖入包时展示） -->
-      <div v-else-if="hasOverride" class="pkg-bar" :class="{ missing: pkgInfo && !pkgInfo.exists }">
+      <div v-else-if="hasOverride" class="pkg-bar" :class="{ missing: !!pkgInspectError || (pkgInfo && !pkgInfo.exists) }">
         <div class="pkg-main">
           <div class="pkg-head">
             <span class="tag yellow">本次临时包（自动跳过构建）</span>
@@ -507,6 +527,8 @@ onUnmounted(() => {
             <span v-if="pkgInfo?.exists" class="pkg-meta mono">
               {{ pkgInfo.format_label }} · {{ fmtSize(pkgInfo.size_bytes) }}
             </span>
+            <span v-else-if="pkgInspecting" class="pkg-meta">读取中…</span>
+            <span v-else-if="pkgInspectError" class="pkg-err">探测失败：{{ pkgInspectError }}</span>
             <span v-else-if="pkgInfo && !pkgInfo.exists" class="pkg-err">路径不存在</span>
           </div>
           <div class="pkg-path mono">{{ packageOverride }}</div>
@@ -615,7 +637,7 @@ onUnmounted(() => {
       </span>
     </div>
 
-    <ProjectModal v-if="editing" :project="project" @close="editing = false" @saved="store.refresh()" />
+    <ProjectModal v-if="editing" :project="project" @close="editing = false" @saved="onProjectEdited" />
     <ProjectModal v-if="cloning" :project="null" :clone-from="project" @close="cloning = false" @saved="onProjectCloned" />
     <ProfileModal
       v-if="showProfile && serverId"
