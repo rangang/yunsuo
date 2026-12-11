@@ -37,6 +37,7 @@ const form = reactive({
   backup_keep: props.profile?.backup_keep ?? 3,
   is_prod: props.profile?.is_prod ?? false,
   strip_root: props.profile?.strip_root ?? true,
+  log_path: props.profile?.log_path ?? "",
 });
 const saving = ref(false);
 const error = ref("");
@@ -67,6 +68,7 @@ async function save() {
       backup_keep: Number(form.backup_keep) || 3,
       is_prod: form.is_prod,
       strip_root: form.strip_root,
+      log_path: form.log_path.trim(),
     });
     emit("saved", p);
     emit("close");
@@ -137,6 +139,11 @@ async function save() {
           </div>
         </div>
 
+        <div class="field full">
+          <label>运行日志路径（可选）</label>
+          <input v-model="form.log_path" class="input mono" placeholder="如：/opt/order-service/logs/app.log 或 journalctl:order-service" />
+          <div class="hint">配置后可在项目页和服务器监控页一键直达日志；留空时支持自动嗅探项目目录与进程日志</div>
+        </div>
         <div class="field full">
           <label>健康检查 URL（可选）</label>
           <input v-model="form.health_check_url" class="input mono" :placeholder="defaults.health || 'https://example.com'" />

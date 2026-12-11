@@ -125,6 +125,7 @@ export interface DeployProfile {
   backup_keep: number;
   is_prod: boolean;
   strip_root: boolean;
+  log_path: string;
 }
 
 export interface HistoryRecord {
@@ -339,6 +340,7 @@ export interface LinkedProjectStatus {
   site_dir: string;
   jar_name: string;
   restart_command: string;
+  log_path: string;
   is_prod: boolean;
   status: "running" | "stopped" | "failed" | "nginx_running" | "unknown" | string;
   pids: number[];
@@ -379,4 +381,72 @@ export interface ServerActionResult {
   output: string;
   duration_ms: number;
   summary: string;
+}
+
+/* ==================== 远程项目与服务日志查看 ==================== */
+
+export type LogSource =
+  | { kind: "file"; path: string }
+  | { kind: "systemd"; unit: string }
+  | { kind: "docker"; container_id: string };
+
+export interface LogDiscoverRequest {
+  base_dir?: string | null;
+  pid?: number | null;
+  systemd_unit?: string | null;
+  docker_id?: string | null;
+  restart_command?: string | null;
+  configured_log_path?: string | null;
+}
+
+export interface DiscoveredLogSource {
+  source: LogSource;
+  label: string;
+  origin: "configured" | "proc_fd" | "systemd" | "docker" | "dir_scan" | string;
+  size_bytes: number | null;
+  modified_at: string | null;
+}
+
+export interface RemoteLogLine {
+  text: string;
+  level: "error" | "warn" | "info" | "stdout" | string;
+}
+
+export interface RemoteLogSnapshot {
+  source: LogSource;
+  source_label: string;
+  lines: RemoteLogLine[];
+  file_size_bytes: number | null;
+  modified_at: string | null;
+  truncated: boolean;
+}
+
+export type RemoteLogEvent =
+  | { type: "batch"; stream_id: string; lines: RemoteLogLine[] }
+  | { type: "state"; stream_id: string; status: "connected" | "ended" | "error" | string; message: string | null };
+
+/** 将 log_path 字符串解析为强类型 LogSource */
+export function parseLogSpec(spec: string | null | undefined): LogSource | null {
+  const trimmed = (spec ?? "").trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("journalctl:")) {
+    const unit = trimmed.slice("journalctl:".length).trim();
+    if (!unit) return null;
+    return { kind: "systemd", unit: unit.endsWith(".service") ? unit : `${unit}.service` };
+  }
+  if (trimmed.startsWith("docker:")) {
+    const id = trimmed.slice("docker:".length).trim();
+    return id ? { kind: "docker", container_id: id } : null;
+  }
+  if (trimmed.startsWith("/")) {
+    return { kind: "file", path: trimmed };
+  }
+  return null;
+}
+
+/** 将 LogSource 转为持久化用 log_path 规格字符串 */
+export function formatLogSpec(source: LogSource): string {
+  if (source.kind === "file") return source.path.trim();
+  if (source.kind === "systemd") return `journalctl:${source.unit.trim()}`;
+  return `docker:${source.container_id.trim()}`;
 }

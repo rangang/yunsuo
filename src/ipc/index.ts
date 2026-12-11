@@ -5,6 +5,7 @@ import type {
   DeployOptions,
   DeployProfile,
   DetectResult,
+  DiscoveredLogSource,
   FileDropEvent,
   HistoryRecord,
   LocalLogLine,
@@ -12,9 +13,13 @@ import type {
   LocalService,
   LocalServiceInput,
   LocalServiceState,
+  LogDiscoverRequest,
+  LogSource,
   PackageInspectResult,
   Project,
   ProjectInput,
+  RemoteLogEvent,
+  RemoteLogSnapshot,
   RemoteProcess,
   RemoteService,
   RemoteServiceInput,
@@ -35,6 +40,10 @@ type DeployListener = (e: DeployEvent) => void;
 const mockListeners = new Set<DeployListener>();
 type LocalRunListener = (e: LocalRunEvent) => void;
 const mockLocalListeners = new Set<LocalRunListener>();
+type RemoteLogListener = (e: RemoteLogEvent) => void;
+const mockRemoteLogListeners = new Set<RemoteLogListener>();
+const mockRemoteLogTimers = new Map<string, ReturnType<typeof setInterval>>();
+let mockRemoteLogSeq = 1;
 
 let mockLocalSeq = 3;
 const mockLocalServices: LocalService[] = [
@@ -264,7 +273,7 @@ const mockApi = {
       site_dir: "current", jar_name: "app.jar",
       restart_command: "sudo systemctl reload nginx",
       health_check_url: "https://myapp.example.com", backup_keep: 3, is_prod: true,
-      strip_root: true,
+      strip_root: true, log_path: "/var/log/nginx/error.log",
     };
   },
   async save_profile({ input }: { input: DeployProfile }): Promise<DeployProfile> {
@@ -623,14 +632,14 @@ const mockApi = {
         {
           project_id: 2, project_name: "order-service", project_type: "java", deploy_mode: "file",
           env_name: "生产", remote_dir: "/opt/order-service", site_dir: "current", jar_name: "app.jar",
-          restart_command: "sudo systemctl restart order-service", is_prod: true,
+          restart_command: "sudo systemctl restart order-service", log_path: "/opt/order-service/logs/app.log", is_prod: true,
           status: orderRunning ? "running" : "stopped", pids: orderRunning ? [202] : [], ports: orderRunning ? [8080] : [],
           detail: orderRunning ? "匹配进程 1 个（PID: 202）" : "未检测到运行中的匹配进程",
         },
         {
           project_id: 1, project_name: "my-vue-app", project_type: "frontend", deploy_mode: "extract",
           env_name: "生产", remote_dir: "/var/www/myapp", site_dir: "current", jar_name: "",
-          restart_command: "sudo systemctl reload nginx", is_prod: true,
+          restart_command: "sudo systemctl reload nginx", log_path: "/var/log/nginx/access.log", is_prod: true,
           status: nginxRunning ? "nginx_running" : "unknown", pids: nginxRunning ? [101] : [], ports: nginxRunning ? [80, 443] : [],
           detail: "静态站点由 Nginx 托管 · /var/www/myapp/current",
         },
@@ -652,6 +661,105 @@ const mockApi = {
       mockStoppedPids.clear();
     }
     return { ok: true, exit_code: 0, output: "命令执行完成（mock）", duration_ms: 320, summary: "操作执行成功" };
+  },
+  async discover_remote_logs({ req }: { serverId: number; req: LogDiscoverRequest }): Promise<DiscoveredLogSource[]> {
+    await delay(140);
+    const list: DiscoveredLogSource[] = [];
+    if (req.configured_log_path?.trim()) {
+      const p = req.configured_log_path.trim();
+      const source: LogSource = p.startsWith("journalctl:")
+        ? { kind: "systemd", unit: p.slice("journalctl:".length) }
+        : p.startsWith("docker:")
+          ? { kind: "docker", container_id: p.slice("docker:".length) }
+          : { kind: "file", path: p };
+      list.push({ source, label: `${p.split("/").pop() || p}（已配置默认）`, origin: "configured", size_bytes: 524288, modified_at: "2026-12-11 12:30:00" });
+    }
+    if (req.docker_id) {
+      list.push({ source: { kind: "docker", container_id: req.docker_id }, label: `docker logs · ${req.docker_id}`, origin: "docker", size_bytes: null, modified_at: null });
+    }
+    if (req.systemd_unit) {
+      list.push({ source: { kind: "systemd", unit: req.systemd_unit }, label: `journalctl · ${req.systemd_unit}`, origin: "systemd", size_bytes: null, modified_at: null });
+    }
+    const base = (req.base_dir || "/opt/order-service").replace(/\/+$/, "");
+    list.push(
+      { source: { kind: "file", path: `${base}/logs/app.log` }, label: "app.log（进程写入中）", origin: "proc_fd", size_bytes: 2_480_120, modified_at: "2026-12-11 12:35:18" },
+      { source: { kind: "file", path: `${base}/logs/error.log` }, label: "error.log", origin: "dir_scan", size_bytes: 48_320, modified_at: "2026-12-11 12:31:02" },
+    );
+    return list;
+  },
+  async fetch_remote_log({ source, grep }: { serverId: number; source: LogSource; tailLines: number; grep?: string | null }): Promise<RemoteLogSnapshot> {
+    await delay(180);
+    const label = source.kind === "file" ? source.path.split("/").pop() || source.path : source.kind === "systemd" ? `journalctl · ${source.unit}` : `docker logs · ${source.container_id}`;
+    const all = [
+      { text: "2026-12-11 12:30:01.102 INFO  [main] c.y.OrderApplication - Started OrderApplication in 3.42 seconds", level: "info" },
+      { text: "2026-12-11 12:31:15.421 INFO  [http-nio-8080-exec-2] c.y.c.OrderController - GET /api/orders/list status=200 cost=18ms", level: "info" },
+      { text: "2026-12-11 12:32:08.889 WARN  [http-nio-8080-exec-5] c.y.s.InventoryClient - Retry attempt 1/3 for sku=SKU-1008", level: "warn" },
+      { text: "2026-12-11 12:33:42.512 ERROR [http-nio-8080-exec-7] c.y.c.OrderController - Create order failed: orderNo=ORD20261211009", level: "error" },
+      { text: "java.sql.SQLTransientConnectionException: HikariPool-1 - Connection is not available, request timed out after 30000ms.", level: "error" },
+      { text: "    at com.zaxxer.hikari.pool.HikariPool.createTimeoutException(HikariPool.java:696)", level: "stdout" },
+      { text: "    at com.yunsuo.order.service.OrderServiceImpl.create(OrderServiceImpl.java:142)", level: "stdout" },
+      { text: "2026-12-11 12:34:05.004 INFO  [scheduler-1] c.y.j.HealthJob - Heartbeat OK (activeThreads=12)", level: "info" },
+    ];
+    const kw = (grep ?? "").trim().toLowerCase();
+    const lines = kw ? all.filter((l) => l.text.toLowerCase().includes(kw)) : all;
+    return {
+      source,
+      source_label: label,
+      lines,
+      file_size_bytes: source.kind === "file" ? 2_480_120 : null,
+      modified_at: source.kind === "file" ? "2026-12-11 12:35:18" : null,
+      truncated: false,
+    };
+  },
+  async start_remote_log_stream({ serverId }: { serverId: number; source: LogSource; tailLines: number }): Promise<string> {
+    const server = mockServers.find((s) => s.id === serverId);
+    if (server?.server_type === "bt") {
+      throw new Error("宝塔 API 模式暂不支持长连接实时流，请使用快照刷新或自动轮询");
+    }
+    const streamId = `mock-rlog-${++mockRemoteLogSeq}`;
+    setTimeout(() => {
+      mockRemoteLogListeners.forEach((cb) => cb({ type: "state", stream_id: streamId, status: "connected", message: null }));
+      mockRemoteLogListeners.forEach((cb) =>
+        cb({
+          type: "batch",
+          stream_id: streamId,
+          lines: [
+            { text: "2026-12-11 12:35:01.001 INFO  [stream] 已建立实时日志流（mock）", level: "info" },
+            { text: "2026-12-11 12:35:01.240 WARN  [stream] Cache miss for key=order:summary", level: "warn" },
+          ],
+        })
+      );
+    }, 100);
+    let tickCount = 0;
+    const timer = setInterval(() => {
+      tickCount += 1;
+      const ts = new Date().toTimeString().slice(0, 8);
+      const isErr = tickCount % 4 === 0;
+      mockRemoteLogListeners.forEach((cb) =>
+        cb({
+          type: "batch",
+          stream_id: streamId,
+          lines: [
+            {
+              text: isErr
+                ? `${ts} ERROR [http-nio-8080-exec-${tickCount}] Upstream timeout after 5000ms (mock)`
+                : `${ts} INFO  [http-nio-8080-exec-${tickCount}] GET /api/health 200 OK 9ms`,
+              level: isErr ? "error" : "info",
+            },
+          ],
+        })
+      );
+    }, 1500);
+    mockRemoteLogTimers.set(streamId, timer);
+    return streamId;
+  },
+  async stop_remote_log_stream({ streamId }: { streamId: string }): Promise<void> {
+    const t = mockRemoteLogTimers.get(streamId);
+    if (t) {
+      clearInterval(t);
+      mockRemoteLogTimers.delete(streamId);
+    }
+    mockRemoteLogListeners.forEach((cb) => cb({ type: "state", stream_id: streamId, status: "ended", message: null }));
   },
 };
 
@@ -725,6 +833,24 @@ export const api = {
     call<ServerSnapshot>("get_server_snapshot", { serverId }),
   executeServerAction: (serverId: number, action: ServerActionRequest) =>
     call<ServerActionResult>("execute_server_action", { serverId, action }),
+  discoverRemoteLogs: (serverId: number, req: LogDiscoverRequest) =>
+    call<DiscoveredLogSource[]>("discover_remote_logs", { serverId, req }),
+  fetchRemoteLog: (
+    serverId: number,
+    source: LogSource,
+    tailLines: number,
+    grep?: string | null
+  ) =>
+    call<RemoteLogSnapshot>("fetch_remote_log", {
+      serverId,
+      source,
+      tailLines,
+      grep: grep ?? null,
+    }),
+  startRemoteLogStream: (serverId: number, source: LogSource, tailLines: number) =>
+    call<string>("start_remote_log_stream", { serverId, source, tailLines }),
+  stopRemoteLogStream: (streamId: string) =>
+    call<void>("stop_remote_log_stream", { streamId }),
 };
 
 /** 开机自启动（Tauri 插件 / 浏览器 mock） */
@@ -786,6 +912,18 @@ export async function onLocalRunEvent(cb: LocalRunListener): Promise<() => void>
   mockLocalListeners.add(cb);
   return () => {
     mockLocalListeners.delete(cb);
+  };
+}
+
+/** 订阅远程日志实时跟随事件（Tauri event / 浏览器 mock 事件总线） */
+export async function onRemoteLogEvent(cb: RemoteLogListener): Promise<() => void> {
+  if (isTauri) {
+    const { listen } = await import("@tauri-apps/api/event");
+    return listen<RemoteLogEvent>("remote-log-event", (e) => cb(e.payload));
+  }
+  mockRemoteLogListeners.add(cb);
+  return () => {
+    mockRemoteLogListeners.delete(cb);
   };
 }
 
