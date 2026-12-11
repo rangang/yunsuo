@@ -531,7 +531,16 @@ async fn run_inner(
         *current_step = "deploy".into();
         ctx.step("deploy", "running", None);
         ctx.log("▶ 远程部署：备份旧版 → 原子替换 → 重启服务", "info");
-        let script = scripts::deploy_script(project, profile, ts, &upload_name);
+        let deploy_kind = if project.effective_deploy_mode() == "extract" {
+            crate::package::PreparedDeployKind::Extract {
+                archive_kind: crate::package::ArchiveKind::Zip,
+            }
+        } else {
+            crate::package::PreparedDeployKind::File {
+                target_name: profile.jar_name.clone(),
+            }
+        };
+        let script = scripts::deploy_script(project, profile, ts, &upload_name, &deploy_kind);
         let (code, output) = transport.exec(ctx, &script, 180, cancel)
             .await.map_err(|e| format!("远程部署执行失败: {e}"))?;
         for line in output.lines().filter(|l| !l.trim().is_empty()) {
