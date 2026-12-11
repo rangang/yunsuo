@@ -1,10 +1,16 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { useAppStore } from "@/stores/app";
 import { useDeployStore, type StepState } from "@/stores/deploy";
 import { useDialogs } from "@/stores/dialogs";
-import { api, exportTextFile } from "@/ipc";
-import type { DeployProfile, Project } from "@/ipc/types";
+import { api, exportTextFile, onFileDrop, pickDirectory, pickFile } from "@/ipc";
+import {
+  effectiveDeployMode,
+  isPackageProject,
+  type DeployProfile,
+  type PackageInspectResult,
+  type Project,
+} from "@/ipc/types";
 import ProjectModal from "@/components/ProjectModal.vue";
 import ProfileModal from "@/components/ProfileModal.vue";
 import ConfirmDeployModal from "@/components/ConfirmDeployModal.vue";
@@ -15,10 +21,127 @@ const dialogs = useDialogs();
 const project = computed(() =>
   store.view.kind === "project" ? store.projects.find((p) => p.id === (store.view as { id: number }).id) : undefined
 );
+const isPkg = computed(() => (project.value ? isPackageProject(project.value) : false));
+const deployMode = computed(() => (project.value ? effectiveDeployMode(project.value) : "extract"));
+
 const editing = ref(false);
 const cloning = ref(false);
 const showProfile = ref(false);
 const showConfirm = ref(false);
+
+/* ---------- 成品包 / 跳过构建状态（随组件按项目 ID 隔离挂载，绝不跨项目串联） ---------- */
+const packageOverride = ref<string | null>(null);
+const skipBuild = ref(false);
+const pkgInfo = ref<PackageInspectResult | null>(null);
+const pkgInspecting = ref(false);
+const pkgInspectError = ref("");
+const dragOver = ref(false);
+const savingDefaultPkg = ref(false);
+let inspectSeq = 0;
+let unlistenDrop: (() => void) | null = null;
+let disposed = false;
+
+const effectivePackagePath = computed(() => {
+  if (packageOverride.value?.trim()) return packageOverride.value.trim();
+  if (isPkg.value && project.value?.artifact_path.trim()) {
+    return project.value.artifact_path.trim();
+  }
+  return "";
+});
+
+const hasOverride = computed(() => !!packageOverride.value?.trim());
+const canSetAsDefault = computed(
+  () =>
+    isPkg.value &&
+    hasOverride.value &&
+    packageOverride.value!.trim() !== (project.value?.artifact_path.trim() ?? "")
+);
+const canDeployPackage = computed(() => {
+  if (isPkg.value || hasOverride.value) {
+    return (
+      !!effectivePackagePath.value &&
+      !pkgInspecting.value &&
+      !pkgInspectError.value &&
+      pkgInfo.value?.exists === true
+    );
+  }
+  return true;
+});
+
+watch(
+  effectivePackagePath,
+  async (path) => {
+    const seq = ++inspectSeq;
+    pkgInfo.value = null;
+    pkgInspectError.value = "";
+    if (!path) {
+      pkgInspecting.value = false;
+      return;
+    }
+    pkgInspecting.value = true;
+    try {
+      const info = await api.inspectPackage(path);
+      if (seq === inspectSeq) {
+        pkgInfo.value = info;
+      }
+    } catch (e) {
+      if (seq === inspectSeq) {
+        pkgInfo.value = null;
+        pkgInspectError.value = String(e);
+      }
+    } finally {
+      if (seq === inspectSeq) {
+        pkgInspecting.value = false;
+      }
+    }
+  },
+  { immediate: true }
+);
+
+function fmtSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1048576).toFixed(1)} MB`;
+}
+
+async function choosePackageFile() {
+  const path = await pickFile();
+  if (path) packageOverride.value = path;
+}
+
+async function choosePackageDir() {
+  const path = await pickDirectory();
+  if (path) packageOverride.value = path;
+}
+
+function clearOverride() {
+  packageOverride.value = null;
+}
+
+async function setOverrideAsDefault() {
+  if (!project.value || !packageOverride.value?.trim()) return;
+  savingDefaultPkg.value = true;
+  try {
+    const p = project.value;
+    await api.saveProject({
+      id: p.id,
+      name: p.name,
+      type: p.type,
+      source_type: p.source_type,
+      deploy_mode: p.deploy_mode,
+      local_path: p.local_path,
+      build_command: p.build_command,
+      artifact_path: packageOverride.value.trim(),
+      pre_build_command: p.pre_build_command,
+    });
+    packageOverride.value = null;
+    await store.refresh();
+  } catch (e) {
+    deployStore.pushLog(project.value.id, `更新默认包路径失败: ${String(e)}`, "error");
+  } finally {
+    savingDefaultPkg.value = false;
+  }
+}
 
 /* ---------- 部署配置 ---------- */
 const serverId = ref<number | null>(null);
@@ -140,13 +263,50 @@ function mergeSteps(...names: string[]): StepState {
   return { status: "pending", detail: null };
 }
 
-const uiSteps = computed(() => [
-  { label: "本地构建", ...mergeSteps("prepare", "build") },
-  { label: "产物打包", ...mergeSteps("package") },
-  { label: "上传服务器", ...mergeSteps("connect", "upload") },
-  { label: "远程部署", ...mergeSteps("deploy", "rollback") },
-  { label: "健康检查", ...mergeSteps("verify") },
-]);
+const uiSteps = computed(() => {
+  if (isPkg.value) {
+    return [
+      { label: "产物准备", ...mergeSteps("prepare", "package") },
+      { label: "上传服务器", ...mergeSteps("connect", "upload") },
+      { label: "远程部署", ...mergeSteps("deploy", "rollback") },
+      { label: "健康检查", ...mergeSteps("verify") },
+    ];
+  }
+  return [
+    { label: "本地构建", ...mergeSteps("prepare", "build") },
+    { label: "产物打包", ...mergeSteps("package") },
+    { label: "上传服务器", ...mergeSteps("connect", "upload") },
+    { label: "远程部署", ...mergeSteps("deploy", "rollback") },
+    { label: "健康检查", ...mergeSteps("verify") },
+  ];
+});
+
+const typeLabel = computed(() => {
+  if (!project.value) return "";
+  if (project.value.type === "java") return "Java";
+  if (project.value.type === "frontend") return "前端";
+  return "通用包";
+});
+
+const typeTagClass = computed(() => {
+  if (!project.value) return "blue";
+  if (project.value.type === "java") return "purple";
+  if (project.value.type === "frontend") return "blue";
+  return "yellow";
+});
+
+const confirmPackageLabel = computed(() => {
+  if (pkgInfo.value) {
+    return `${pkgInfo.value.name}（${pkgInfo.value.format_label} · ${fmtSize(pkgInfo.value.size_bytes)}）`;
+  }
+  if (effectivePackagePath.value) {
+    return effectivePackagePath.value;
+  }
+  if (skipBuild.value && project.value) {
+    return `本地已有产物（${project.value.artifact_path}）`;
+  }
+  return undefined;
+});
 
 const pct = computed(() =>
   progress.value && progress.value.total > 0 ? Math.min(100, (progress.value.uploaded / progress.value.total) * 100) : 0
@@ -159,7 +319,7 @@ function fmtElapsed(ms: number): string {
 }
 
 function start() {
-  if (!project.value || !serverId.value || !remoteDir.value.trim()) return;
+  if (!project.value || !serverId.value || !remoteDir.value.trim() || !canDeployPackage.value) return;
   if (profile.value?.is_prod) {
     showConfirm.value = true;
     return;
@@ -172,7 +332,10 @@ async function doStart() {
   if (!project.value || !serverId.value) return;
   deployStore.startRun(project.value.id, "deploy");
   try {
-    await api.startDeploy(project.value.id, serverId.value, env.value, remoteDir.value.trim());
+    await api.startDeploy(project.value.id, serverId.value, env.value, remoteDir.value.trim(), {
+      skip_build: !isPkg.value && skipBuild.value,
+      package_override: packageOverride.value?.trim() || null,
+    });
   } catch (e) {
     deployStore.failLocal(project.value.id, e);
   }
@@ -209,6 +372,12 @@ async function remove() {
   await store.refresh();
 }
 
+async function onProjectEdited() {
+  packageOverride.value = null;
+  skipBuild.value = false;
+  await store.refresh();
+}
+
 async function onProjectCloned(created?: Project) {
   if (created && serverId.value) {
     store.setProjectTarget(created.id, serverId.value, env.value);
@@ -222,27 +391,66 @@ async function onProjectCloned(created?: Project) {
 onMounted(async () => {
   await deployStore.ensureInit();
   await initTarget();
+  if (disposed) return;
   if (logs.value.length > 0) {
     scrollTermToBottom();
+  }
+  const unlisten = await onFileDrop((ev) => {
+    const blocked = running.value || editing.value || cloning.value || showProfile.value || showConfirm.value;
+    if (blocked) {
+      dragOver.value = false;
+      return;
+    }
+    if (ev.kind === "over") {
+      dragOver.value = true;
+    } else if (ev.kind === "leave") {
+      dragOver.value = false;
+    } else if (ev.kind === "drop") {
+      dragOver.value = false;
+      if (ev.paths.length > 0) {
+        packageOverride.value = ev.paths[0];
+      }
+    }
+  });
+  if (disposed) {
+    unlisten();
+  } else {
+    unlistenDrop = unlisten;
+  }
+});
+
+onUnmounted(() => {
+  disposed = true;
+  if (unlistenDrop) {
+    unlistenDrop();
+    unlistenDrop = null;
   }
 });
 </script>
 
 <template>
-  <div class="main" v-if="project">
+  <div class="main" style="position: relative" v-if="project">
+    <div v-if="dragOver" class="drop-overlay">
+      <div class="drop-box">
+        <div class="drop-title">松开鼠标即可选为本次待部署成品包</div>
+        <div class="drop-sub">支持文件夹、.zip、.tar.gz / .tgz、.jar、.war 或任意单文件</div>
+      </div>
+    </div>
+
     <div class="page-head">
       <div>
         <div style="display: flex; align-items: center; gap: 10px">
           <span class="page-title">{{ project.name }}</span>
-          <span class="tag" :class="project.type === 'java' ? 'purple' : 'blue'">
-            {{ project.type === "java" ? "Java" : "前端" }}
-          </span>
+          <span class="tag" :class="typeTagClass">{{ typeLabel }}</span>
+          <span v-if="isPkg" class="tag green">成品包</span>
           <span v-if="profile?.is_prod" class="tag red">生产</span>
           <span v-if="result" class="tag" :class="result.ok ? 'green' : result.cancelled ? 'yellow' : 'red'">
             {{ result.ok ? (mode === "rollback" ? "回滚成功" : "部署成功") : result.cancelled ? "已取消" : (mode === "rollback" ? "回滚失败" : "部署失败") }}
           </span>
         </div>
-        <div class="page-sub mono">{{ project.local_path }}</div>
+        <div class="page-sub mono">
+          {{ isPkg ? (project.artifact_path || "未固定默认包 · 发版前点击选择或直接拖拽包到窗口") : project.local_path }}
+        </div>
       </div>
       <div class="head-right">
         <button class="btn ghost sm" :disabled="running || !serverId" @click="showProfile = true">部署配置</button>
@@ -256,7 +464,9 @@ onMounted(async () => {
       <div class="t-row">
         <span class="t-label">目标服务器</span>
         <select v-model="serverId" class="input" style="flex: 1" :disabled="running">
-          <option v-for="s in store.servers" :key="s.id" :value="s.id">{{ s.name }}（{{ s.username }}@{{ s.host }}:{{ s.port }}）</option>
+          <option v-for="s in store.servers" :key="s.id" :value="s.id">
+            {{ s.name }}（{{ s.server_type === "bt" ? s.panel_url : `${s.username}@${s.host}:${s.port}` }}）
+          </option>
         </select>
         <span class="t-label" style="margin-left: 14px">环境</span>
         <select v-model="env" class="input" style="width: 130px" :disabled="running">
@@ -268,9 +478,83 @@ onMounted(async () => {
         <span class="t-label">远程目录</span>
         <input v-model="remoteDir" class="input mono" style="flex: 1" placeholder="/var/www/myapp" :disabled="running" />
       </div>
+
+      <!-- 成品包直传项目：待部署成品包卡片条 -->
+      <div v-if="isPkg" class="pkg-bar" :class="{ missing: !!pkgInspectError || (pkgInfo && !pkgInfo.exists), empty: !effectivePackagePath }">
+        <div class="pkg-main">
+          <template v-if="effectivePackagePath">
+            <div class="pkg-head">
+              <span class="pkg-name mono">{{ pkgInfo?.name ?? effectivePackagePath }}</span>
+              <span v-if="pkgInfo" class="tag blue">{{ pkgInfo.format_label }}</span>
+              <span v-if="hasOverride" class="tag yellow">本次临时包</span>
+              <span v-else class="tag gray">默认包</span>
+              <span v-if="pkgInfo?.exists" class="pkg-meta mono">
+                {{ fmtSize(pkgInfo.size_bytes) }}<template v-if="pkgInfo.modified_at"> · {{ pkgInfo.modified_at }}</template>
+              </span>
+              <span v-else-if="pkgInspecting" class="pkg-meta">读取中…</span>
+              <span v-else-if="pkgInspectError" class="pkg-err">探测失败：{{ pkgInspectError }}</span>
+              <span v-else-if="pkgInfo && !pkgInfo.exists" class="pkg-err">文件或目录不存在，请重新选择</span>
+            </div>
+            <div class="pkg-path mono">{{ effectivePackagePath }}</div>
+          </template>
+          <template v-else>
+            <div class="pkg-empty-tip">尚未选择待部署成品包 — 点击右侧按钮选择，或直接将文件 / 文件夹拖入窗口</div>
+          </template>
+        </div>
+        <div class="pkg-actions">
+          <button class="btn ghost sm" :disabled="running" @click="choosePackageFile">选文件…</button>
+          <button class="btn ghost sm" :disabled="running" @click="choosePackageDir">选目录…</button>
+          <button
+            v-if="canSetAsDefault"
+            class="btn ghost sm"
+            :disabled="running || savingDefaultPkg"
+            @click="setOverrideAsDefault"
+          >
+            {{ savingDefaultPkg ? "保存中…" : "设为默认" }}
+          </button>
+          <button v-if="hasOverride" class="btn ghost sm" :disabled="running" @click="clearOverride">
+            {{ project.artifact_path ? "恢复默认" : "清除" }}
+          </button>
+        </div>
+      </div>
+
+      <!-- 源码项目：临时包覆写提示条（仅在用户临时选包或拖入包时展示） -->
+      <div v-else-if="hasOverride" class="pkg-bar" :class="{ missing: !!pkgInspectError || (pkgInfo && !pkgInfo.exists) }">
+        <div class="pkg-main">
+          <div class="pkg-head">
+            <span class="tag yellow">本次临时包（自动跳过构建）</span>
+            <span class="pkg-name mono">{{ pkgInfo?.name ?? packageOverride }}</span>
+            <span v-if="pkgInfo?.exists" class="pkg-meta mono">
+              {{ pkgInfo.format_label }} · {{ fmtSize(pkgInfo.size_bytes) }}
+            </span>
+            <span v-else-if="pkgInspecting" class="pkg-meta">读取中…</span>
+            <span v-else-if="pkgInspectError" class="pkg-err">探测失败：{{ pkgInspectError }}</span>
+            <span v-else-if="pkgInfo && !pkgInfo.exists" class="pkg-err">路径不存在</span>
+          </div>
+          <div class="pkg-path mono">{{ packageOverride }}</div>
+        </div>
+        <div class="pkg-actions">
+          <button class="btn ghost sm" :disabled="running" @click="choosePackageFile">换文件…</button>
+          <button class="btn ghost sm" :disabled="running" @click="choosePackageDir">换目录…</button>
+          <button class="btn ghost sm" :disabled="running" @click="clearOverride">恢复源码构建</button>
+        </div>
+      </div>
+
       <div class="t-row t-meta">
-        <span>构建命令 <b class="mono">{{ project.build_command }}</b></span>
-        <span>产物 <b class="mono">{{ project.artifact_path }}</b></span>
+        <template v-if="isPkg">
+          <span>部署方式 <b>{{ deployMode === "extract" ? "解压覆盖目录" : "单文件原子替换" }}</b></span>
+          <span v-if="deployMode === 'extract'">目标子目录 <b class="mono">{{ profile?.site_dir || "current" }}</b></span>
+          <span v-else>目标文件名 <b class="mono">{{ profile?.jar_name || pkgInfo?.name || "沿用原文件名" }}</b></span>
+        </template>
+        <template v-else>
+          <span>构建命令 <b class="mono">{{ project.build_command }}</b></span>
+          <span>产物 <b class="mono">{{ project.artifact_path }}</b></span>
+          <label class="skip-check" :class="{ disabled: running || hasOverride }">
+            <input v-model="skipBuild" type="checkbox" :disabled="running || hasOverride" />
+            跳过构建（直接部署已有产物）
+          </label>
+          <button v-if="!hasOverride" class="link-btn" :disabled="running" @click="choosePackageFile">临时选包…</button>
+        </template>
         <span v-if="running || elapsed" style="margin-left: auto">已用时 <b class="mono">{{ fmtElapsed(elapsed) }}</b></span>
       </div>
     </div>
@@ -305,7 +589,13 @@ onMounted(async () => {
         </span>
       </div>
       <div ref="termRef" class="term-body">
-        <div v-if="logs.length === 0" class="ln lv-muted">选择目标服务器与远程目录后，点击「一键部署」，构建、上传与部署日志将在此实时显示。</div>
+        <div v-if="logs.length === 0" class="ln lv-muted">
+          {{
+            isPkg
+              ? "选择成品包与目标服务器后，点击「一键部署」，上传与部署日志将在此实时显示。"
+              : "选择目标服务器与远程目录后，点击「一键部署」，构建、上传与部署日志将在此实时显示。"
+          }}
+        </div>
         <div v-for="(l, i) in logs" :key="i" class="ln" :class="'lv-' + l.level">{{ l.line }}</div>
       </div>
     </div>
@@ -325,7 +615,11 @@ onMounted(async () => {
     </div>
 
     <div style="display: flex; align-items: center; gap: 12px; margin-top: 16px">
-      <button class="btn primary lg" :disabled="running || !serverId || !remoteDir.trim()" @click="start">
+      <button
+        class="btn primary lg"
+        :disabled="running || !serverId || !remoteDir.trim() || !canDeployPackage"
+        @click="start"
+      >
         {{ running && mode === "deploy" ? "部署中…" : result ? "再次部署" : "一键部署" }}
       </button>
       <button v-if="running" class="btn danger-ghost lg" @click="cancel">取消</button>
@@ -333,11 +627,17 @@ onMounted(async () => {
         {{ running && mode === "rollback" ? "回滚中…" : "回滚上一版本" }}
       </button>
       <span style="margin-left: auto; font-size: 12.5px; color: var(--faint)">
-        {{ store.servers.length === 0 ? "请先在「服务器」页添加服务器" : "备份 → 原子替换 → 重启 → 健康检查，失败可一键回滚" }}
+        {{
+          store.servers.length === 0
+            ? "请先在「服务器」页添加服务器"
+            : !canDeployPackage
+              ? "请先选择有效的成品包文件或文件夹"
+              : "备份 → 原子替换 → 重启 → 健康检查，失败可一键回滚"
+        }}
       </span>
     </div>
 
-    <ProjectModal v-if="editing" :project="project" @close="editing = false" @saved="store.refresh()" />
+    <ProjectModal v-if="editing" :project="project" @close="editing = false" @saved="onProjectEdited" />
     <ProjectModal v-if="cloning" :project="null" :clone-from="project" @close="cloning = false" @saved="onProjectCloned" />
     <ProfileModal
       v-if="showProfile && serverId"
@@ -353,6 +653,9 @@ onMounted(async () => {
       :project="project"
       :server="currentServer"
       :profile="{ ...profile, remote_dir: remoteDir }"
+      :skip-build="!isPkg && skipBuild"
+      :package-label="confirmPackageLabel"
+      :package-target-name="pkgInfo?.name"
       @cancel="showConfirm = false"
       @confirm="doStart"
     />
@@ -366,6 +669,49 @@ onMounted(async () => {
 }
 .t-row { display: flex; align-items: center; gap: 10px; }
 .t-label { font-size: 12.5px; color: var(--muted); font-weight: 600; width: 70px; flex: none; }
-.t-meta { font-size: 12px; color: var(--faint); gap: 22px; padding-top: 2px; border-top: 1px dashed var(--border); }
+.t-meta { font-size: 12px; color: var(--faint); gap: 18px; padding-top: 6px; border-top: 1px dashed var(--border); flex-wrap: wrap; }
 .t-meta b { color: var(--muted); font-weight: 600; }
+
+.pkg-bar {
+  display: flex; align-items: center; gap: 12px;
+  padding: 10px 12px; border-radius: 8px;
+  background: var(--elev); border: 1px dashed var(--border-light);
+}
+.pkg-bar.empty { border-color: rgba(88, 166, 255, 0.45); }
+.pkg-bar.missing { border-color: rgba(248, 81, 73, 0.55); background: var(--red-dim); }
+.pkg-main { flex: 1; min-width: 0; }
+.pkg-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.pkg-name { font-size: 13px; font-weight: 600; color: var(--text); }
+.pkg-meta { font-size: 11.5px; color: var(--muted); }
+.pkg-err { font-size: 12px; color: var(--red); font-weight: 600; }
+.pkg-path { font-size: 11.5px; color: var(--faint); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pkg-empty-tip { font-size: 12.5px; color: var(--muted); }
+.pkg-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+
+.skip-check {
+  display: inline-flex; align-items: center; gap: 6px;
+  color: var(--muted); cursor: pointer; user-select: none;
+}
+.skip-check input { width: 14px; height: 14px; accent-color: var(--blue); cursor: pointer; }
+.skip-check.disabled { opacity: 0.5; cursor: not-allowed; }
+.link-btn {
+  background: none; border: none; padding: 0; color: var(--blue);
+  font-size: 12px; cursor: pointer; font-family: inherit;
+}
+.link-btn:hover:not(:disabled) { text-decoration: underline; }
+.link-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+.drop-overlay {
+  position: absolute; inset: 12px; z-index: 40;
+  background: rgba(11, 15, 20, 0.72); backdrop-filter: blur(2px);
+  border: 2px dashed var(--blue); border-radius: 12px;
+  display: flex; align-items: center; justify-content: center;
+  pointer-events: none;
+}
+.drop-box {
+  background: var(--panel); border: 1px solid var(--border-light);
+  border-radius: 12px; padding: 24px 36px; text-align: center;
+}
+.drop-title { font-size: 16px; font-weight: 700; color: var(--blue); }
+.drop-sub { font-size: 12.5px; color: var(--muted); margin-top: 6px; }
 </style>

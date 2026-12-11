@@ -27,10 +27,16 @@ export interface ServerInput {
   tls_insecure?: boolean;
 }
 
+export type ProjectType = "frontend" | "java" | "package";
+export type ProjectSourceType = "source" | "package";
+export type ProjectDeployMode = "extract" | "file" | "";
+
 export interface Project {
   id: number;
   name: string;
-  type: "frontend" | "java";
+  type: ProjectType;
+  source_type: ProjectSourceType;
+  deploy_mode: ProjectDeployMode;
   local_path: string;
   build_command: string;
   artifact_path: string;
@@ -41,11 +47,50 @@ export interface Project {
 export interface ProjectInput {
   id?: number;
   name: string;
-  type: "frontend" | "java";
+  type: ProjectType;
+  source_type: ProjectSourceType;
+  deploy_mode: ProjectDeployMode;
   local_path: string;
   build_command: string;
   artifact_path: string;
   pre_build_command: string | null;
+}
+
+export interface PackageInspectResult {
+  path: string;
+  name: string;
+  exists: boolean;
+  is_dir: boolean;
+  size_bytes: number;
+  modified_at: string | null;
+  suggested_project_name: string;
+  suggested_type: ProjectType;
+  suggested_deploy_mode: "extract" | "file";
+  format_label: string;
+}
+
+export interface DeployOptions {
+  skip_build?: boolean;
+  package_override?: string | null;
+}
+
+export interface FileDropEvent {
+  kind: "over" | "drop" | "leave";
+  paths: string[];
+}
+
+/** 计算项目生效的远程部署方式（兼容未显式设置 deploy_mode 的老项目） */
+export function effectiveDeployMode(
+  project: Pick<Project, "type" | "deploy_mode">
+): "extract" | "file" {
+  if (project.deploy_mode === "extract") return "extract";
+  if (project.deploy_mode === "file") return "file";
+  return project.type === "frontend" ? "extract" : "file";
+}
+
+/** 判断是否为成品包直传项目 */
+export function isPackageProject(project: Pick<Project, "source_type">): boolean {
+  return project.source_type === "package";
 }
 
 export interface TestResult {
@@ -79,6 +124,7 @@ export interface DeployProfile {
   health_check_url: string;
   backup_keep: number;
   is_prod: boolean;
+  strip_root: boolean;
 }
 
 export interface HistoryRecord {

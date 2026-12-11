@@ -1,10 +1,10 @@
 use crate::model::{
-    DeployProfile, DetectResult, HistoryRecord, LocalLogLine, LocalService, LocalServiceInput,
-    LocalServiceState, ProfileInput, Project, ProjectInput, ScannedMavenModule, Server,
-    ServerInput, TestResult,
+    DeployOptions, DeployProfile, DetectResult, HistoryRecord, LocalLogLine, LocalService,
+    LocalServiceInput, LocalServiceState, PackageInspectResult, ProfileInput, Project,
+    ProjectInput, ScannedMavenModule, Server, ServerInput, TestResult,
 };
 use crate::pipeline::DeployControl;
-use crate::{bt, builder, runner, ssh, store, vault};
+use crate::{bt, builder, package, runner, ssh, store, vault};
 use rusqlite::Connection;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -170,23 +170,27 @@ pub fn get_profile(
 }
 
 #[tauri::command]
-pub fn save_profile(state: State<AppState>, input: ProfileInput) -> Result<DeployProfile, String> {
+pub fn inspect_package(path: String) -> Result<PackageInspectResult, String> {
+    package::inspect_package(&path)
+}
+
+pub(crate) fn validate_profile_input(mut input: ProfileInput) -> Result<ProfileInput, String> {
     let site = input.site_dir.trim().to_string();
-    if site.is_empty()
-        || !site.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
-    {
-        return Err("站点文件夹名只能包含字母、数字、. _ -（如 current、www、my-site）".into());
+    if package::validate_safe_filename(&site).is_err() {
+        return Err("站点文件夹名只能包含字母、数字、. _ -，且不能包含 ..（如 current、www、my-site）".into());
     }
-    let mut input = input;
     input.site_dir = site;
-    let jar = input.jar_name.trim().to_string();
-    if !jar.ends_with(".jar")
-        || jar.len() < 5
-        || !jar.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
-    {
-        return Err("jar 文件名必须以 .jar 结尾，且只能包含字母、数字、. _ -（如 order-service.jar）".into());
+    let target = input.jar_name.trim().to_string();
+    if !target.is_empty() && package::validate_safe_filename(&target).is_err() {
+        return Err("远程目标文件名只能包含字母、数字、. _ -，且不能包含 ..（如 order-service.jar）".into());
     }
-    input.jar_name = jar;
+    input.jar_name = target;
+    Ok(input)
+}
+
+#[tauri::command]
+pub fn save_profile(state: State<AppState>, input: ProfileInput) -> Result<DeployProfile, String> {
+    let input = validate_profile_input(input)?;
     let db = state.db.lock().unwrap();
     store::save_profile(&db, &input)
 }
@@ -302,15 +306,13 @@ pub async fn start_deploy(
     server_id: i64,
     env_name: String,
     remote_dir: String,
+    options: Option<DeployOptions>,
 ) -> Result<(), String> {
     let remote_dir = remote_dir.trim().to_string();
     if !remote_dir.starts_with('/') || remote_dir.len() < 2 {
         return Err("远程目录必须是绝对路径（以 / 开头）".into());
     }
     let (project, server, secret, mut profile) = load_deploy_context(&state, project_id, server_id, &env_name)?;
-    if project.kind == "java" && profile.restart_command.trim().is_empty() {
-        return Err("Java 项目必须配置重启命令（如 sudo systemctl restart 服务名），请在「部署配置」中填写".into());
-    }
     profile.remote_dir = remote_dir;
     {
         let db = state.db.lock().unwrap();
@@ -325,15 +327,17 @@ pub async fn start_deploy(
             health_check_url: profile.health_check_url.clone(),
             backup_keep: profile.backup_keep,
             is_prod: profile.is_prod,
+            strip_root: profile.strip_root,
         })?;
     }
     let control = acquire_control(&state)?;
     let slot = state.deploy.clone();
     let db = state.db.clone();
     let log_dir = state.log_dir.clone();
+    let deploy_options = options.unwrap_or_default();
     tokio::spawn(async move {
         crate::pipeline::run(
-            app, db, log_dir, project, server, secret, profile,
+            app, db, log_dir, project, server, secret, profile, deploy_options,
             control.cancel, control.child_pid,
         ).await;
         *slot.lock().unwrap() = None;
@@ -510,4 +514,41 @@ pub fn open_local_url(url: String) -> Result<(), String> {
         .spawn()
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_input(site_dir: &str, jar_name: &str) -> ProfileInput {
+        ProfileInput {
+            project_id: 1,
+            server_id: 1,
+            env_name: "default".into(),
+            remote_dir: "/opt/app".into(),
+            site_dir: site_dir.into(),
+            jar_name: jar_name.into(),
+            restart_command: "".into(),
+            health_check_url: "".into(),
+            backup_keep: 3,
+            is_prod: false,
+            strip_root: true,
+        }
+    }
+
+    #[test]
+    fn validate_profile_allows_empty_or_generic_target_name() {
+        let empty = validate_profile_input(mk_input("current", "")).unwrap();
+        assert_eq!(empty.jar_name, "");
+
+        let war = validate_profile_input(mk_input("current", "demo-1.0.war")).unwrap();
+        assert_eq!(war.jar_name, "demo-1.0.war");
+
+        let bin = validate_profile_input(mk_input("current", "my-server")).unwrap();
+        assert_eq!(bin.jar_name, "my-server");
+
+        assert!(validate_profile_input(mk_input("current", "../evil.jar")).is_err());
+        assert!(validate_profile_input(mk_input("current", "含空格 app.jar")).is_err());
+        assert!(validate_profile_input(mk_input("../bad", "app.jar")).is_err());
+    }
 }
