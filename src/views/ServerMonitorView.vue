@@ -1269,7 +1269,7 @@ onUnmounted(() => {
 
 <style scoped>
 .mon-toolbar {
-  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap; flex-shrink: 0;
   padding: 12px 14px; background: var(--panel); border: 1px solid var(--border);
   border-radius: 10px; margin-bottom: 14px;
 }
@@ -1280,7 +1280,7 @@ onUnmounted(() => {
 .sample-meta { margin-left: auto; font-size: 12px; color: var(--faint); }
 
 .action-banner {
-  border-radius: 10px; padding: 11px 14px; margin-bottom: 14px; font-size: 13px;
+  border-radius: 10px; padding: 11px 14px; margin-bottom: 14px; font-size: 13px; flex-shrink: 0;
 }
 .action-banner.ok { background: var(--green-dim); border: 1px solid rgba(63, 185, 80, 0.45); color: var(--green); }
 .action-banner.fail { background: var(--red-dim); border: 1px solid rgba(248, 81, 73, 0.45); color: var(--red); }
@@ -1297,7 +1297,7 @@ onUnmounted(() => {
 }
 
 .stat-grid {
-  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px;
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; flex-shrink: 0;
 }
 @media (max-width: 1180px) {
   .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -1316,7 +1316,7 @@ onUnmounted(() => {
 .st-sub { font-size: 11.5px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 .tabs {
-  display: flex; align-items: center; gap: 6px; border-bottom: 1px solid var(--border); margin-bottom: 14px;
+  display: flex; align-items: center; gap: 6px; border-bottom: 1px solid var(--border); margin-bottom: 14px; flex-shrink: 0;
 }
 .tab-btn {
   display: inline-flex; align-items: center; gap: 6px; padding: 9px 14px;
@@ -1331,7 +1331,8 @@ onUnmounted(() => {
 }
 .tab-btn.active .tab-cnt { background: rgba(88, 166, 255, 0.16); color: var(--blue); }
 
-.tab-pane { display: flex; flex-direction: column; gap: 10px; flex: 1; min-height: 0; }
+/* NOTE: 外层 .main 是纵向 flex 且自带 overflow-y: auto，此处必须按内容自然撑开（不能 flex:1 + min-height:0），否则会锁死高度导致监控列表无法滚动 */
+.tab-pane { display: flex; flex-direction: column; gap: 10px; flex: none; padding-bottom: 16px; }
 .sec-head {
   display: flex; align-items: center; justify-content: space-between;
   font-size: 13px; font-weight: 600; color: var(--muted);
@@ -1369,7 +1370,7 @@ onUnmounted(() => {
 .chk-inline input { width: 14px; height: 14px; accent-color: var(--blue); }
 
 .tbl-wrap {
-  background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow: hidden;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow-x: auto;
 }
 .mon-table { width: 100%; border-collapse: collapse; font-size: 12.8px; }
 .mon-table th {
