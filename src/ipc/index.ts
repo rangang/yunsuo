@@ -2,14 +2,17 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   DeployEvent,
+  DeployOptions,
   DeployProfile,
   DetectResult,
+  FileDropEvent,
   HistoryRecord,
   LocalLogLine,
   LocalRunEvent,
   LocalService,
   LocalServiceInput,
   LocalServiceState,
+  PackageInspectResult,
   Project,
   ProjectInput,
   ScannedMavenModule,
@@ -79,14 +82,22 @@ const mockServers: Server[] = [
 ];
 const mockProjects: Project[] = [
   {
-    id: 1, name: "my-vue-app", type: "frontend", local_path: "D:\\projects\\my-vue-app",
+    id: 1, name: "my-vue-app", type: "frontend", source_type: "source", deploy_mode: "extract",
+    local_path: "D:\\projects\\my-vue-app",
     build_command: "npm run build", artifact_path: "dist",
     pre_build_command: null, created_at: "2026-11-18 10:10:00",
   },
   {
-    id: 2, name: "order-service", type: "java", local_path: "D:\\projects\\order-service",
+    id: 2, name: "order-service", type: "java", source_type: "source", deploy_mode: "file",
+    local_path: "D:\\projects\\order-service",
     build_command: "mvn -DskipTests package", artifact_path: "target/*.jar",
     pre_build_command: null, created_at: "2026-11-18 10:12:00",
+  },
+  {
+    id: 3, name: "gateway-pkg", type: "java", source_type: "package", deploy_mode: "file",
+    local_path: "",
+    build_command: "", artifact_path: "D:\\packages\\gateway-1.2.0.jar",
+    pre_build_command: null, created_at: "2026-12-11 10:00:00",
   },
 ];
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -166,12 +177,68 @@ const mockApi = {
     const name = path.split(/[\\/]/).filter(Boolean).pop() ?? null;
     return { type: "frontend", build_command: "npm run build", artifact_path: "dist", name };
   },
+  async inspect_package({ path }: { path: string }): Promise<PackageInspectResult> {
+    await delay(50);
+    const trimmed = path.trim();
+    const name = trimmed.split(/[\\/]/).filter(Boolean).pop() ?? trimmed;
+    const lower = name.toLowerCase();
+    const isDir = !name.includes(".");
+    let suggestedType: PackageInspectResult["suggested_type"] = "package";
+    let suggestedMode: "extract" | "file" = "file";
+    let formatLabel = "单文件";
+    let stem = name;
+    if (isDir) {
+      suggestedType = "frontend";
+      suggestedMode = "extract";
+      formatLabel = "目录";
+    } else if (lower.endsWith(".tar.gz")) {
+      suggestedType = "frontend";
+      suggestedMode = "extract";
+      formatLabel = "TAR.GZ 压缩包";
+      stem = name.slice(0, -7) || name;
+    } else if (lower.endsWith(".tgz")) {
+      suggestedType = "frontend";
+      suggestedMode = "extract";
+      formatLabel = "TAR.GZ 压缩包";
+      stem = name.slice(0, -4) || name;
+    } else if (lower.endsWith(".zip")) {
+      suggestedType = "frontend";
+      suggestedMode = "extract";
+      formatLabel = "ZIP 压缩包";
+      stem = name.slice(0, -4) || name;
+    } else if (lower.endsWith(".jar")) {
+      suggestedType = "java";
+      suggestedMode = "file";
+      formatLabel = "JAR 包";
+      stem = name.slice(0, -4) || name;
+    } else if (lower.endsWith(".war")) {
+      suggestedType = "java";
+      suggestedMode = "file";
+      formatLabel = "WAR 包";
+      stem = name.slice(0, -4) || name;
+    } else {
+      stem = name.replace(/\.[^.]+$/, "") || name;
+    }
+    return {
+      path: trimmed,
+      name,
+      exists: true,
+      is_dir: isDir,
+      size_bytes: 28.4 * 1048576,
+      modified_at: "2026-12-11 10:30:00",
+      suggested_project_name: stem,
+      suggested_type: suggestedType,
+      suggested_deploy_mode: suggestedMode,
+      format_label: formatLabel,
+    };
+  },
   async get_profile(): Promise<DeployProfile | null> {
     return {
       project_id: 1, server_id: 1, env_name: "default", remote_dir: "/var/www/myapp",
       site_dir: "current", jar_name: "app.jar",
       restart_command: "sudo systemctl reload nginx",
       health_check_url: "https://myapp.example.com", backup_keep: 3, is_prod: true,
+      strip_root: true,
     };
   },
   async save_profile({ input }: { input: DeployProfile }): Promise<DeployProfile> {
@@ -228,35 +295,49 @@ const mockApi = {
       emit({ type: "finished", project_id, ok: true, cancelled: false, message: "已回滚到最新备份并重启服务（mock）", duration_ms: 1200 });
     })();
   },
-  async start_deploy({ projectId: project_id }: { projectId: number }): Promise<void> {
-    // 浏览器调试：模拟一次完整流水线事件流
+  async start_deploy({
+    projectId: project_id,
+    options,
+  }: {
+    projectId: number;
+    options?: DeployOptions;
+  }): Promise<void> {
+    // 浏览器调试：模拟一次完整流水线事件流（支持成品包直传与跳过构建）
     const emit = (e: DeployEvent) => mockListeners.forEach((cb) => cb(e));
     const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const proj = mockProjects.find((p) => p.id === project_id);
+    const directPkg = proj?.source_type === "package" || !!options?.package_override;
+    const skipBuild = directPkg || !!options?.skip_build;
     (async () => {
       const step = (s: string, status: "running" | "done" | "failed", detail: string | null = null) =>
         emit({ type: "step", project_id, step: s, status, detail });
       const log = (line: string, level: "info" | "stdout" | "stderr" = "stdout") =>
         emit({ type: "log", project_id, line, level });
       step("prepare", "running"); await sleep(200); step("prepare", "done");
-      step("build", "running"); log("▶ 构建命令: npm run build", "info");
-      await sleep(400); log("vite v5.4.8 building for production...");
-      await sleep(600); log("✓ 1287 modules transformed.");
-      await sleep(300); log("✓ built in 38.2s"); step("build", "done", "38.2s");
-      step("package", "running"); await sleep(400);
-      log("dist → dist.zip（27.8 MB）", "info"); step("package", "done", "27.8 MB");
-      step("connect", "running"); await sleep(400); step("connect", "done");
+      if (skipBuild) {
+        log(directPkg ? "▶ 成品包直传模式，跳过本地构建" : "▶ 已开启「跳过构建」，直接使用本地现有产物", "info");
+        step("build", "done", directPkg ? "跳过" : "已跳过");
+      } else {
+        step("build", "running"); log("▶ 构建命令: npm run build", "info");
+        await sleep(400); log("vite v5.4.8 building for production...");
+        await sleep(600); log("✓ 1287 modules transformed.");
+        await sleep(300); log("✓ built in 38.2s"); step("build", "done", "38.2s");
+      }
+      step("package", "running"); await sleep(350);
+      log("定位成品包（27.8 MB）", "info"); step("package", "done", "27.8 MB");
+      step("connect", "running"); await sleep(350); step("connect", "done");
       step("upload", "running");
       const total = 27.8 * 1048576;
       for (let i = 1; i <= 10; i++) {
-        await sleep(250);
+        await sleep(200);
         emit({ type: "progress", project_id, uploaded: (total * i) / 10, total, speed_bps: 3.2 * 1048576 });
       }
       step("upload", "done", "27.8 MB");
       step("deploy", "running"); log("▶ 远程部署：备份旧版 → 原子替换 → 重启服务", "info");
-      await sleep(600); log("DEPLOY_OK"); step("deploy", "done", "备份+切换+重启");
+      await sleep(500); log("DEPLOY_OK"); step("deploy", "done", "备份+切换+重启");
       step("verify", "running"); await sleep(300);
       log("HTTP 200 OK", "info"); step("verify", "done", "HTTP 200");
-      emit({ type: "finished", project_id, ok: true, cancelled: false, message: "部署成功（mock 模拟）", duration_ms: 6500 });
+      emit({ type: "finished", project_id, ok: true, cancelled: false, message: "部署成功（mock 模拟）", duration_ms: 4800 });
     })();
   },
   async cancel_deploy(): Promise<void> {},
@@ -399,6 +480,7 @@ export const api = {
     call<Project>("clone_project", { sourceId, input, copyProfiles }),
   deleteProject: (id: number) => call<void>("delete_project", { id }),
   detectProject: (path: string) => call<DetectResult>("detect_project", { path }),
+  inspectPackage: (path: string) => call<PackageInspectResult>("inspect_package", { path }),
   getProfile: (projectId: number, serverId: number, envName: string) =>
     call<DeployProfile | null>("get_profile", { projectId, serverId, envName }),
   saveProfile: (input: DeployProfile) => call<DeployProfile>("save_profile", { input }),
@@ -409,8 +491,13 @@ export const api = {
   saveTextFile: (path: string, content: string) => call<void>("save_text_file", { path, content }),
   openLogDir: () => call<void>("open_log_dir"),
   cleanupOldLogs: (days: number) => call<number>("cleanup_old_logs", { days }),
-  startDeploy: (projectId: number, serverId: number, envName: string, remoteDir: string) =>
-    call<void>("start_deploy", { projectId, serverId, envName, remoteDir }),
+  startDeploy: (
+    projectId: number,
+    serverId: number,
+    envName: string,
+    remoteDir: string,
+    options?: DeployOptions
+  ) => call<void>("start_deploy", { projectId, serverId, envName, remoteDir, options: options ?? null }),
   cancelDeploy: () => call<void>("cancel_deploy"),
   rollback: (projectId: number, serverId: number, envName: string, backupTs?: string | null) =>
     call<void>("rollback", { projectId, serverId, envName, backupTs: backupTs ?? null }),
@@ -507,4 +594,34 @@ export async function pickDirectory(): Promise<string | null> {
     return typeof r === "string" ? r : null;
   }
   return window.prompt("输入目录路径（浏览器调试模式）");
+}
+
+/** 选择本地单个文件（Tauri 用系统文件对话框，浏览器降级为 prompt） */
+export async function pickFile(): Promise<string | null> {
+  if (isTauri) {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const r = await open({ directory: false, multiple: false });
+    return typeof r === "string" ? r : null;
+  }
+  return window.prompt("输入成品包文件路径（浏览器调试模式）");
+}
+
+/** 订阅 Tauri 原生窗口文件拖拽事件（浏览器调试模式返回空注销函数） */
+export async function onFileDrop(cb: (ev: FileDropEvent) => void): Promise<() => void> {
+  if (!isTauri) {
+    return () => {};
+  }
+  const { getCurrentWebview } = await import("@tauri-apps/api/webview");
+  return getCurrentWebview().onDragDropEvent((event) => {
+    const payload = event.payload;
+    if (payload.type === "enter") {
+      cb({ kind: "over", paths: payload.paths });
+    } else if (payload.type === "over") {
+      cb({ kind: "over", paths: [] });
+    } else if (payload.type === "drop") {
+      cb({ kind: "drop", paths: payload.paths });
+    } else {
+      cb({ kind: "leave", paths: [] });
+    }
+  });
 }

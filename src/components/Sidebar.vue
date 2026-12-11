@@ -9,6 +9,7 @@ const emit = defineEmits<{ (e: "add-project"): void }>();
 
 const folderIcon = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`;
 const jarIcon = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 8l-9-5-9 5v8l9 5 9-5z"/><path d="M3 8l9 5 9-5"/></svg>`;
+const packageIcon = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16.5 9.4 7.5 4.21"/><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>`;
 </script>
 
 <template>
@@ -31,7 +32,7 @@ const jarIcon = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" str
       :class="{ active: store.view.kind === 'project' && store.view.id === p.id }"
       @click="store.openProject(p.id)"
     >
-      <span class="p-icon" v-html="p.type === 'java' ? jarIcon : folderIcon"></span>
+      <span class="p-icon" v-html="p.source_type === 'package' || p.type === 'package' ? packageIcon : p.type === 'java' ? jarIcon : folderIcon"></span>
       <span class="p-name">{{ p.name }}</span>
       <span
         class="dot"
