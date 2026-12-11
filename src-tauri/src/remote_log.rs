@@ -1,10 +1,21 @@
 //! 远程日志源校验、自动嗅探、快照拉取与 SSH 独立流式实时跟随引擎。
 use crate::model::{
-    DiscoveredLogSource, LogDiscoverRequest, LogSource, RemoteLogLine, RemoteLogSnapshot,
+    DiscoveredLogSource, LogDiscoverRequest, LogSource, RemoteLogEvent, RemoteLogLine,
+    RemoteLogSnapshot, Server,
 };
-use crate::monitor;
+use crate::{monitor, ssh};
 use chrono::{DateTime, Local};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter};
+use tokio::sync::oneshot;
+
+const REMOTE_LOG_EVENT: &str = "remote-log-event";
+const STREAM_FLUSH_MS: u64 = 80;
+const STREAM_BATCH_MAX: usize = 64;
+const MAX_SINGLE_LINE_BYTES: usize = 64 * 1024;
 
 const SUDO_PREFIX_SH: &str = "if [ \"$(id -u)\" -eq 0 ]; then SUDO=\"\"; elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then SUDO=\"sudo -n\"; else SUDO=\"\"; fi\n";
 const MAX_GREP_SCAN_LINES: u32 = 20_000;
@@ -520,6 +531,304 @@ fn format_unix_ts(secs: i64) -> Option<String> {
     })
 }
 
+/* ==================== 增量 UTF-8 行解码器与 SSH 独立实时流 ==================== */
+
+/// 安全处理跨网络 chunk 拆分的 UTF-8 多字节字符、CRLF、ANSI 色彩码与凭据脱敏
+pub struct IncrementalLineDecoder {
+    pending_bytes: Vec<u8>,
+    line_buf: String,
+    mask_secret: Option<String>,
+}
+
+impl IncrementalLineDecoder {
+    pub fn new(mask_secret: Option<String>) -> Self {
+        Self {
+            pending_bytes: Vec::new(),
+            line_buf: String::new(),
+            mask_secret,
+        }
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) -> Vec<RemoteLogLine> {
+        self.pending_bytes.extend_from_slice(bytes);
+        loop {
+            match std::str::from_utf8(&self.pending_bytes) {
+                Ok(valid) => {
+                    self.line_buf.push_str(valid);
+                    self.pending_bytes.clear();
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        if let Ok(prefix) = std::str::from_utf8(&self.pending_bytes[..valid_up_to]) {
+                            self.line_buf.push_str(prefix);
+                        }
+                    }
+                    match err.error_len() {
+                        Some(bad_len) => {
+                            self.line_buf.push('\u{FFFD}');
+                            self.pending_bytes.drain(..valid_up_to + bad_len);
+                        }
+                        None => {
+                            // 末尾是不完整的多字节 UTF-8 序列，留待下一 chunk 拼接
+                            self.pending_bytes.drain(..valid_up_to);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        while let Some(pos) = self.line_buf.find('\n') {
+            let line = self.line_buf[..pos].to_string();
+            self.line_buf.drain(..=pos);
+            out.push(format_log_line(&line, self.mask_secret.as_deref()));
+        }
+        // 防极端无换行二进制/压缩行导致单行缓冲无限增长
+        if self.line_buf.len() > MAX_SINGLE_LINE_BYTES {
+            let chunk = std::mem::take(&mut self.line_buf);
+            out.push(format_log_line(&chunk, self.mask_secret.as_deref()));
+        }
+        out
+    }
+
+    pub fn finish(&mut self) -> Option<RemoteLogLine> {
+        if !self.pending_bytes.is_empty() {
+            let lossy = String::from_utf8_lossy(&self.pending_bytes);
+            self.line_buf.push_str(&lossy);
+            self.pending_bytes.clear();
+        }
+        if self.line_buf.is_empty() {
+            return None;
+        }
+        let tail = std::mem::take(&mut self.line_buf);
+        Some(format_log_line(&tail, self.mask_secret.as_deref()))
+    }
+}
+
+/// 构造 SSH 实时跟随命令（搭配 PTY 与 exec，断开即触发远端 SIGHUP 避免残留僵尸进程）
+pub fn build_stream_script(source: &LogSource, tail_lines: u32) -> Result<String, String> {
+    let n = tail_lines.clamp(50, 3000);
+    match source {
+        LogSource::File { path } => {
+            let safe_path = validate_log_path(path)?;
+            let q_path = sh_quote(&safe_path);
+            Ok(format!(
+                "F={q_path}\n\
+                 if [ ! -e \"$F\" ]; then echo \"日志文件不存在: $F\"; exit 2; fi\n\
+                 if [ ! -r \"$F\" ]; then echo \"没有读取权限: $F\"; exit 3; fi\n\
+                 exec tail -n {n} -F -- {q_path}\n"
+            ))
+        }
+        LogSource::Systemd { unit } => {
+            let safe_unit = validate_systemd_unit(unit)?;
+            Ok(format!(
+                "{SUDO_PREFIX_SH}\
+                 if ! command -v journalctl >/dev/null 2>&1; then echo \"服务器未安装 journalctl\"; exit 1; fi\n\
+                 exec $SUDO journalctl -u {} -n {n} -f --no-pager -o short-iso\n",
+                sh_quote(&safe_unit)
+            ))
+        }
+        LogSource::Docker { container_id } => {
+            let safe_id = validate_docker_id(container_id)?;
+            Ok(format!(
+                "{SUDO_PREFIX_SH}\
+                 if ! command -v docker >/dev/null 2>&1; then echo \"服务器未安装 docker\"; exit 1; fi\n\
+                 exec $SUDO docker logs --tail {n} -f {}\n",
+                sh_quote(&safe_id)
+            ))
+        }
+    }
+}
+
+/// 管理所有活跃的 SSH 独立实时日志流，确保关抽屉、切源与退出应用时彻底断开清理
+pub struct RemoteLogManager {
+    next_id: AtomicU64,
+    streams: Mutex<HashMap<String, oneshot::Sender<()>>>,
+}
+
+impl Default for RemoteLogManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RemoteLogManager {
+    pub fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            streams: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn register_cancel(&self, stream_id: String, tx: oneshot::Sender<()>) {
+        self.streams.lock().unwrap().insert(stream_id, tx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_count(&self) -> usize {
+        self.streams.lock().unwrap().len()
+    }
+
+    pub fn stop_stream(&self, stream_id: &str) {
+        if let Some(tx) = self.streams.lock().unwrap().remove(stream_id) {
+            let _ = tx.send(());
+        }
+    }
+
+    pub fn stop_all(&self) {
+        let all: Vec<oneshot::Sender<()>> = {
+            let mut map = self.streams.lock().unwrap();
+            map.drain().map(|(_, tx)| tx).collect()
+        };
+        for tx in all {
+            let _ = tx.send(());
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_stream(
+        self: &Arc<Self>,
+        app: AppHandle,
+        server: Server,
+        secret: Option<String>,
+        source: LogSource,
+        tail_lines: u32,
+        mask_secret: Option<String>,
+    ) -> Result<String, String> {
+        if server.server_type == "bt" {
+            return Err("宝塔 API 模式暂不支持长连接实时流，请使用快照刷新或自动轮询".into());
+        }
+        let script = build_stream_script(&source, tail_lines)?;
+        let auth = ssh::build_auth(
+            &server.auth_type,
+            server.key_path.as_deref(),
+            secret.as_deref(),
+        )?;
+        let session = tokio::time::timeout(
+            Duration::from_secs(15),
+            ssh::connect_and_auth(&server.host, server.port, &server.username, auth),
+        )
+        .await
+        .map_err(|_| "SSH 连接超时（15 秒）".to_string())
+        .and_then(|r| r.map_err(|e| format!("SSH 连接失败: {e}")))?;
+
+        let mut channel = session
+            .channel_open_session()
+            .await
+            .map_err(|e| format!("打开 SSH 通道失败: {e}"))?;
+        // 分配 dumb PTY：断开连接时远端内核向进程组自动发 SIGHUP 回收 tail/journalctl
+        channel
+            .request_pty(false, "dumb", 240, 50, 0, 0, &[])
+            .await
+            .map_err(|e| format!("申请 SSH PTY 失败: {e}"))?;
+        channel
+            .exec(true, script.as_str())
+            .await
+            .map_err(|e| format!("启动远端日志流失败: {e}"))?;
+
+        let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let stream_id = format!("rlog-{}-{seq}", server.id);
+        let (tx, mut rx) = oneshot::channel::<()>();
+        self.register_cancel(stream_id.clone(), tx);
+
+        let manager = Arc::clone(self);
+        let sid = stream_id.clone();
+        let _ = app.emit(
+            REMOTE_LOG_EVENT,
+            RemoteLogEvent::State {
+                stream_id: sid.clone(),
+                status: "connected".into(),
+                message: None,
+            },
+        );
+
+        tokio::spawn(async move {
+            let mut decoder = IncrementalLineDecoder::new(mask_secret);
+            let mut batch: Vec<RemoteLogLine> = Vec::new();
+            let mut tick = tokio::time::interval(Duration::from_millis(STREAM_FLUSH_MS));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut end_status = "ended".to_string();
+            let mut end_message: Option<String> = None;
+
+            loop {
+                tokio::select! {
+                    _ = &mut rx => {
+                        end_status = "ended".into();
+                        break;
+                    }
+                    _ = tick.tick() => {
+                        if !batch.is_empty() {
+                            let send_lines = std::mem::take(&mut batch);
+                            let _ = app.emit(
+                                REMOTE_LOG_EVENT,
+                                RemoteLogEvent::Batch { stream_id: sid.clone(), lines: send_lines },
+                            );
+                        }
+                    }
+                    msg = channel.wait() => {
+                        match msg {
+                            Some(russh::ChannelMsg::Data { data }) => {
+                                batch.extend(decoder.push(&data));
+                                if batch.len() >= STREAM_BATCH_MAX {
+                                    let send_lines = std::mem::take(&mut batch);
+                                    let _ = app.emit(
+                                        REMOTE_LOG_EVENT,
+                                        RemoteLogEvent::Batch { stream_id: sid.clone(), lines: send_lines },
+                                    );
+                                }
+                            }
+                            Some(russh::ChannelMsg::ExtendedData { data, ext: 1 }) => {
+                                batch.extend(decoder.push(&data));
+                            }
+                            Some(russh::ChannelMsg::ExitStatus { exit_status }) if exit_status != 0 => {
+                                end_status = "error".into();
+                                end_message = Some(format!("远端日志流异常退出（退出码 {exit_status}）"));
+                            }
+                            Some(russh::ChannelMsg::Eof | russh::ChannelMsg::Close) | None => {
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            if let Some(tail) = decoder.finish() {
+                batch.push(tail);
+            }
+            if !batch.is_empty() {
+                let _ = app.emit(
+                    REMOTE_LOG_EVENT,
+                    RemoteLogEvent::Batch {
+                        stream_id: sid.clone(),
+                        lines: batch,
+                    },
+                );
+            }
+
+            let _ = channel.eof().await;
+            let _ = channel.close().await;
+            let _ = session
+                .disconnect(russh::Disconnect::ByApplication, "log_stream_closed", "")
+                .await;
+            manager.streams.lock().unwrap().remove(&sid);
+            let _ = app.emit(
+                REMOTE_LOG_EVENT,
+                RemoteLogEvent::State {
+                    stream_id: sid,
+                    status: end_status,
+                    message: end_message,
+                },
+            );
+        });
+
+        Ok(stream_id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -690,5 +999,69 @@ mod tests {
                 path: "/opt/order/nohup.out".into()
             }
         );
+    }
+
+    #[test]
+    fn incremental_decoder_handles_split_utf8_crlf_ansi_and_mask() {
+        let mut dec = IncrementalLineDecoder::new(Some("mysecret".into()));
+        let full = "\x1b[31mERROR\x1b[0m 数据库连接失败 pw=mysecret\r\nWARN 慢查询警告\n尾部无换行";
+        let raw = full.as_bytes();
+        // 故意在多字节中文 UTF-8 字符中间按 5 字节切分，验证不会出现解码乱码
+        let mut lines = Vec::new();
+        for chunk in raw.chunks(5) {
+            lines.extend(dec.push(chunk));
+        }
+        if let Some(tail) = dec.finish() {
+            lines.push(tail);
+        }
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].text, "ERROR 数据库连接失败 pw=***");
+        assert_eq!(lines[0].level, "error");
+        assert_eq!(lines[1].text, "WARN 慢查询警告");
+        assert_eq!(lines[1].level, "warn");
+        assert_eq!(lines[2].text, "尾部无换行");
+    }
+
+    #[test]
+    fn build_stream_script_uses_follow_flags_and_manager_stops_cleanly() {
+        let f_s = build_stream_script(
+            &LogSource::File {
+                path: "/opt/app/app.log".into(),
+            },
+            200,
+        )
+        .unwrap();
+        assert!(f_s.contains("tail -n 200 -F -- '/opt/app/app.log'"));
+
+        let sd_s = build_stream_script(
+            &LogSource::Systemd {
+                unit: "nginx".into(),
+            },
+            100,
+        )
+        .unwrap();
+        assert!(sd_s.contains("journalctl -u 'nginx.service' -n 100 -f --no-pager"));
+
+        let dk_s = build_stream_script(
+            &LogSource::Docker {
+                container_id: "redis-1".into(),
+            },
+            150,
+        )
+        .unwrap();
+        assert!(dk_s.contains("docker logs --tail 150 -f 'redis-1'"));
+
+        let mgr = RemoteLogManager::new();
+        let (tx1, mut rx1) = tokio::sync::oneshot::channel();
+        let (tx2, mut rx2) = tokio::sync::oneshot::channel();
+        mgr.register_cancel("s1".into(), tx1);
+        mgr.register_cancel("s2".into(), tx2);
+        assert_eq!(mgr.active_count(), 2);
+        mgr.stop_stream("s1");
+        assert!(rx1.try_recv().is_ok());
+        assert_eq!(mgr.active_count(), 1);
+        mgr.stop_all();
+        assert!(rx2.try_recv().is_ok());
+        assert_eq!(mgr.active_count(), 0);
     }
 }
