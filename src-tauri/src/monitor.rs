@@ -1,9 +1,349 @@
 //! 服务器运行状态复合只读探针、智能进程分类与受控运维动作引擎。
 use crate::model::{
     DeployProfile, DockerContainer, LinkedProjectStatus, Project, RemoteProcess, RemoteService,
-    RemoteServiceStatus, Server, ServerSnapshot, SystemSummary, SystemdService,
+    RemoteServiceStatus, Server, ServerActionRequest, ServerSnapshot, SystemSummary,
+    SystemdService,
 };
+use crate::{bt, ssh};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex as AsyncMutex;
+
+const SSH_IDLE_TTL_SECS: u64 = 300;
+const SSH_CONNECT_TIMEOUT_SECS: u64 = 15;
+
+struct PooledSession {
+    handle: russh::client::Handle<ssh::TestHandler>,
+    last_used: Instant,
+}
+
+/// 按 `server_id` 隔离的轻量 SSH 会话复用池（同时为同台服务器的操作提供串行互斥）
+pub struct SshPool {
+    slots: StdMutex<HashMap<i64, Arc<AsyncMutex<Option<PooledSession>>>>>,
+}
+
+impl Default for SshPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SshPool {
+    pub fn new() -> Self {
+        Self {
+            slots: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    fn slot_for(&self, server_id: i64) -> Arc<AsyncMutex<Option<PooledSession>>> {
+        let mut map = self.slots.lock().unwrap();
+        map.entry(server_id)
+            .or_insert_with(|| Arc::new(AsyncMutex::new(None)))
+            .clone()
+    }
+
+    /// 驱逐并断开指定服务器的缓存会话（服务器编辑或删除后调用）
+    pub async fn invalidate(&self, server_id: i64) {
+        let removed = {
+            let mut map = self.slots.lock().unwrap();
+            map.remove(&server_id)
+        };
+        if let Some(slot) = removed {
+            let mut guard = slot.lock().await;
+            if let Some(sess) = guard.take() {
+                let _ = sess
+                    .handle
+                    .disconnect(russh::Disconnect::ByApplication, "invalidated", "")
+                    .await;
+            }
+        }
+    }
+
+    /// 断开并清空所有缓存会话（应用退出时调用）
+    pub async fn close_all(&self) {
+        let all: Vec<Arc<AsyncMutex<Option<PooledSession>>>> = {
+            let mut map = self.slots.lock().unwrap();
+            map.drain().map(|(_, v)| v).collect()
+        };
+        for slot in all {
+            let mut guard = slot.lock().await;
+            if let Some(sess) = guard.take() {
+                let _ = sess
+                    .handle
+                    .disconnect(russh::Disconnect::ByApplication, "app_exit", "")
+                    .await;
+            }
+        }
+    }
+
+    pub async fn exec(
+        &self,
+        server: &Server,
+        secret: Option<&str>,
+        script: &str,
+        timeout_secs: u64,
+        retry_on_disconnect: bool,
+    ) -> Result<(i32, String), String> {
+        let slot = self.slot_for(server.id);
+        let mut guard = slot.lock().await;
+
+        // 若已有未过期且未关闭的会话，优先复用
+        if let Some(sess) = guard.as_mut() {
+            let expired = sess.last_used.elapsed().as_secs() >= SSH_IDLE_TTL_SECS;
+            let closed = sess.handle.is_closed();
+            if !expired && !closed {
+                match ssh::exec_script(&sess.handle, script, timeout_secs).await {
+                    Ok(res) => {
+                        sess.last_used = Instant::now();
+                        return Ok(res);
+                    }
+                    Err(e) => {
+                        // 清理坏连接；仅只读场景透明重连重试，避免副作用动作重复执行
+                        let old = guard.take();
+                        if let Some(s) = old {
+                            let _ = s
+                                .handle
+                                .disconnect(russh::Disconnect::ByApplication, "reset", "")
+                                .await;
+                        }
+                        if !retry_on_disconnect {
+                            return Err(format!("SSH 执行失败: {e}"));
+                        }
+                    }
+                }
+            } else if let Some(old) = guard.take() {
+                let _ = old
+                    .handle
+                    .disconnect(russh::Disconnect::ByApplication, "expired", "")
+                    .await;
+            }
+        }
+
+        // 建立新会话并执行
+        let auth = ssh::build_auth(&server.auth_type, server.key_path.as_deref(), secret)?;
+        let handle = tokio::time::timeout(
+            Duration::from_secs(SSH_CONNECT_TIMEOUT_SECS),
+            ssh::connect_and_auth(&server.host, server.port, &server.username, auth),
+        )
+        .await
+        .map_err(|_| format!("SSH 连接超时（{SSH_CONNECT_TIMEOUT_SECS} 秒）"))
+        .and_then(|r| r.map_err(|e| format!("SSH 连接失败: {e}")))?;
+
+        match ssh::exec_script(&handle, script, timeout_secs).await {
+            Ok(res) => {
+                *guard = Some(PooledSession {
+                    handle,
+                    last_used: Instant::now(),
+                });
+                Ok(res)
+            }
+            Err(e) => {
+                let _ = handle
+                    .disconnect(russh::Disconnect::ByApplication, "error", "")
+                    .await;
+                Err(format!("SSH 执行失败: {e}"))
+            }
+        }
+    }
+}
+
+/// 统一双通道远程脚本执行（SSH 经会话池复用；宝塔按服务器串行经计划任务通道执行）
+pub async fn exec_on_server(
+    pool: &SshPool,
+    server: &Server,
+    secret: Option<&str>,
+    script: &str,
+    timeout_secs: u64,
+    retry_on_disconnect: bool,
+) -> Result<(i32, String), String> {
+    if server.server_type == "bt" {
+        let slot = pool.slot_for(server.id);
+        let _guard = slot.lock().await;
+        let url = server
+            .panel_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("宝塔服务器未配置面板地址")?;
+        let sk = secret
+            .filter(|s| !s.is_empty())
+            .ok_or("未保存宝塔 API 密钥，请编辑服务器填写")?;
+        let client = bt::BtClient::new(url, sk, server.tls_insecure)?;
+        let cancel = AtomicBool::new(false);
+        let outcome = client.exec_script(script, timeout_secs, &cancel).await?;
+        Ok((outcome.code, outcome.output))
+    } else {
+        pool.exec(server, secret, script, timeout_secs, retry_on_disconnect)
+            .await
+    }
+}
+
+const SUDO_PREFIX_SH: &str = "if [ \"$(id -u)\" -eq 0 ]; then SUDO=\"\"; elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then SUDO=\"sudo -n\"; else SUDO=\"\"; fi\n";
+
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn validate_systemd_unit(unit: &str) -> Result<String, String> {
+    let trimmed = unit.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
+    {
+        return Err("systemd 服务名包含非法字符（仅允许 ASCII 字母、数字及 . _ - @）".into());
+    }
+    Ok(normalize_unit(trimmed))
+}
+
+fn validate_docker_id(id: &str) -> Result<String, String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err("Docker 容器标识包含非法字符".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// 校验受控运维动作并生成安全的远端执行脚本，返回 `(操作摘要, shell 脚本)`
+pub fn build_action_script(
+    action: &ServerActionRequest,
+    remote_service: Option<&RemoteService>,
+    linked_profile: Option<&DeployProfile>,
+) -> Result<(String, String), String> {
+    match action {
+        ServerActionRequest::Systemd { unit, op } => {
+            let safe_unit = validate_systemd_unit(unit)?;
+            let op_label = match op.as_str() {
+                "start" => "启动",
+                "stop" => "停止",
+                "restart" => "重启",
+                "reload" => "重载",
+                _ => return Err(format!("不支持的 systemd 操作: {op}")),
+            };
+            let script = format!(
+                "{SUDO_PREFIX_SH}$SUDO systemctl {op} {} 2>&1\n",
+                sh_quote(&safe_unit)
+            );
+            Ok((format!("{op_label}服务 {safe_unit}"), script))
+        }
+        ServerActionRequest::NginxReload => {
+            let script = format!(
+                "{SUDO_PREFIX_SH}\
+                 $SUDO nginx -t 2>&1 || exit $?\n\
+                 if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet nginx 2>/dev/null; then\n\
+                   $SUDO systemctl reload nginx 2>&1\n\
+                 else\n\
+                   $SUDO nginx -s reload 2>&1\n\
+                 fi\n"
+            );
+            Ok(("校验并重载 Nginx 配置".into(), script))
+        }
+        ServerActionRequest::ProcessSignal { pid, signal } => {
+            if *pid <= 1 {
+                return Err("禁止终止系统关键进程（PID <= 1）".into());
+            }
+            let (sig_num, sig_label) = match signal.as_str() {
+                "term" => ("15", "优雅停止 (SIGTERM)"),
+                "kill" => ("9", "强制终止 (SIGKILL)"),
+                _ => return Err(format!("不支持的进程信号: {signal}")),
+            };
+            // NOTE: 远端二次核验进程名，防止 PID 复用或误操作干掉 sshd / systemd / 宝塔主进程导致失联
+            let script = format!(
+                "{SUDO_PREFIX_SH}\
+                 PID={pid}\n\
+                 if [ \"$PID\" -eq \"$$\" ] || [ \"$PID\" -eq \"$PPID\" ]; then echo \"PROTECTED_PROCESS\"; exit 1; fi\n\
+                 if [ ! -d \"/proc/$PID\" ]; then echo \"进程 PID=$PID 不存在或已退出\"; exit 1; fi\n\
+                 P_COMM=$(tr '[:upper:]' '[:lower:]' < \"/proc/$PID/comm\" 2>/dev/null | tr -d '\\n' || true)\n\
+                 P_CMD=$(tr '\\0' ' ' < \"/proc/$PID/cmdline\" 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)\n\
+                 case \"$P_COMM\" in\n\
+                   sshd|systemd|init|bt-panel|bt-task) echo \"PROTECTED_PROCESS: $P_COMM\"; exit 1 ;;\n\
+                 esac\n\
+                 case \"$P_CMD\" in\n\
+                   */sshd*|*bt-panel*|*bt-task*) echo \"PROTECTED_PROCESS: $P_CMD\"; exit 1 ;;\n\
+                 esac\n\
+                 $SUDO kill -{sig_num} \"$PID\" 2>&1\n"
+            );
+            Ok((format!("{sig_label} PID {pid}"), script))
+        }
+        ServerActionRequest::RemoteServiceOp { service_id, op } => {
+            let svc = remote_service
+                .ok_or_else(|| format!("未找到固定服务 (id={service_id})"))?;
+            let op_label = match op.as_str() {
+                "start" => "启动",
+                "stop" => "停止",
+                "restart" => "重启",
+                _ => return Err(format!("不支持的服务操作: {op}")),
+            };
+
+            let start_cmd = svc.start_command.trim();
+            let stop_cmd = svc.stop_command.trim();
+            let restart_cmd = svc.restart_command.trim();
+            let work_dir = svc.work_dir.trim();
+            let cd_prefix = if work_dir.is_empty() {
+                String::new()
+            } else {
+                format!("cd {} || exit 1\n", sh_quote(work_dir))
+            };
+
+            let body = match op.as_str() {
+                "start" if !start_cmd.is_empty() => format!("{cd_prefix}{start_cmd}\n"),
+                "stop" if !stop_cmd.is_empty() => format!("{cd_prefix}{stop_cmd}\n"),
+                "restart" if !restart_cmd.is_empty() => format!("{cd_prefix}{restart_cmd}\n"),
+                "restart" if !stop_cmd.is_empty() && !start_cmd.is_empty() => {
+                    format!("{cd_prefix}{stop_cmd}\nsleep 1\n{start_cmd}\n")
+                }
+                _ if svc.match_type == "systemd" && !svc.match_value.trim().is_empty() => {
+                    let safe_unit = validate_systemd_unit(&svc.match_value)?;
+                    format!(
+                        "{SUDO_PREFIX_SH}$SUDO systemctl {op} {} 2>&1\n",
+                        sh_quote(&safe_unit)
+                    )
+                }
+                _ => {
+                    return Err(format!(
+                        "服务「{}」未配置{op_label}命令，请点击「编辑」补充对应命令",
+                        svc.name
+                    ));
+                }
+            };
+            Ok((format!("{op_label}「{}」", svc.name), body))
+        }
+        ServerActionRequest::ProjectRestart {
+            project_id,
+            env_name,
+        } => {
+            let prof = linked_profile.ok_or_else(|| {
+                format!("未找到项目 #{project_id} 在环境「{env_name}」下的部署配置")
+            })?;
+            let cmd = prof.restart_command.trim();
+            if cmd.is_empty() {
+                return Err("该项目在此环境下未配置重启命令，请先在项目「部署配置」中填写".into());
+            }
+            Ok((format!("重启项目 #{project_id}（{env_name}）"), format!("{cmd}\n")))
+        }
+        ServerActionRequest::Docker { container_id, op } => {
+            let safe_id = validate_docker_id(container_id)?;
+            let op_label = match op.as_str() {
+                "start" => "启动",
+                "stop" => "停止",
+                "restart" => "重启",
+                _ => return Err(format!("不支持的容器操作: {op}")),
+            };
+            let script = format!(
+                "{SUDO_PREFIX_SH}$SUDO docker {op} {} 2>&1\n",
+                sh_quote(&safe_id)
+            );
+            Ok((format!("{op_label}容器 {safe_id}"), script))
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct ParsedProbe {
@@ -1413,5 +1753,181 @@ nginx.service loaded active running Nginx
         assert_eq!(snap.linked_projects[0].status, "running");
         assert_eq!(snap.linked_projects[0].pids, vec![202]);
         assert_eq!(snap.linked_projects[1].status, "nginx_running");
+    }
+
+    #[test]
+    fn action_script_protects_critical_processes_and_blocks_injection() {
+        use crate::model::ServerActionRequest;
+
+        assert!(build_action_script(
+            &ServerActionRequest::Systemd {
+                unit: "nginx; rm -rf /".into(),
+                op: "restart".into(),
+            },
+            None,
+            None
+        )
+        .is_err());
+        assert!(build_action_script(
+            &ServerActionRequest::Systemd {
+                unit: "../etc".into(),
+                op: "start".into(),
+            },
+            None,
+            None
+        )
+        .is_err());
+        assert!(build_action_script(
+            &ServerActionRequest::Systemd {
+                unit: "nginx.service".into(),
+                op: "exec".into(),
+            },
+            None,
+            None
+        )
+        .is_err());
+        assert!(build_action_script(
+            &ServerActionRequest::Docker {
+                container_id: "abc && id".into(),
+                op: "restart".into(),
+            },
+            None,
+            None
+        )
+        .is_err());
+        assert!(build_action_script(
+            &ServerActionRequest::ProcessSignal {
+                pid: 1,
+                signal: "kill".into(),
+            },
+            None,
+            None
+        )
+        .is_err());
+        assert!(build_action_script(
+            &ServerActionRequest::ProcessSignal {
+                pid: 0,
+                signal: "term".into(),
+            },
+            None,
+            None
+        )
+        .is_err());
+        assert!(build_action_script(
+            &ServerActionRequest::ProcessSignal {
+                pid: 1234,
+                signal: "hup".into(),
+            },
+            None,
+            None
+        )
+        .is_err());
+
+        let (_, kill_script) = build_action_script(
+            &ServerActionRequest::ProcessSignal {
+                pid: 1234,
+                signal: "kill".into(),
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(kill_script.contains("PROTECTED_PROCESS"));
+        assert!(kill_script.contains("sshd"));
+        assert!(kill_script.contains("bt-panel") || kill_script.contains("BT-Panel"));
+        assert!(kill_script.contains("/proc/$PID/comm"));
+        assert!(kill_script.contains("kill -9"));
+
+        let (_, nginx_script) =
+            build_action_script(&ServerActionRequest::NginxReload, None, None).unwrap();
+        let test_idx = nginx_script.find("nginx -t").unwrap();
+        let reload_idx = nginx_script.find("reload").unwrap();
+        assert!(test_idx < reload_idx);
+    }
+
+    #[test]
+    fn remote_service_action_fallbacks_and_restart_chain() {
+        use crate::model::ServerActionRequest;
+
+        let systemd_svc = RemoteService {
+            id: 1,
+            server_id: 1,
+            name: "Nginx".into(),
+            category: "nginx".into(),
+            match_type: "systemd".into(),
+            match_value: "nginx.service".into(),
+            start_command: "".into(),
+            stop_command: "".into(),
+            restart_command: "".into(),
+            log_path: "".into(),
+            work_dir: "".into(),
+            sort_order: 0,
+            created_at: "".into(),
+        };
+        let (_, s) = build_action_script(
+            &ServerActionRequest::RemoteServiceOp {
+                service_id: 1,
+                op: "restart".into(),
+            },
+            Some(&systemd_svc),
+            None,
+        )
+        .unwrap();
+        assert!(s.contains("systemctl restart 'nginx.service'"));
+
+        let chain_svc = RemoteService {
+            id: 2,
+            server_id: 1,
+            name: "Nacos".into(),
+            category: "nacos".into(),
+            match_type: "port".into(),
+            match_value: "8848".into(),
+            start_command: "sh /opt/nacos/bin/startup.sh -m standalone".into(),
+            stop_command: "sh /opt/nacos/bin/shutdown.sh".into(),
+            restart_command: "".into(),
+            log_path: "".into(),
+            work_dir: "".into(),
+            sort_order: 0,
+            created_at: "".into(),
+        };
+        let (_, chain) = build_action_script(
+            &ServerActionRequest::RemoteServiceOp {
+                service_id: 2,
+                op: "restart".into(),
+            },
+            Some(&chain_svc),
+            None,
+        )
+        .unwrap();
+        assert!(chain.contains("shutdown.sh"));
+        assert!(chain.contains("startup.sh"));
+
+        let empty_svc = RemoteService {
+            start_command: "".into(),
+            stop_command: "".into(),
+            ..chain_svc
+        };
+        assert!(build_action_script(
+            &ServerActionRequest::RemoteServiceOp {
+                service_id: 2,
+                op: "start".into(),
+            },
+            Some(&empty_svc),
+            None,
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn ssh_pool_slot_isolation_and_invalidate() {
+        let pool = SshPool::new();
+        let slot1 = pool.slot_for(1);
+        let slot2 = pool.slot_for(2);
+        assert!(!std::sync::Arc::ptr_eq(&slot1, &slot2));
+        let slot1_again = pool.slot_for(1);
+        assert!(std::sync::Arc::ptr_eq(&slot1, &slot1_again));
+        pool.invalidate(1).await;
+        let slot1_new = pool.slot_for(1);
+        assert!(!std::sync::Arc::ptr_eq(&slot1, &slot1_new));
     }
 }
