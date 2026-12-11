@@ -1,0 +1,1417 @@
+//! 服务器运行状态复合只读探针、智能进程分类与受控运维动作引擎。
+use crate::model::{
+    DeployProfile, DockerContainer, LinkedProjectStatus, Project, RemoteProcess, RemoteService,
+    RemoteServiceStatus, Server, ServerSnapshot, SystemSummary, SystemdService,
+};
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+#[derive(Debug, Clone, Default)]
+pub struct ParsedProbe {
+    pub system: SystemSummary,
+    pub processes: Vec<RemoteProcess>,
+    pub systemd_services: Vec<SystemdService>,
+    pub has_systemd: bool,
+    pub docker_containers: Vec<DockerContainer>,
+    pub has_docker: bool,
+    pub total_listening_ports: usize,
+}
+
+/// 生成单次复合只读探针脚本（POSIX /bin/sh 兼容，零 jq/python 硬依赖）
+pub fn build_probe_script() -> String {
+    r#"echo "===YS_SYS==="
+echo "HOSTNAME=$(hostname 2>/dev/null || uname -n 2>/dev/null || true)"
+OS_VAL=""
+if [ -r /etc/os-release ]; then
+  OS_VAL=$(grep -m1 '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"')
+fi
+if [ -z "$OS_VAL" ]; then OS_VAL=$(uname -srm 2>/dev/null || true); fi
+echo "OS=$OS_VAL"
+echo "UPTIME=$(awk '{print $1}' /proc/uptime 2>/dev/null || true)"
+echo "LOAD=$(awk '{print $1, $2, $3}' /proc/loadavg 2>/dev/null || true)"
+echo "CORES=$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)"
+echo "CPU1=$(head -n 1 /proc/stat 2>/dev/null || true)"
+sleep 0.2 2>/dev/null && echo "CPU2=$(head -n 1 /proc/stat 2>/dev/null || true)" || true
+echo "MEM_TOTAL=$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null || true)"
+echo "MEM_AVAIL=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo 2>/dev/null || true)"
+echo "MEM_FALLBACK=$(awk '/^(MemFree|Buffers|Cached):/{s+=$2} END{print s+0}' /proc/meminfo 2>/dev/null || true)"
+echo "DISK=$(df -Pk / 2>/dev/null | tail -n 1 || true)"
+
+echo "===YS_PORTS==="
+if command -v ss >/dev/null 2>&1; then
+  ss -tlnp 2>/dev/null || ss -tln 2>/dev/null || true
+elif command -v netstat >/dev/null 2>&1; then
+  netstat -tlnp 2>/dev/null || netstat -tln 2>/dev/null || true
+fi
+
+echo "===YS_PROCS==="
+if ps -eo pid=,ppid=,user:24=,pcpu=,pmem=,rss=,etimes=,comm=,args= --sort=-rss >/dev/null 2>&1; then
+  ps -eo pid=,ppid=,user:24=,pcpu=,pmem=,rss=,etimes=,comm=,args= --sort=-rss 2>/dev/null || true
+else
+  ps -eo pid=,ppid=,user=,pcpu=,pmem=,rss=,comm=,args= 2>/dev/null || true
+fi
+
+echo "===YS_PROC_META==="
+PIDS=$(ps -eo pid=,rss=,comm= --sort=-rss 2>/dev/null | awk '$2>0{print $1}' | head -n 80)
+if [ -z "$PIDS" ]; then
+  PIDS=$(ps -eo pid=,rss= 2>/dev/null | awk '$2>0{print $1}' | head -n 80)
+fi
+for p in $PIDS; do
+  CWD=$(readlink "/proc/$p/cwd" 2>/dev/null | tr '\t\r\n' '   ' || true)
+  UNIT=""
+  if [ -r "/proc/$p/cgroup" ]; then
+    UNIT=$(grep -oE '[^/[:space:]]+\.service' "/proc/$p/cgroup" 2>/dev/null | head -n 1 || true)
+  fi
+  if [ -n "$CWD" ] || [ -n "$UNIT" ]; then
+    printf '%s\t%s\t%s\n' "$p" "$CWD" "$UNIT"
+  fi
+done
+
+echo "===YS_SYSTEMD==="
+if command -v systemctl >/dev/null 2>&1; then
+  echo "HAS_SYSTEMD=1"
+  systemctl list-units --type=service --all --no-pager --no-legend --plain 2>/dev/null | head -n 300 || true
+fi
+
+echo "===YS_DOCKER==="
+if command -v docker >/dev/null 2>&1; then
+  echo "HAS_DOCKER=1"
+  docker ps -a --format '{{.ID}}	{{.Names}}	{{.Image}}	{{.Status}}	{{.Ports}}' 2>/dev/null || true
+fi
+"#
+    .to_string()
+}
+
+/// 离线解析复合探针文本为结构化快照数据
+pub fn parse_probe(raw: &str) -> ParsedProbe {
+    let mut sections: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut current: Option<&str> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        match trimmed {
+            "===YS_SYS===" | "===YS_PORTS===" | "===YS_PROCS===" | "===YS_PROC_META==="
+            | "===YS_SYSTEMD===" | "===YS_DOCKER===" => {
+                current = Some(trimmed);
+            }
+            _ => {
+                if let Some(sec) = current {
+                    if !trimmed.is_empty() {
+                        sections.entry(sec).or_default().push(line);
+                    }
+                }
+            }
+        }
+    }
+
+    let system = parse_sys(sections.get("===YS_SYS===").map(Vec::as_slice).unwrap_or(&[]));
+    let (pid_ports, total_listening_ports) =
+        parse_ports(sections.get("===YS_PORTS===").map(Vec::as_slice).unwrap_or(&[]));
+    let proc_meta = parse_proc_meta(
+        sections
+            .get("===YS_PROC_META===")
+            .map(Vec::as_slice)
+            .unwrap_or(&[]),
+    );
+    let processes = parse_procs(
+        sections.get("===YS_PROCS===").map(Vec::as_slice).unwrap_or(&[]),
+        &pid_ports,
+        &proc_meta,
+    );
+    let (has_systemd, systemd_services) = parse_systemd(
+        sections
+            .get("===YS_SYSTEMD===")
+            .map(Vec::as_slice)
+            .unwrap_or(&[]),
+    );
+    let (has_docker, docker_containers) = parse_docker(
+        sections
+            .get("===YS_DOCKER===")
+            .map(Vec::as_slice)
+            .unwrap_or(&[]),
+    );
+
+    ParsedProbe {
+        system,
+        processes,
+        systemd_services,
+        has_systemd,
+        docker_containers,
+        has_docker,
+        total_listening_ports,
+    }
+}
+
+/// 将探针结果与数据库中的固定服务、云梭关联项目聚合为最终快照
+pub fn assemble_snapshot(
+    server: &Server,
+    sampled_at: String,
+    latency_ms: u64,
+    probe: ParsedProbe,
+    remote_services: Vec<RemoteService>,
+    linked_profiles: Vec<(DeployProfile, Project)>,
+) -> ServerSnapshot {
+    let is_prod_server = linked_profiles.iter().any(|(p, _)| p.is_prod);
+
+    let remote_service_statuses = remote_services
+        .into_iter()
+        .map(|svc| match_remote_service(svc, &probe.processes, &probe.systemd_services))
+        .collect();
+
+    let linked_project_statuses = linked_profiles
+        .into_iter()
+        .map(|(profile, project)| {
+            match_linked_project(profile, project, &probe.processes, &probe.systemd_services)
+        })
+        .collect();
+
+    let active_business_procs = probe.processes.iter().filter(|p| !p.is_system).count();
+
+    ServerSnapshot {
+        server_id: server.id,
+        server_name: server.name.clone(),
+        server_type: server.server_type.clone(),
+        is_prod_server,
+        sampled_at,
+        latency_ms,
+        system: probe.system,
+        processes: probe.processes,
+        systemd_services: probe.systemd_services,
+        has_systemd: probe.has_systemd,
+        docker_containers: probe.docker_containers,
+        has_docker: probe.has_docker,
+        remote_services: remote_service_statuses,
+        linked_projects: linked_project_statuses,
+        total_listening_ports: probe.total_listening_ports,
+        active_business_procs,
+    }
+}
+
+fn parse_sys(lines: &[&str]) -> SystemSummary {
+    let mut kv: HashMap<&str, &str> = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.trim().split_once('=') {
+            kv.insert(k.trim(), v.trim());
+        }
+    }
+
+    let hostname = kv.get("HOSTNAME").copied().unwrap_or("").to_string();
+    let os_name = kv.get("OS").copied().unwrap_or("").to_string();
+    let uptime_secs = kv
+        .get("UPTIME")
+        .and_then(|s| s.parse::<f64>().ok())
+        .map(|v| v.max(0.0) as u64)
+        .unwrap_or(0);
+
+    let mut load_avg = [0.0f64; 3];
+    if let Some(load_str) = kv.get("LOAD") {
+        for (i, part) in load_str.split_whitespace().take(3).enumerate() {
+            if let Ok(v) = part.parse::<f64>() {
+                load_avg[i] = v;
+            }
+        }
+    }
+
+    let cpu_cores = kv
+        .get("CORES")
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&c| c > 0)
+        .unwrap_or(1);
+
+    let cpu_percent = match (kv.get("CPU1"), kv.get("CPU2")) {
+        (Some(c1), Some(c2)) => compute_cpu_percent(c1, c2),
+        _ => None,
+    };
+
+    let mem_total_kb = kv
+        .get("MEM_TOTAL")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let mem_avail_kb = kv
+        .get("MEM_AVAIL")
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| {
+            kv.get("MEM_FALLBACK")
+                .and_then(|s| s.parse::<u64>().ok())
+        })
+        .unwrap_or(0)
+        .min(mem_total_kb);
+    let mem_used_kb = mem_total_kb.saturating_sub(mem_avail_kb);
+    let mem_total_mb = mem_total_kb / 1024;
+    let mem_used_mb = mem_used_kb / 1024;
+    let mem_percent = if mem_total_kb > 0 {
+        round1((mem_used_kb as f64 / mem_total_kb as f64) * 100.0)
+    } else {
+        0.0
+    };
+
+    let (disk_mount, disk_total_gb, disk_used_gb, disk_percent) = kv
+        .get("DISK")
+        .map(|s| parse_df_line(s))
+        .unwrap_or_else(|| ("/".into(), 0.0, 0.0, 0.0));
+
+    SystemSummary {
+        hostname,
+        os_name,
+        uptime_secs,
+        load_avg,
+        cpu_cores,
+        cpu_percent,
+        mem_total_mb,
+        mem_used_mb,
+        mem_percent,
+        disk_mount,
+        disk_total_gb,
+        disk_used_gb,
+        disk_percent,
+    }
+}
+
+fn compute_cpu_percent(c1: &str, c2: &str) -> Option<f64> {
+    let parse_stat = |s: &str| -> Option<(u64, u64)> {
+        let mut it = s.split_whitespace();
+        let tag = it.next()?;
+        if !tag.starts_with("cpu") {
+            return None;
+        }
+        let nums: Vec<u64> = it.filter_map(|p| p.parse::<u64>().ok()).collect();
+        if nums.len() < 4 {
+            return None;
+        }
+        let idle = nums[3].saturating_add(*nums.get(4).unwrap_or(&0));
+        let total: u64 = nums.iter().copied().sum();
+        Some((total, idle))
+    };
+    let (t1, i1) = parse_stat(c1)?;
+    let (t2, i2) = parse_stat(c2)?;
+    let dt = t2.saturating_sub(t1);
+    if dt == 0 {
+        return None;
+    }
+    let di = i2.saturating_sub(i1).min(dt);
+    let busy = dt.saturating_sub(di);
+    Some(round1(((busy as f64) / (dt as f64) * 100.0).clamp(0.0, 100.0)))
+}
+
+fn parse_df_line(line: &str) -> (String, f64, f64, f64) {
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.len() < 6 {
+        return ("/".into(), 0.0, 0.0, 0.0);
+    }
+    let total_kb = parts[1].parse::<u64>().unwrap_or(0);
+    let used_kb = parts[2].parse::<u64>().unwrap_or(0);
+    let pct = parts[4]
+        .trim_end_matches('%')
+        .parse::<f64>()
+        .unwrap_or_else(|_| {
+            if total_kb > 0 {
+                (used_kb as f64 / total_kb as f64) * 100.0
+            } else {
+                0.0
+            }
+        });
+    let mount = parts[5].to_string();
+    (
+        mount,
+        round1(total_kb as f64 / 1_048_576.0),
+        round1(used_kb as f64 / 1_048_576.0),
+        round1(pct),
+    )
+}
+
+fn parse_ports(lines: &[&str]) -> (HashMap<u32, Vec<u16>>, usize) {
+    let mut map: HashMap<u32, BTreeSet<u16>> = HashMap::new();
+    let mut all_ports: HashSet<u16> = HashSet::new();
+
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("State")
+            || trimmed.starts_with("Proto")
+            || trimmed.starts_with("Active")
+        {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
+
+        // 区分 ss -tlnp 与 netstat -tlnp
+        if cols[0] == "LISTEN" || cols[0] == "UNCONN" {
+            if let Some(port) = extract_port_from_addr(cols[3]) {
+                all_ports.insert(port);
+                for pid in extract_ss_pids(trimmed) {
+                    map.entry(pid).or_default().insert(port);
+                }
+            }
+        } else if cols[0].starts_with("tcp") || cols[0].starts_with("udp") {
+            if let Some(port) = extract_port_from_addr(cols[3]) {
+                all_ports.insert(port);
+                if let Some(last) = cols.last() {
+                    if let Some((pid_str, _)) = last.split_once('/') {
+                        if let Ok(pid) = pid_str.parse::<u32>() {
+                            map.entry(pid).or_default().insert(port);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let out = map
+        .into_iter()
+        .map(|(pid, set)| (pid, set.into_iter().collect()))
+        .collect();
+    (out, all_ports.len())
+}
+
+fn extract_port_from_addr(addr: &str) -> Option<u16> {
+    let (_, port_str) = addr.rsplit_once(':')?;
+    port_str.parse::<u16>().ok()
+}
+
+fn extract_ss_pids(line: &str) -> Vec<u32> {
+    let mut pids = Vec::new();
+    let mut rest = line;
+    while let Some(idx) = rest.find("pid=") {
+        let after = &rest[idx + 4..];
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(pid) = digits.parse::<u32>() {
+            pids.push(pid);
+        }
+        rest = after;
+    }
+    pids
+}
+
+fn parse_proc_meta(lines: &[&str]) -> HashMap<u32, (String, Option<String>)> {
+    let mut map = HashMap::new();
+    for line in lines {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.is_empty() {
+            continue;
+        }
+        if let Ok(pid) = parts[0].trim().parse::<u32>() {
+            let cwd = parts.get(1).copied().unwrap_or("").trim().to_string();
+            let unit = parts
+                .get(2)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            map.insert(pid, (cwd, unit));
+        }
+    }
+    map
+}
+
+fn parse_procs(
+    lines: &[&str],
+    pid_ports: &HashMap<u32, Vec<u16>>,
+    proc_meta: &HashMap<u32, (String, Option<String>)>,
+) -> Vec<RemoteProcess> {
+    let mut raw_procs = Vec::new();
+    for line in lines {
+        if let Some(p) = parse_ps_line(line, pid_ports, proc_meta) {
+            raw_procs.push(p);
+        }
+    }
+
+    // Nginx worker 折叠至对应 master 进程
+    let mut master_indices: HashMap<u32, usize> = HashMap::new();
+    for (i, p) in raw_procs.iter().enumerate() {
+        if p.category == "nginx" && p.args.to_lowercase().contains("master process") {
+            master_indices.insert(p.pid, i);
+        }
+    }
+
+    let mut folded_indices: HashSet<usize> = HashSet::new();
+    for i in 0..raw_procs.len() {
+        let p = &raw_procs[i];
+        let lower_args = p.args.to_lowercase();
+        let is_nginx_child = p.category == "nginx"
+            && (lower_args.contains("worker process")
+                || lower_args.contains("cache manager")
+                || lower_args.contains("cache loader"));
+        if is_nginx_child {
+            if let Some(&master_idx) = master_indices.get(&p.ppid) {
+                let cpu = p.cpu_percent;
+                let mem = p.mem_percent;
+                let rss = p.rss_kb;
+                let child_ports = p.ports.clone();
+                let master = &mut raw_procs[master_idx];
+                master.worker_count += 1;
+                master.cpu_percent = round1(master.cpu_percent + cpu);
+                master.mem_percent = round1(master.mem_percent + mem);
+                master.rss_kb = master.rss_kb.saturating_add(rss);
+                let mut merged: BTreeSet<u16> = master.ports.iter().copied().collect();
+                merged.extend(child_ports);
+                master.ports = merged.into_iter().collect();
+                folded_indices.insert(i);
+            }
+        }
+    }
+
+    let mut result: Vec<RemoteProcess> = raw_procs
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| !folded_indices.contains(i))
+        .map(|(_, p)| p)
+        .collect();
+
+    // 业务进程在前（监听端口优先 + 内存降序），系统进程在后
+    result.sort_by(|a, b| {
+        a.is_system
+            .cmp(&b.is_system)
+            .then_with(|| b.ports.is_empty().cmp(&a.ports.is_empty()))
+            .then_with(|| b.rss_kb.cmp(&a.rss_kb))
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    result
+}
+
+fn parse_ps_line(
+    line: &str,
+    pid_ports: &HashMap<u32, Vec<u16>>,
+    proc_meta: &HashMap<u32, (String, Option<String>)>,
+) -> Option<RemoteProcess> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.contains("===YS_") {
+        return None;
+    }
+
+    // 依次切出前 6 个固定空白列：pid, ppid, user, pcpu, pmem, rss
+    let (pid_s, rest) = split_next_token(trimmed)?;
+    let (ppid_s, rest) = split_next_token(rest)?;
+    let (user, rest) = split_next_token(rest)?;
+    let (pcpu_s, rest) = split_next_token(rest)?;
+    let (pmem_s, rest) = split_next_token(rest)?;
+    let (rss_s, rest) = split_next_token(rest)?;
+
+    let pid = pid_s.parse::<u32>().ok()?;
+    let ppid = ppid_s.parse::<u32>().ok()?;
+    let cpu_percent = round1(pcpu_s.parse::<f64>().unwrap_or(0.0));
+    let mem_percent = round1(pmem_s.parse::<f64>().unwrap_or(0.0));
+    let rss_kb = rss_s.parse::<u64>().unwrap_or(0);
+
+    // 兼容带 etimes（第 7 列为纯数字）与不带 etimes 两种 ps 输出
+    let (col7, rest7) = split_next_token(rest)?;
+    let (uptime_secs, comm, args) = if col7.chars().all(|c| c.is_ascii_digit()) {
+        let (c, a) = split_next_token(rest7)?;
+        (col7.parse::<u64>().ok(), c, a.trim())
+    } else {
+        (None, col7, rest7.trim())
+    };
+
+    // 过滤内核线程与探针自身子命令
+    if (args.starts_with('[') && args.ends_with(']'))
+        || (comm.starts_with('[') && comm.ends_with(']'))
+        || args.contains("ps -eo pid=")
+        || args.contains("ss -tlnp")
+    {
+        return None;
+    }
+
+    let (cwd, systemd_unit) = proc_meta
+        .get(&pid)
+        .cloned()
+        .unwrap_or_else(|| (String::new(), None));
+    let ports = pid_ports.get(&pid).cloned().unwrap_or_default();
+    let (is_system, protected) = detect_system_and_protected(pid, comm, args);
+    let (category, display_name) = classify_process(comm, args, &cwd);
+
+    Some(RemoteProcess {
+        pid,
+        ppid,
+        user: user.to_string(),
+        category,
+        display_name,
+        comm: comm.to_string(),
+        args: args.to_string(),
+        cpu_percent,
+        mem_percent,
+        rss_kb,
+        uptime_secs,
+        ports,
+        cwd,
+        systemd_unit,
+        worker_count: 0,
+        is_system,
+        protected,
+    })
+}
+
+fn split_next_token(s: &str) -> Option<(&str, &str)> {
+    let trimmed = s.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.find(char::is_whitespace) {
+        Some(idx) => Some((&trimmed[..idx], &trimmed[idx..])),
+        None => Some((trimmed, "")),
+    }
+}
+
+fn detect_system_and_protected(pid: u32, comm: &str, args: &str) -> (bool, bool) {
+    let lc = comm.to_lowercase();
+    let la = args.to_lowercase();
+    let protected = pid <= 1
+        || matches!(lc.as_str(), "sshd" | "systemd" | "init" | "bt-panel" | "bt-task")
+        || la.contains("/sshd")
+        || la.contains("bt-panel")
+        || la.contains("bt-task");
+
+    let is_system = protected
+        || lc.starts_with("systemd-")
+        || matches!(
+            lc.as_str(),
+            "dbus-daemon"
+                | "dbus-broker"
+                | "rsyslogd"
+                | "crond"
+                | "cron"
+                | "agetty"
+                | "getty"
+                | "udevd"
+                | "irqbalance"
+                | "polkitd"
+                | "chronyd"
+                | "ntpd"
+                | "acpid"
+                | "atd"
+                | "auditd"
+                | "lvmetad"
+                | "multipathd"
+                | "snapd"
+                | "networkmanager"
+                | "dhclient"
+                | "tuned"
+                | "containerd-shim"
+        );
+    (is_system, protected)
+}
+
+fn classify_process(comm: &str, args: &str, cwd: &str) -> (String, String) {
+    let lc = comm.to_lowercase();
+    let la = args.to_lowercase();
+
+    // 1. Nginx
+    if lc == "nginx" || la.contains("nginx:") || la.contains("/nginx") {
+        return ("nginx".into(), "Nginx".into());
+    }
+
+    // 2. Nacos（优先于普通 Java 匹配）
+    if la.contains("nacos-server")
+        || la.contains("com.alibaba.nacos")
+        || la.contains("nacos.home")
+    {
+        return ("nacos".into(), "Nacos".into());
+    }
+
+    // 3. Java
+    if lc == "java" || la.contains(".jar") || la.contains("catalina") || la.contains("org.springframework") {
+        let name = extract_java_name(args).unwrap_or_else(|| "Java 进程".into());
+        return ("java".into(), name);
+    }
+
+    // 4. Python
+    if lc.starts_with("python")
+        || lc == "uvicorn"
+        || lc == "gunicorn"
+        || lc == "celery"
+        || la.contains("uvicorn")
+        || la.contains("gunicorn")
+        || la.contains("celery")
+        || la.contains("manage.py")
+        || la.contains(".py")
+    {
+        let name = extract_python_name(args).unwrap_or_else(|| comm.to_string());
+        return ("python".into(), name);
+    }
+
+    // 5. Node / 前端服务
+    if matches!(lc.as_str(), "node" | "nodejs" | "npm" | "pnpm" | "yarn" | "bun" | "deno" | "pm2")
+        || la.contains("vite")
+        || la.contains("next-server")
+        || la.contains("nuxt")
+        || la.contains("pm2")
+    {
+        let name = extract_node_name(comm, args, cwd);
+        return ("node".into(), name);
+    }
+
+    // 6. 数据库与中间件
+    if let Some(db_name) = match_database_name(&lc, &la) {
+        return ("database".into(), db_name.into());
+    }
+
+    // 7. 其他业务进程
+    ("other".into(), comm.to_string())
+}
+
+fn extract_java_name(args: &str) -> Option<String> {
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    for tok in &tokens {
+        if let Some(v) = tok.strip_prefix("-Dspring.application.name=") {
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    for w in tokens.windows(2) {
+        if w[0] == "-jar" {
+            let file = w[1].rsplit('/').next().unwrap_or(w[1]);
+            if !file.is_empty() {
+                return Some(file.to_string());
+            }
+        }
+    }
+    for tok in &tokens {
+        if tok.to_lowercase().ends_with(".jar") {
+            let file = tok.rsplit('/').next().unwrap_or(tok);
+            if !file.is_empty() {
+                return Some(file.to_string());
+            }
+        }
+    }
+    for tok in &tokens {
+        if let Some(v) = tok.strip_prefix("-Dcatalina.base=") {
+            let base = v.trim_end_matches('/').rsplit('/').next().unwrap_or("Tomcat");
+            return Some(format!("Tomcat ({base})"));
+        }
+    }
+    None
+}
+
+fn extract_python_name(args: &str) -> Option<String> {
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    for (i, tok) in tokens.iter().enumerate() {
+        let base = tok.rsplit('/').next().unwrap_or(tok).to_lowercase();
+        if matches!(base.as_str(), "uvicorn" | "gunicorn" | "celery") {
+            if let Some(next) = tokens.get(i + 1) {
+                if !next.starts_with('-') {
+                    return Some(format!("{base} {next}"));
+                }
+            }
+            return Some(base);
+        }
+    }
+    for tok in &tokens {
+        if tok.to_lowercase().ends_with(".py") {
+            let file = tok.rsplit('/').next().unwrap_or(tok);
+            if !file.is_empty() {
+                return Some(file.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_node_name(comm: &str, args: &str, cwd: &str) -> String {
+    let la = args.to_lowercase();
+    if la.contains("pm2") {
+        return "PM2".into();
+    }
+    if la.contains("next-server") {
+        return "Next.js".into();
+    }
+    if la.contains("vite") {
+        let dir = cwd.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+        return if dir.is_empty() {
+            "Vite".into()
+        } else {
+            format!("Vite ({dir})")
+        };
+    }
+    for tok in args.split_whitespace().skip(1) {
+        let lt = tok.to_lowercase();
+        if lt.ends_with(".js") || lt.ends_with(".mjs") || lt.ends_with(".cjs") || lt.ends_with(".ts") {
+            let file = tok.rsplit('/').next().unwrap_or(tok);
+            if !file.is_empty() {
+                return file.to_string();
+            }
+        }
+    }
+    let dir = cwd.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    if !dir.is_empty() {
+        return format!("{comm} ({dir})");
+    }
+    comm.to_string()
+}
+
+fn match_database_name(lc: &str, la: &str) -> Option<&'static str> {
+    if lc.contains("mysqld") || lc.contains("mariadbd") {
+        Some("MySQL")
+    } else if lc == "postgres" || lc == "postmaster" {
+        Some("PostgreSQL")
+    } else if lc.contains("redis") || la.contains("redis-server") {
+        Some("Redis")
+    } else if lc == "mongod" || lc == "mongos" {
+        Some("MongoDB")
+    } else if la.contains("rabbitmq") || lc == "beam.smp" && la.contains("rabbit") {
+        Some("RabbitMQ")
+    } else if la.contains("kafka.kafka") {
+        Some("Kafka")
+    } else if la.contains("elasticsearch") {
+        Some("Elasticsearch")
+    } else if lc == "minio" || la.contains("/minio") {
+        Some("MinIO")
+    } else if lc == "etcd" {
+        Some("etcd")
+    } else if la.contains("zookeeper") {
+        Some("ZooKeeper")
+    } else if lc.contains("clickhouse") {
+        Some("ClickHouse")
+    } else {
+        None
+    }
+}
+
+fn parse_systemd(lines: &[&str]) -> (bool, Vec<SystemdService>) {
+    let mut has_systemd = false;
+    let mut services = Vec::new();
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed == "HAS_SYSTEMD=1" {
+            has_systemd = true;
+            continue;
+        }
+        let (unit, rest) = match split_next_token(trimmed) {
+            Some(x) => x,
+            None => continue,
+        };
+        if !unit.ends_with(".service") {
+            continue;
+        }
+        let (load_state, rest) = match split_next_token(rest) {
+            Some(x) => x,
+            None => continue,
+        };
+        let (active_state, rest) = match split_next_token(rest) {
+            Some(x) => x,
+            None => continue,
+        };
+        let (sub_state, desc) = match split_next_token(rest) {
+            Some(x) => x,
+            None => continue,
+        };
+        let lower = unit.to_lowercase();
+        let is_system = lower.starts_with("systemd-")
+            || lower.starts_with("getty@")
+            || lower.starts_with("serial-getty@")
+            || lower.starts_with("user@")
+            || lower.starts_with("dbus")
+            || matches!(
+                lower.as_str(),
+                "ssh.service"
+                    | "sshd.service"
+                    | "cron.service"
+                    | "crond.service"
+                    | "rsyslog.service"
+                    | "polkit.service"
+                    | "udev.service"
+                    | "irqbalance.service"
+                    | "chrony.service"
+                    | "chronyd.service"
+                    | "networkmanager.service"
+            );
+        let category = classify_systemd_unit(&lower).to_string();
+        services.push(SystemdService {
+            unit: unit.to_string(),
+            load_state: load_state.to_string(),
+            active_state: active_state.to_string(),
+            sub_state: sub_state.to_string(),
+            description: desc.trim().to_string(),
+            category,
+            is_system,
+        });
+    }
+    // 业务服务优先，运行中优先
+    services.sort_by(|a, b| {
+        a.is_system
+            .cmp(&b.is_system)
+            .then_with(|| (b.active_state == "active").cmp(&(a.active_state == "active")))
+            .then_with(|| a.unit.cmp(&b.unit))
+    });
+    (has_systemd, services)
+}
+
+fn classify_systemd_unit(lower_unit: &str) -> &'static str {
+    if lower_unit.contains("nginx") {
+        "nginx"
+    } else if lower_unit.contains("nacos") {
+        "nacos"
+    } else if lower_unit.contains("mysql")
+        || lower_unit.contains("mariadb")
+        || lower_unit.contains("redis")
+        || lower_unit.contains("postgres")
+        || lower_unit.contains("mongo")
+        || lower_unit.contains("rabbit")
+        || lower_unit.contains("kafka")
+        || lower_unit.contains("elastic")
+        || lower_unit.contains("minio")
+    {
+        "database"
+    } else if lower_unit.contains("java") || lower_unit.contains("tomcat") || lower_unit.contains("spring") {
+        "java"
+    } else if lower_unit.contains("python") || lower_unit.contains("uvicorn") || lower_unit.contains("gunicorn") {
+        "python"
+    } else if lower_unit.contains("node") || lower_unit.contains("pm2") {
+        "node"
+    } else {
+        "other"
+    }
+}
+
+fn parse_docker(lines: &[&str]) -> (bool, Vec<DockerContainer>) {
+    let mut has_docker = false;
+    let mut list = Vec::new();
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed == "HAS_DOCKER=1" {
+            has_docker = true;
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let status = cols[3].trim().to_string();
+        let running = status.starts_with("Up");
+        list.push(DockerContainer {
+            id: cols[0].trim().to_string(),
+            name: cols[1].trim().to_string(),
+            image: cols[2].trim().to_string(),
+            status,
+            running,
+            ports: cols.get(4).copied().unwrap_or("").trim().to_string(),
+        });
+    }
+    (has_docker, list)
+}
+
+fn normalize_unit(unit: &str) -> String {
+    let trimmed = unit.trim();
+    if trimmed.ends_with(".service") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}.service")
+    }
+}
+
+fn match_remote_service(
+    service: RemoteService,
+    processes: &[RemoteProcess],
+    systemd_services: &[SystemdService],
+) -> RemoteServiceStatus {
+    let mv = service.match_value.trim();
+    let mut matched_procs: Vec<&RemoteProcess> = Vec::new();
+    let mut matched_unit: Option<String> = None;
+    let mut status = "stopped".to_string();
+
+    if service.match_type == "systemd" && !mv.is_empty() {
+        let target_unit = normalize_unit(mv);
+        let lower_target = target_unit.to_lowercase();
+        if let Some(u) = systemd_services
+            .iter()
+            .find(|s| s.unit.to_lowercase() == lower_target)
+        {
+            matched_unit = Some(u.unit.clone());
+            status = if u.active_state == "active" {
+                "running".into()
+            } else if u.active_state == "failed" {
+                "failed".into()
+            } else {
+                "stopped".into()
+            };
+        }
+        matched_procs = processes
+            .iter()
+            .filter(|p| {
+                p.systemd_unit
+                    .as_deref()
+                    .map(|u| u.to_lowercase() == lower_target)
+                    .unwrap_or(false)
+            })
+            .collect();
+        if status == "stopped" && !matched_procs.is_empty() {
+            status = "running".into();
+        }
+    } else if service.match_type == "port" {
+        if let Ok(port) = mv.parse::<u16>() {
+            matched_procs = processes.iter().filter(|p| p.ports.contains(&port)).collect();
+            if !matched_procs.is_empty() {
+                status = "running".into();
+            }
+        }
+    } else if !mv.is_empty() {
+        let kw = mv.to_lowercase();
+        matched_procs = processes
+            .iter()
+            .filter(|p| {
+                !p.is_system
+                    && (p.args.to_lowercase().contains(&kw)
+                        || p.display_name.to_lowercase().contains(&kw)
+                        || p.comm.to_lowercase().contains(&kw))
+            })
+            .collect();
+        if !matched_procs.is_empty() {
+            status = "running".into();
+        }
+    }
+
+    let pids: Vec<u32> = matched_procs.iter().map(|p| p.pid).collect();
+    let mut ports_set = BTreeSet::new();
+    let mut cpu = 0.0f64;
+    let mut rss = 0u64;
+    for p in &matched_procs {
+        ports_set.extend(p.ports.iter().copied());
+        cpu += p.cpu_percent;
+        rss = rss.saturating_add(p.rss_kb);
+        if matched_unit.is_none() {
+            matched_unit = p.systemd_unit.clone();
+        }
+    }
+
+    RemoteServiceStatus {
+        service,
+        status,
+        pids,
+        ports: ports_set.into_iter().collect(),
+        cpu_percent: round1(cpu),
+        rss_kb: rss,
+        matched_unit,
+    }
+}
+
+fn match_linked_project(
+    profile: DeployProfile,
+    project: Project,
+    processes: &[RemoteProcess],
+    systemd_services: &[SystemdService],
+) -> LinkedProjectStatus {
+    let deploy_mode = project.effective_deploy_mode().to_string();
+    if deploy_mode == "extract" {
+        let nginx = processes.iter().find(|p| p.category == "nginx");
+        let (status, pids, ports, detail) = match nginx {
+            Some(n) => (
+                "nginx_running".to_string(),
+                vec![n.pid],
+                n.ports.clone(),
+                format!(
+                    "静态站点由 Nginx 托管 · {}/{}",
+                    profile.remote_dir.trim_end_matches('/'),
+                    profile.site_dir
+                ),
+            ),
+            None => (
+                "unknown".to_string(),
+                Vec::new(),
+                Vec::new(),
+                format!(
+                    "静态站点 · {}/{}（未检测到运行中的 Nginx）",
+                    profile.remote_dir.trim_end_matches('/'),
+                    profile.site_dir
+                ),
+            ),
+        };
+        return LinkedProjectStatus {
+            project_id: project.id,
+            project_name: project.name,
+            project_type: project.kind,
+            deploy_mode,
+            env_name: profile.env_name,
+            remote_dir: profile.remote_dir,
+            site_dir: profile.site_dir,
+            jar_name: profile.jar_name,
+            restart_command: profile.restart_command,
+            is_prod: profile.is_prod,
+            status,
+            pids,
+            ports,
+            detail,
+        };
+    }
+
+    // 单文件服务项目：优先按 remote_dir + jar_name / jar_name / restart_command 中的 systemd 单元匹配
+    let mut matched: Vec<&RemoteProcess> = Vec::new();
+    let jar = profile.jar_name.trim().to_lowercase();
+    let dir = profile.remote_dir.trim_end_matches('/').to_lowercase();
+
+    for p in processes.iter().filter(|p| !p.is_system) {
+        let la = p.args.to_lowercase();
+        let lcwd = p.cwd.trim_end_matches('/').to_lowercase();
+        let hit_jar = !jar.is_empty() && (la.contains(&jar) || p.display_name.to_lowercase() == jar);
+        let hit_dir = !dir.is_empty() && (la.contains(&dir) || lcwd == dir);
+        if hit_jar || hit_dir {
+            matched.push(p);
+        }
+    }
+
+    let mut status = if !matched.is_empty() {
+        "running".to_string()
+    } else {
+        "stopped".to_string()
+    };
+
+    // 若重启命令中显式指向某 systemd 服务，交叉参考其状态
+    if status == "stopped" {
+        if let Some(unit) = extract_systemd_unit_from_cmd(&profile.restart_command) {
+            let target = normalize_unit(&unit).to_lowercase();
+            if let Some(s) = systemd_services.iter().find(|x| x.unit.to_lowercase() == target) {
+                if s.active_state == "active" {
+                    status = "running".into();
+                } else if s.active_state == "failed" {
+                    status = "failed".into();
+                }
+            }
+        }
+    }
+
+    let pids: Vec<u32> = matched.iter().map(|p| p.pid).collect();
+    let mut ports_set = BTreeSet::new();
+    for p in &matched {
+        ports_set.extend(p.ports.iter().copied());
+    }
+    let detail = if !matched.is_empty() {
+        format!(
+            "匹配进程 {} 个（PID: {}）",
+            matched.len(),
+            pids.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")
+        )
+    } else if status == "running" {
+        "systemd 服务运行中".into()
+    } else {
+        "未检测到运行中的匹配进程".into()
+    };
+
+    LinkedProjectStatus {
+        project_id: project.id,
+        project_name: project.name,
+        project_type: project.kind,
+        deploy_mode,
+        env_name: profile.env_name,
+        remote_dir: profile.remote_dir,
+        site_dir: profile.site_dir,
+        jar_name: profile.jar_name,
+        restart_command: profile.restart_command,
+        is_prod: profile.is_prod,
+        status,
+        pids,
+        ports: ports_set.into_iter().collect(),
+        detail,
+    }
+}
+
+fn extract_systemd_unit_from_cmd(cmd: &str) -> Option<String> {
+    let tokens: Vec<&str> = cmd.split_whitespace().collect();
+    for (i, tok) in tokens.iter().enumerate() {
+        if *tok == "systemctl" {
+            let op = tokens.get(i + 1).copied().unwrap_or("");
+            if matches!(op, "restart" | "start" | "reload" | "reload-or-restart") {
+                if let Some(unit) = tokens.get(i + 2) {
+                    if !unit.starts_with('-') {
+                        return Some((*unit).to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_server() -> Server {
+        Server {
+            id: 1,
+            name: "测试服".into(),
+            host: "10.0.0.2".into(),
+            port: 22,
+            username: "root".into(),
+            auth_type: "password".into(),
+            key_path: None,
+            has_credential: true,
+            created_at: "".into(),
+            server_type: "ssh".into(),
+            panel_url: None,
+            tls_insecure: false,
+        }
+    }
+
+    #[test]
+    fn parse_probe_handles_fallbacks_nginx_collapse_and_classification() {
+        let raw = r#"
+===YS_SYS===
+HOSTNAME=prod-app-01
+OS=Ubuntu 22.04.4 LTS
+UPTIME=86420.55
+LOAD=0.45 0.32 0.28
+CORES=4
+CPU1=cpu  1000 0 200 8800 0 0 0 0 0 0
+CPU2=cpu  1250 0 250 9500 0 0 0 0 0 0
+MEM_TOTAL=8192000
+MEM_AVAIL=
+MEM_FALLBACK=2048000
+DISK=/dev/vda1 104857600 41943040 62914560 40% /
+===YS_PORTS===
+LISTEN 0 511 0.0.0.0:80 0.0.0.0:* users:(("nginx",pid=101,fd=6),("nginx",pid=102,fd=6))
+LISTEN 0 511 [::]:443 [::]:* users:(("nginx",pid=101,fd=7))
+LISTEN 0 128 *:8848 *:* users:(("java",pid=201,fd=12))
+LISTEN 0 128 0.0.0.0:8080 0.0.0.0:* users:(("java",pid=202,fd=15))
+LISTEN 0 128 127.0.0.1:8000 0.0.0.0:* users:(("python3",pid=301,fd=9))
+LISTEN 0 128 0.0.0.0:5173 0.0.0.0:* users:(("node",pid=401,fd=11))
+LISTEN 0 128 0.0.0.0:3306 0.0.0.0:* users:(("mysqld",pid=501,fd=20))
+LISTEN 0 128 0.0.0.0:9090 0.0.0.0:* users:(("frps",pid=601,fd=5))
+===YS_PROCS===
+   1    0 root      0.0  0.1   12000  86420 systemd         /sbin/init
+  50    2 root      0.0  0.0       0  86400 kworker/0:1     [kworker/0:1]
+  80    1 root      0.0  0.1    8000  86400 sshd            sshd: /usr/sbin/sshd -D
+ 101    1 root      0.1  0.2   10000  50000 nginx           nginx: master process /usr/sbin/nginx -g daemon on;
+ 102  101 www-data  0.4  0.3   15000  50000 nginx           nginx: worker process
+ 103  101 www-data  0.6  0.3   15000  50000 nginx           nginx: worker process
+ 201    1 root      2.5 10.0  800000  40000 java            /usr/bin/java -Dnacos.home=/opt/nacos -jar /opt/nacos/target/nacos-server.jar
+ 202    1 root      1.8  8.0  600000  12000 java            /usr/bin/java -Xmx512m -jar /opt/apps/order-service.jar --spring.profiles.active=prod
+ 301    1 root      0.8  1.5  120000   3600 python3         /usr/bin/python3 -m uvicorn main:app --host 0.0.0.0 --port 8000
+ 401    1 root      0.3  1.0   90000   1800 node            node /opt/web/node_modules/.bin/vite --port 5173
+ 501    1 mysql     1.2  5.0  400000  86000 mysqld          /usr/sbin/mysqld
+ 601    1 root      0.2  0.5   32000  10000 frps            /usr/local/bin/frps -c /etc/frp/frps.toml
+===YS_PROC_META===
+101	/etc/nginx	nginx.service
+202	/opt/apps	order-service.service
+301	/opt/py-api	
+===YS_SYSTEMD===
+HAS_SYSTEMD=1
+nginx.service loaded active running A high performance web server
+order-service.service loaded active running Order Service
+mysql.service loaded active running MySQL Community Server
+systemd-journald.service loaded active running Journal Service
+===YS_DOCKER===
+HAS_DOCKER=1
+a1b2c3d4e5f6	redis-prod	redis:7-alpine	Up 3 days	0.0.0.0:6379->6379/tcp
+"#;
+        let parsed = parse_probe(raw);
+        assert_eq!(parsed.system.hostname, "prod-app-01");
+        assert_eq!(parsed.system.cpu_cores, 4);
+        assert!((parsed.system.cpu_percent.unwrap() - 30.0).abs() < 0.2);
+        assert_eq!(parsed.system.mem_total_mb, 8000);
+        assert_eq!(parsed.system.mem_used_mb, 6000);
+        assert!((parsed.system.disk_percent - 40.0).abs() < 0.1);
+        assert!(parsed.has_systemd);
+        assert!(parsed.has_docker);
+        assert_eq!(parsed.docker_containers.len(), 1);
+        assert!(parsed.docker_containers[0].running);
+
+        // 内核线程被过滤
+        assert!(!parsed.processes.iter().any(|p| p.pid == 50));
+
+        // Nginx master 折叠 2 个 worker，累加 RSS 并聚合 80/443 端口
+        let nginx_procs: Vec<&RemoteProcess> = parsed
+            .processes
+            .iter()
+            .filter(|p| p.category == "nginx")
+            .collect();
+        assert_eq!(nginx_procs.len(), 1);
+        assert_eq!(nginx_procs[0].pid, 101);
+        assert_eq!(nginx_procs[0].worker_count, 2);
+        assert_eq!(nginx_procs[0].rss_kb, 40000);
+        assert_eq!(nginx_procs[0].ports, vec![80, 443]);
+        assert_eq!(nginx_procs[0].systemd_unit.as_deref(), Some("nginx.service"));
+
+        // Nacos 优先于 Java
+        let nacos = parsed.processes.iter().find(|p| p.pid == 201).unwrap();
+        assert_eq!(nacos.category, "nacos");
+        assert_eq!(nacos.display_name, "Nacos");
+        assert_eq!(nacos.ports, vec![8848]);
+
+        // Spring Boot 提取 jar 文件名和 systemd 归属
+        let order = parsed.processes.iter().find(|p| p.pid == 202).unwrap();
+        assert_eq!(order.category, "java");
+        assert_eq!(order.display_name, "order-service.jar");
+        assert_eq!(order.cwd, "/opt/apps");
+        assert_eq!(order.systemd_unit.as_deref(), Some("order-service.service"));
+
+        // Python / Node / Database / Other
+        let py = parsed.processes.iter().find(|p| p.pid == 301).unwrap();
+        assert_eq!(py.category, "python");
+        assert!(py.display_name.contains("uvicorn"));
+
+        let node = parsed.processes.iter().find(|p| p.pid == 401).unwrap();
+        assert_eq!(node.category, "node");
+
+        let mysql = parsed.processes.iter().find(|p| p.pid == 501).unwrap();
+        assert_eq!(mysql.category, "database");
+        assert_eq!(mysql.display_name, "MySQL");
+
+        let frps = parsed.processes.iter().find(|p| p.pid == 601).unwrap();
+        assert_eq!(frps.category, "other");
+        assert_eq!(frps.ports, vec![9090]);
+
+        // sshd 与 PID 1 必须标记为受保护系统进程
+        let sshd = parsed.processes.iter().find(|p| p.pid == 80).unwrap();
+        assert!(sshd.is_system && sshd.protected);
+
+        // 降级场景：仅 netstat、无 systemd、无 docker
+        let fallback_raw = r#"
+===YS_SYS===
+HOSTNAME=alpine-box
+OS=Alpine Linux
+===YS_PORTS===
+tcp        0      0 0.0.0.0:9000            0.0.0.0:*               LISTEN      777/python3
+===YS_PROCS===
+ 777    1 root      0.5  1.0   50000   100 python3         python3 app.py
+===YS_PROC_META===
+===YS_SYSTEMD===
+===YS_DOCKER===
+"#;
+        let fb = parse_probe(fallback_raw);
+        assert!(!fb.has_systemd);
+        assert!(!fb.has_docker);
+        let p777 = fb.processes.iter().find(|p| p.pid == 777).unwrap();
+        assert_eq!(p777.ports, vec![9000]);
+        assert_eq!(p777.display_name, "app.py");
+    }
+
+    #[test]
+    fn assemble_snapshot_matches_remote_services_and_linked_projects() {
+        let probe = parse_probe(
+            r#"
+===YS_SYS===
+HOSTNAME=srv1
+===YS_PORTS===
+LISTEN 0 128 0.0.0.0:80 0.0.0.0:* users:(("nginx",pid=101,fd=6))
+LISTEN 0 128 0.0.0.0:8848 0.0.0.0:* users:(("java",pid=201,fd=7))
+LISTEN 0 128 0.0.0.0:8080 0.0.0.0:* users:(("java",pid=202,fd=8))
+===YS_PROCS===
+ 101    1 root      0.1  0.2   10000  1000 nginx           nginx: master process /usr/sbin/nginx
+ 201    1 root      1.0  5.0  400000  1000 java            java -jar /opt/nacos/nacos-server.jar
+ 202    1 root      1.2  4.0  300000  1000 java            java -jar /opt/order/order.jar
+===YS_PROC_META===
+101	/etc/nginx	nginx.service
+===YS_SYSTEMD===
+HAS_SYSTEMD=1
+nginx.service loaded active running Nginx
+===YS_DOCKER===
+"#,
+        );
+        let remote_services = vec![
+            RemoteService {
+                id: 1,
+                server_id: 1,
+                name: "Nginx".into(),
+                category: "nginx".into(),
+                match_type: "systemd".into(),
+                match_value: "nginx".into(),
+                start_command: "".into(),
+                stop_command: "".into(),
+                restart_command: "".into(),
+                log_path: "/var/log/nginx/error.log".into(),
+                work_dir: "".into(),
+                sort_order: 1,
+                created_at: "".into(),
+            },
+            RemoteService {
+                id: 2,
+                server_id: 1,
+                name: "Nacos".into(),
+                category: "nacos".into(),
+                match_type: "port".into(),
+                match_value: "8848".into(),
+                start_command: "sh /opt/nacos/bin/startup.sh -m standalone".into(),
+                stop_command: "".into(),
+                restart_command: "".into(),
+                log_path: "".into(),
+                work_dir: "/opt/nacos".into(),
+                sort_order: 2,
+                created_at: "".into(),
+            },
+            RemoteService {
+                id: 3,
+                server_id: 1,
+                name: "离线服务".into(),
+                category: "python".into(),
+                match_type: "keyword".into(),
+                match_value: "worker.py".into(),
+                start_command: "python3 worker.py".into(),
+                stop_command: "".into(),
+                restart_command: "".into(),
+                log_path: "".into(),
+                work_dir: "".into(),
+                sort_order: 3,
+                created_at: "".into(),
+            },
+        ];
+        let linked = vec![
+            (
+                DeployProfile {
+                    project_id: 10,
+                    server_id: 1,
+                    env_name: "prod".into(),
+                    remote_dir: "/opt/order".into(),
+                    site_dir: "current".into(),
+                    jar_name: "order.jar".into(),
+                    restart_command: "systemctl restart order".into(),
+                    health_check_url: "".into(),
+                    backup_keep: 3,
+                    is_prod: true,
+                    strip_root: true,
+                },
+                Project {
+                    id: 10,
+                    name: "order-service".into(),
+                    kind: "java".into(),
+                    source_type: "source".into(),
+                    deploy_mode: "file".into(),
+                    local_path: "".into(),
+                    build_command: "".into(),
+                    artifact_path: "".into(),
+                    pre_build_command: None,
+                    created_at: "".into(),
+                },
+            ),
+            (
+                DeployProfile {
+                    project_id: 11,
+                    server_id: 1,
+                    env_name: "default".into(),
+                    remote_dir: "/var/www/web".into(),
+                    site_dir: "current".into(),
+                    jar_name: "".into(),
+                    restart_command: "systemctl reload nginx".into(),
+                    health_check_url: "".into(),
+                    backup_keep: 3,
+                    is_prod: false,
+                    strip_root: true,
+                },
+                Project {
+                    id: 11,
+                    name: "portal-web".into(),
+                    kind: "frontend".into(),
+                    source_type: "source".into(),
+                    deploy_mode: "extract".into(),
+                    local_path: "".into(),
+                    build_command: "".into(),
+                    artifact_path: "".into(),
+                    pre_build_command: None,
+                    created_at: "".into(),
+                },
+            ),
+        ];
+
+        let snap = assemble_snapshot(&mk_server(), "12:00:00".into(), 55, probe, remote_services, linked);
+        assert!(snap.is_prod_server);
+        assert_eq!(snap.remote_services[0].status, "running");
+        assert_eq!(snap.remote_services[0].pids, vec![101]);
+        assert_eq!(snap.remote_services[1].status, "running");
+        assert_eq!(snap.remote_services[1].pids, vec![201]);
+        assert_eq!(snap.remote_services[2].status, "stopped");
+        assert_eq!(snap.linked_projects[0].status, "running");
+        assert_eq!(snap.linked_projects[0].pids, vec![202]);
+        assert_eq!(snap.linked_projects[1].status, "nginx_running");
+    }
+}
