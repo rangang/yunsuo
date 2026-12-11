@@ -53,6 +53,10 @@ const packageIcon = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none"
         本地运行
         <span v-if="localRun.activeCount > 0" class="nav-badge">{{ localRun.activeCount }}</span>
       </div>
+      <div class="nav-item" :class="{ active: store.view.kind === 'monitor' }" @click="store.view = { kind: 'monitor' }">
+        <span class="n-icon"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12" /></svg></span>
+        服务器监控
+      </div>
       <div class="nav-item" :class="{ active: store.view.kind === 'servers' }" @click="store.view = { kind: 'servers' }">
         <span class="n-icon"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="7" rx="2" /><rect x="3" y="13" width="18" height="7" rx="2" /><circle cx="7" cy="7.5" r=".5" fill="currentColor" /><circle cx="7" cy="16.5" r=".5" fill="currentColor" /></svg></span>
         服务器

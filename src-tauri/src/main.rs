@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use deploypilot_lib::{commands, runner, store};
+use deploypilot_lib::{commands, monitor, runner, store};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,6 +29,7 @@ fn main() {
                 db: Arc::new(Mutex::new(conn)),
                 deploy: Arc::new(Mutex::new(None)),
                 runner: Arc::new(runner::ServiceManager::new()),
+                ssh_pool: Arc::new(monitor::SshPool::new()),
                 log_dir,
             });
             app.manage(QuitFlag(Arc::new(AtomicBool::new(false))));
@@ -128,13 +129,23 @@ fn main() {
             commands::stop_all_local_services,
             commands::kill_local_port,
             commands::open_local_url,
+            commands::list_remote_services,
+            commands::save_remote_service,
+            commands::delete_remote_service,
+            commands::get_server_snapshot,
+            commands::execute_server_action,
         ])
         .build(tauri::generate_context!())
         .expect("error while building DeployPilot")
         .run(|app, event| {
-            // 兜底：无论 Windows 关闭还是 macOS Cmd+Q / Dock 退出，均回收所有本地服务进程树
+            // 兜底：无论 Windows 关闭还是 macOS Cmd+Q / Dock 退出，均回收所有本地服务进程树并断开缓存 SSH 连接
             if let tauri::RunEvent::Exit = event {
-                app.state::<commands::AppState>().runner.stop_all(None);
+                let state = app.state::<commands::AppState>();
+                state.runner.stop_all(None);
+                let pool = state.ssh_pool.clone();
+                tauri::async_runtime::spawn(async move {
+                    pool.close_all().await;
+                });
             }
         });
 }

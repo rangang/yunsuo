@@ -1,6 +1,6 @@
 use crate::model::{
     DeployProfile, HistoryRecord, LocalService, LocalServiceInput, ProfileInput, Project,
-    ProjectInput, Server, ServerInput,
+    ProjectInput, RemoteService, RemoteServiceInput, Server, ServerInput,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -77,6 +77,21 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
             env_vars TEXT NOT NULL DEFAULT '',
             port INTEGER NOT NULL DEFAULT 0,
             jdwp_port INTEGER NOT NULL DEFAULT 0,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+        );
+        CREATE TABLE IF NOT EXISTS remote_service (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            server_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            category TEXT NOT NULL DEFAULT 'other',
+            match_type TEXT NOT NULL DEFAULT 'keyword',
+            match_value TEXT NOT NULL DEFAULT '',
+            start_command TEXT NOT NULL DEFAULT '',
+            stop_command TEXT NOT NULL DEFAULT '',
+            restart_command TEXT NOT NULL DEFAULT '',
+            log_path TEXT NOT NULL DEFAULT '',
+            work_dir TEXT NOT NULL DEFAULT '',
             sort_order INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
         );",
@@ -204,6 +219,8 @@ pub fn set_has_credential(conn: &Connection, id: i64, has: bool) -> Result<(), S
 }
 
 pub fn delete_server(conn: &Connection, id: i64) -> Result<(), String> {
+    conn.execute("DELETE FROM remote_service WHERE server_id=?1", params![id])
+        .map_err(|e| e.to_string())?;
     conn.execute("DELETE FROM server WHERE id=?1", params![id])
         .map_err(|e| e.to_string())?;
     Ok(())
@@ -377,6 +394,35 @@ pub fn list_profiles_by_project(conn: &Connection, project_id: i64) -> Result<Ve
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(params![project_id], |row| {
+            Ok(DeployProfile {
+                project_id: row.get(0)?,
+                server_id: row.get(1)?,
+                env_name: row.get(2)?,
+                remote_dir: row.get(3)?,
+                site_dir: row.get(4)?,
+                jar_name: row.get(5)?,
+                restart_command: row.get(6)?,
+                health_check_url: row.get(7)?,
+                backup_keep: row.get(8)?,
+                is_prod: row.get::<_, i64>(9)? != 0,
+                strip_root: row.get::<_, i64>(10)? != 0,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<Vec<DeployProfile>>>()
+        .map_err(|e| e.to_string())
+}
+
+/// 查询指定服务器下关联的全部部署配置，供服务器监控视图自动关联项目运行态与生产标记
+pub fn list_profiles_by_server(conn: &Connection, server_id: i64) -> Result<Vec<DeployProfile>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT project_id, server_id, env_name, remote_dir, site_dir, jar_name, restart_command, health_check_url, backup_keep, is_prod, strip_root
+             FROM deploy_profile WHERE server_id=?1 ORDER BY project_id, env_name",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![server_id], |row| {
             Ok(DeployProfile {
                 project_id: row.get(0)?,
                 server_id: row.get(1)?,
@@ -597,6 +643,118 @@ pub fn delete_local_service(conn: &Connection, id: i64) -> Result<(), String> {
     Ok(())
 }
 
+const REMOTE_SERVICE_COLS: &str =
+    "id, server_id, name, category, match_type, match_value, start_command, stop_command, restart_command, log_path, work_dir, sort_order, created_at";
+
+fn row_to_remote_service(row: &rusqlite::Row) -> rusqlite::Result<RemoteService> {
+    Ok(RemoteService {
+        id: row.get(0)?,
+        server_id: row.get(1)?,
+        name: row.get(2)?,
+        category: row.get(3)?,
+        match_type: row.get(4)?,
+        match_value: row.get(5)?,
+        start_command: row.get(6)?,
+        stop_command: row.get(7)?,
+        restart_command: row.get(8)?,
+        log_path: row.get(9)?,
+        work_dir: row.get(10)?,
+        sort_order: row.get(11)?,
+        created_at: row.get(12)?,
+    })
+}
+
+pub fn list_remote_services(conn: &Connection, server_id: i64) -> Result<Vec<RemoteService>, String> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {REMOTE_SERVICE_COLS} FROM remote_service WHERE server_id = ?1 ORDER BY sort_order, id"
+        ))
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![server_id], row_to_remote_service)
+        .map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())
+}
+
+pub fn get_remote_service(conn: &Connection, id: i64) -> Result<RemoteService, String> {
+    conn.query_row(
+        &format!("SELECT {REMOTE_SERVICE_COLS} FROM remote_service WHERE id = ?1"),
+        params![id],
+        row_to_remote_service,
+    )
+    .optional()
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| format!("远程固定服务不存在 (id={id})"))
+}
+
+pub fn save_remote_service(
+    conn: &Connection,
+    input: &RemoteServiceInput,
+) -> Result<RemoteService, String> {
+    let id = match input.id {
+        Some(id) => {
+            let n = conn
+                .execute(
+                    "UPDATE remote_service
+                     SET server_id=?1, name=?2, category=?3, match_type=?4, match_value=?5,
+                         start_command=?6, stop_command=?7, restart_command=?8,
+                         log_path=?9, work_dir=?10, sort_order=?11
+                     WHERE id=?12",
+                    params![
+                        input.server_id,
+                        input.name,
+                        input.category,
+                        input.match_type,
+                        input.match_value,
+                        input.start_command,
+                        input.stop_command,
+                        input.restart_command,
+                        input.log_path,
+                        input.work_dir,
+                        input.sort_order,
+                        id
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err(format!("远程固定服务不存在 (id={id})"));
+            }
+            id
+        }
+        None => {
+            conn.execute(
+                "INSERT INTO remote_service
+                 (server_id, name, category, match_type, match_value, start_command, stop_command,
+                  restart_command, log_path, work_dir, sort_order)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                params![
+                    input.server_id,
+                    input.name,
+                    input.category,
+                    input.match_type,
+                    input.match_value,
+                    input.start_command,
+                    input.stop_command,
+                    input.restart_command,
+                    input.log_path,
+                    input.work_dir,
+                    input.sort_order
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.last_insert_rowid()
+        }
+    };
+    get_remote_service(conn, id)
+}
+
+pub fn delete_remote_service(conn: &Connection, id: i64) -> Result<(), String> {
+    conn.execute("DELETE FROM remote_service WHERE id = ?1", params![id])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -763,5 +921,147 @@ mod tests {
         assert_eq!(api.effective_deploy_mode(), "file");
         let p = get_profile(&conn, 1, 1, "default").unwrap().unwrap();
         assert!(p.strip_root);
+    }
+
+    #[test]
+    fn remote_service_crud_and_cascade_delete() {
+        let conn = Connection::open_in_memory().unwrap();
+        init(&conn).unwrap();
+        let s1 = insert_server(&conn, &bt_input()).unwrap();
+        let s2 = insert_server(&conn, &bt_input()).unwrap();
+
+        let svc1 = save_remote_service(
+            &conn,
+            &RemoteServiceInput {
+                id: None,
+                server_id: s1,
+                name: "nacos".into(),
+                category: "nacos".into(),
+                match_type: "port".into(),
+                match_value: "8848".into(),
+                start_command: "sh /opt/nacos/bin/startup.sh -m standalone".into(),
+                stop_command: "sh /opt/nacos/bin/shutdown.sh".into(),
+                restart_command: "".into(),
+                log_path: "/opt/nacos/logs/start.out".into(),
+                work_dir: "/opt/nacos".into(),
+                sort_order: 2,
+            },
+        )
+        .unwrap();
+        let svc2 = save_remote_service(
+            &conn,
+            &RemoteServiceInput {
+                id: None,
+                server_id: s1,
+                name: "nginx".into(),
+                category: "nginx".into(),
+                match_type: "systemd".into(),
+                match_value: "nginx.service".into(),
+                start_command: "".into(),
+                stop_command: "".into(),
+                restart_command: "".into(),
+                log_path: "/var/log/nginx/error.log".into(),
+                work_dir: "".into(),
+                sort_order: 1,
+            },
+        )
+        .unwrap();
+        let _other = save_remote_service(
+            &conn,
+            &RemoteServiceInput {
+                id: None,
+                server_id: s2,
+                name: "redis".into(),
+                category: "database".into(),
+                match_type: "systemd".into(),
+                match_value: "redis.service".into(),
+                start_command: "".into(),
+                stop_command: "".into(),
+                restart_command: "".into(),
+                log_path: "".into(),
+                work_dir: "".into(),
+                sort_order: 0,
+            },
+        )
+        .unwrap();
+
+        let list = list_remote_services(&conn, s1).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].name, "nginx");
+        assert_eq!(list[1].log_path, "/opt/nacos/logs/start.out");
+
+        let updated = save_remote_service(
+            &conn,
+            &RemoteServiceInput {
+                id: Some(svc1.id),
+                server_id: s1,
+                name: "nacos-standalone".into(),
+                category: "nacos".into(),
+                match_type: "keyword".into(),
+                match_value: "nacos-server".into(),
+                start_command: "sh /opt/nacos/bin/startup.sh -m standalone".into(),
+                stop_command: "".into(),
+                restart_command: "".into(),
+                log_path: "/opt/nacos/logs/nacos.log".into(),
+                work_dir: "/opt/nacos".into(),
+                sort_order: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.name, "nacos-standalone");
+        assert_eq!(updated.match_type, "keyword");
+
+        delete_remote_service(&conn, svc2.id).unwrap();
+        assert_eq!(list_remote_services(&conn, s1).unwrap().len(), 1);
+
+        // 删除服务器 s1 应级联清理 s1 的固定服务，不影响 s2
+        delete_server(&conn, s1).unwrap();
+        assert!(list_remote_services(&conn, s1).unwrap().is_empty());
+        assert_eq!(list_remote_services(&conn, s2).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn list_profiles_by_server_returns_server_bindings() {
+        let conn = Connection::open_in_memory().unwrap();
+        init(&conn).unwrap();
+        save_profile(
+            &conn,
+            &ProfileInput {
+                project_id: 1,
+                server_id: 10,
+                env_name: "prod".into(),
+                remote_dir: "/opt/a".into(),
+                site_dir: "current".into(),
+                jar_name: "a.jar".into(),
+                restart_command: "systemctl restart a".into(),
+                health_check_url: "".into(),
+                backup_keep: 3,
+                is_prod: true,
+                strip_root: true,
+            },
+        )
+        .unwrap();
+        save_profile(
+            &conn,
+            &ProfileInput {
+                project_id: 2,
+                server_id: 20,
+                env_name: "test".into(),
+                remote_dir: "/opt/b".into(),
+                site_dir: "current".into(),
+                jar_name: "b.jar".into(),
+                restart_command: "".into(),
+                health_check_url: "".into(),
+                backup_keep: 3,
+                is_prod: false,
+                strip_root: true,
+            },
+        )
+        .unwrap();
+
+        let s10 = list_profiles_by_server(&conn, 10).unwrap();
+        assert_eq!(s10.len(), 1);
+        assert_eq!(s10[0].project_id, 1);
+        assert!(s10[0].is_prod);
     }
 }
