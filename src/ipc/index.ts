@@ -16,6 +16,7 @@ import type {
   LogDiscoverRequest,
   LogSource,
   PackageInspectResult,
+  PackageOptions,
   Project,
   ProjectInput,
   RemoteLogEvent,
@@ -29,6 +30,8 @@ import type {
   ServerActionResult,
   ServerInput,
   ServerSnapshot,
+  SuggestProfileRequest,
+  SuggestedProfileResult,
   TestResult,
 } from "./types";
 
@@ -212,8 +215,169 @@ const mockApi = {
     if (i >= 0) mockProjects.splice(i, 1);
   },
   async detect_project({ path }: { path: string }): Promise<DetectResult> {
+    await delay(120);
     const name = path.split(/[\\/]/).filter(Boolean).pop() ?? null;
-    return { type: "frontend", build_command: "npm run build", artifact_path: "dist", name };
+    const isJava = /java|service|cloud|boot|backend|api/i.test(path);
+    if (isJava) {
+      return {
+        type: "java",
+        build_command: "mvn -DskipTests -pl app-admin -am package",
+        artifact_path: "app-admin/target/*.jar",
+        name: "app-admin",
+        suggested_source_type: "source",
+        framework: "Spring Boot (Maven 多模块)",
+        os_name: "Windows",
+        build_options: [
+          {
+            label: "app-admin（可启动服务）",
+            build_command: "mvn -DskipTests -pl app-admin -am package",
+            artifact_path: "app-admin/target/*.jar",
+            suggested_name: "app-admin",
+            detail: "含 Spring Boot 启动类",
+          },
+          {
+            label: "app-gateway（可启动服务）",
+            build_command: "mvn -DskipTests -pl app-gateway -am package",
+            artifact_path: "app-gateway/target/*.jar",
+            suggested_name: "app-gateway",
+            detail: "含 Spring Boot 启动类",
+          },
+        ],
+        pre_build_command: null,
+        needs_install: false,
+        env_checks: [
+          { name: "Java", status: "ok", message: "v17.0.10" },
+          { name: "Maven", status: "ok", message: "已自动适配 IDEA 内置 Maven" },
+        ],
+        warnings: [],
+        summary: "已识别为 Spring Boot (Maven 多模块)，扫描到 2 个模块，已默认选中「app-admin」",
+      };
+    }
+    return {
+      type: "frontend",
+      build_command: "pnpm run build:prod",
+      artifact_path: "dist",
+      name,
+      suggested_source_type: "source",
+      framework: "Vue + Vite",
+      os_name: "Windows",
+      build_options: [
+        {
+          label: "生产环境构建 (build:prod)",
+          build_command: "pnpm run build:prod",
+          artifact_path: "dist",
+          suggested_name: null,
+          detail: "vite build --mode production",
+        },
+        {
+          label: "默认构建 (build)",
+          build_command: "pnpm run build",
+          artifact_path: "dist",
+          suggested_name: null,
+          detail: "vite build",
+        },
+      ],
+      pre_build_command: null,
+      needs_install: false,
+      env_checks: [
+        { name: "Node.js", status: "ok", message: "v20.11.1" },
+        { name: "pnpm", status: "ok", message: "v9.15.0（已自动匹配项目锁文件）" },
+        { name: "项目依赖", status: "ok", message: "已安装 node_modules" },
+      ],
+      warnings: [],
+      summary: "已识别为 Vue + Vite 前端项目，已按当前 Windows 环境（pnpm）自动适配",
+    };
+  },
+  async suggest_deploy_profile({ req }: { req: SuggestProfileRequest }): Promise<SuggestedProfileResult> {
+    await delay(260);
+    const server = mockServers.find((s) => s.id === req.server_id);
+    const isBt = server?.server_type === "bt";
+    const slug = (req.project_name || "app").toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-|-$/g, "") || "app";
+    const isFile = req.deploy_mode === "file" || (req.deploy_mode === "" && req.type !== "frontend");
+    const isProd = !!server && /生产|线上|prod/i.test(server.name);
+    if (isFile) {
+      const remoteDir = isBt ? `/www/server/java/${slug}` : `/opt/${slug}`;
+      const jarName = req.type === "java" && req.source_type !== "package" ? `${slug}.jar` : "";
+      return {
+        remote_dir: remoteDir,
+        site_dir: "current",
+        jar_name: jarName,
+        restart_command: `systemctl restart ${slug}`,
+        health_check_url: "",
+        backup_keep: 3,
+        is_prod: isProd,
+        strip_root: true,
+        log_path: `journalctl:${slug}`,
+        probed_remote: true,
+        matched_existing: true,
+        summary: `已从「${server?.name ?? "目标服务器"}」识别到匹配的部署位置，也可在下方下拉切换`,
+        notes: [`已匹配运行目录与服务：${slug}`],
+        candidates: [
+          {
+            label: `${jarName || slug}（运行中服务）`,
+            source: "运行中服务",
+            score: 130,
+            remote_dir: remoteDir,
+            site_dir: "current",
+            jar_name: jarName,
+            restart_command: `systemctl restart ${slug}`,
+            log_path: `journalctl:${slug}`,
+            detail: `${remoteDir}/${jarName}`,
+          },
+          {
+            label: `新建默认目录（${remoteDir}）`,
+            source: "新建默认目录",
+            score: 0,
+            remote_dir: remoteDir,
+            site_dir: "current",
+            jar_name: jarName,
+            restart_command: "",
+            log_path: "",
+            detail: remoteDir,
+          },
+        ],
+      };
+    }
+    const webDir = isBt ? `/www/wwwroot/${slug}` : `/var/www/${slug}`;
+    return {
+      remote_dir: webDir,
+      site_dir: "current",
+      jar_name: "",
+      restart_command: isBt ? "" : "systemctl reload nginx",
+      health_check_url: "",
+      backup_keep: 3,
+      is_prod: isProd,
+      strip_root: true,
+      log_path: "",
+      probed_remote: true,
+      matched_existing: false,
+      summary: `已连通「${server?.name ?? "目标服务器"}」并按服务器规范自动生成部署配置`,
+      notes: [],
+      candidates: [
+        {
+          label: `${slug}.example.com（Nginx 站点）`,
+          source: "Nginx 站点",
+          score: 125,
+          remote_dir: webDir,
+          site_dir: "current",
+          jar_name: "",
+          restart_command: isBt ? "" : "systemctl reload nginx",
+          log_path: "",
+          detail: `${webDir}/current`,
+        },
+        {
+          label: `新建默认目录（${webDir}）`,
+          source: "新建默认目录",
+          score: 0,
+          remote_dir: webDir,
+          site_dir: "current",
+          jar_name: "",
+          restart_command: isBt ? "" : "systemctl reload nginx",
+          log_path: "",
+          detail: webDir,
+        },
+      ],
+    };
   },
   async inspect_package({ path }: { path: string }): Promise<PackageInspectResult> {
     await delay(50);
@@ -291,6 +455,7 @@ const mockApi = {
   async set_setting(): Promise<void> {},
   async save_text_file(): Promise<void> {},
   async open_log_dir(): Promise<void> {},
+  async reveal_path(): Promise<void> {},
   async cleanup_old_logs(): Promise<number> {
     return 0;
   },
@@ -376,6 +541,52 @@ const mockApi = {
       step("verify", "running"); await sleep(300);
       log("HTTP 200 OK", "info"); step("verify", "done", "HTTP 200");
       emit({ type: "finished", project_id, ok: true, cancelled: false, message: "部署成功（mock 模拟）", duration_ms: 4800 });
+    })();
+  },
+  async start_package({
+    projectId: project_id,
+    outputDir,
+    options,
+  }: {
+    projectId: number;
+    outputDir: string;
+    options?: PackageOptions;
+  }): Promise<void> {
+    const emit = (e: DeployEvent) => mockListeners.forEach((cb) => cb(e));
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const proj = mockProjects.find((p) => p.id === project_id);
+    const skipBuild = !!options?.skip_build;
+    const ext = proj?.type === "java" ? "jar" : "zip";
+    const baseName = options?.package_name?.trim() || proj?.name || "package";
+    const fileName = baseName.toLowerCase().endsWith(`.${ext}`) ? baseName : `${baseName}.${ext}`;
+    const outPath = `${outputDir.replace(/[\\/]+$/, "")}\\${fileName}`;
+    (async () => {
+      const step = (s: string, status: "running" | "done" | "failed", detail: string | null = null) =>
+        emit({ type: "step", project_id, step: s, status, detail });
+      const log = (line: string, level: "info" | "stdout" | "stderr" = "stdout") =>
+        emit({ type: "log", project_id, line, level });
+      step("prepare", "running"); await sleep(200); step("prepare", "done");
+      if (skipBuild) {
+        log("▶ 已开启「跳过构建」，直接使用本地现有产物打包", "info");
+        step("build", "done", "已跳过");
+      } else {
+        step("build", "running"); log(`▶ 构建命令: ${proj?.build_command || "npm run build"}`, "info");
+        await sleep(500); log("✓ built in 12.4s"); step("build", "done", "12.4s");
+      }
+      step("package", "running");
+      log(`▶ 导出成品包至 ${outputDir}`, "info");
+      await sleep(400);
+      log(`${proj?.artifact_path || "dist"} → ${outPath}（18.6 MB）`, "info");
+      step("package", "done", "18.6 MB");
+      emit({
+        type: "finished",
+        project_id,
+        ok: true,
+        cancelled: false,
+        message: `打包成功：已导出 ${fileName}（18.6 MB）`,
+        duration_ms: 1400,
+        output_path: outPath,
+      });
     })();
   },
   async cancel_deploy(): Promise<void> {},
@@ -787,6 +998,8 @@ export const api = {
     call<Project>("clone_project", { sourceId, input, copyProfiles }),
   deleteProject: (id: number) => call<void>("delete_project", { id }),
   detectProject: (path: string) => call<DetectResult>("detect_project", { path }),
+  suggestDeployProfile: (req: SuggestProfileRequest) =>
+    call<SuggestedProfileResult>("suggest_deploy_profile", { req }),
   inspectPackage: (path: string) => call<PackageInspectResult>("inspect_package", { path }),
   getProfile: (projectId: number, serverId: number, envName: string) =>
     call<DeployProfile | null>("get_profile", { projectId, serverId, envName }),
@@ -797,6 +1010,7 @@ export const api = {
   setSetting: (key: string, value: string) => call<void>("set_setting", { key, value }),
   saveTextFile: (path: string, content: string) => call<void>("save_text_file", { path, content }),
   openLogDir: () => call<void>("open_log_dir"),
+  revealPath: (path: string) => call<void>("reveal_path", { path }),
   cleanupOldLogs: (days: number) => call<number>("cleanup_old_logs", { days }),
   startDeploy: (
     projectId: number,
@@ -805,6 +1019,8 @@ export const api = {
     remoteDir: string,
     options?: DeployOptions
   ) => call<void>("start_deploy", { projectId, serverId, envName, remoteDir, options: options ?? null }),
+  startPackage: (projectId: number, outputDir: string, options?: PackageOptions) =>
+    call<void>("start_package", { projectId, outputDir, options: options ?? null }),
   cancelDeploy: () => call<void>("cancel_deploy"),
   rollback: (projectId: number, serverId: number, envName: string, backupTs?: string | null) =>
     call<void>("rollback", { projectId, serverId, envName, backupTs: backupTs ?? null }),

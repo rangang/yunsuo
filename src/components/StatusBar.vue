@@ -1,0 +1,76 @@
+<script setup lang="ts">
+import { useAppStore } from "@/stores/app";
+import { useLocalRunStore } from "@/stores/localRun";
+
+const store = useAppStore();
+const localRun = useLocalRunStore();
+</script>
+
+<template>
+  <footer class="statusbar">
+    <div class="sb-left">
+      <template v-if="store.telemetrySummary">
+        <span class="sb-item">
+          <span class="dot" :class="store.telemetrySummary.live ? 'green pulse' : 'blue'" style="width: 6px; height: 6px"></span>
+          <span class="mono">
+            {{ store.telemetrySummary.protocol }} · {{ store.telemetrySummary.host }}
+            <template v-if="store.telemetrySummary.latencyMs !== null">
+              · {{ store.telemetrySummary.latencyMs }}ms
+            </template>
+          </span>
+        </span>
+        <span class="sb-sep" aria-hidden="true"></span>
+        <span class="sb-item mono">SYNC {{ store.telemetrySummary.sampledAt }}</span>
+      </template>
+      <template v-else>
+        <span class="sb-item">
+          <span class="dot gray" style="width: 6px; height: 6px"></span>
+          <span class="mono">{{ store.servers.length }} 节点 · {{ store.projects.length }} 项目</span>
+        </span>
+      </template>
+    </div>
+
+    <div class="sb-right">
+      <span v-if="localRun.activeCount > 0" class="sb-item ok mono">
+        ● {{ localRun.activeCount }} 本地运行
+      </span>
+      <span class="sb-item mono">v0.3.0</span>
+    </div>
+  </footer>
+</template>
+
+<style scoped>
+.statusbar {
+  height: 24px;
+  flex: none;
+  background: var(--chrome);
+  border-top: 1px solid var(--border);
+  padding: 0 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--faint);
+}
+.sb-left,
+.sb-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.sb-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.sb-item.ok {
+  color: var(--green);
+}
+.sb-sep {
+  width: 1px;
+  height: 10px;
+  background: var(--border-light);
+}
+</style>

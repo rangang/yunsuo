@@ -1,6 +1,6 @@
 [package]
 name = "deploypilot"
-version = "0.2.2"
+version = "0.3.0"
 description = "云梭 - 一键打包部署工具"
 edition = "2021"
 default-run = "deploypilot"

@@ -10,6 +10,20 @@ import {
   type RemoteLogEvent,
   type RemoteLogLine,
 } from "@/ipc/types";
+import UiSelect, { type SelectOption } from "@/components/ui/UiSelect.vue";
+import UiCheckbox from "@/components/ui/UiCheckbox.vue";
+
+const tailLineOptions: SelectOption[] = [
+  { label: "100 行", value: 100 },
+  { label: "300 行", value: 300 },
+  { label: "1000 行", value: 1000 },
+  { label: "3000 行", value: 3000 },
+];
+const btRefreshOptions: SelectOption[] = [
+  { label: "自动: 关", value: 0 },
+  { label: "每 5 秒", value: 5 },
+  { label: "每 10 秒", value: 10 },
+];
 
 const MAX_LOG_LINES = 5000;
 const MAX_PENDING_EVENTS = 128;
@@ -78,6 +92,13 @@ let disposed = false;
 let programmaticScroll = false;
 
 const currentSpec = computed(() => (currentSource.value ? formatLogSpec(currentSource.value) : ""));
+const candidateOptions = computed<SelectOption[]>(() =>
+  candidates.value.map((c) => ({
+    label: `[${originLabel(c.origin)}] ${c.label}`,
+    value: formatLogSpec(c.source),
+    sub: c.size_bytes !== null ? fmtSize(c.size_bytes) : undefined,
+  }))
+);
 const canShowSaveDefault = computed(
   () =>
     !!props.canSaveDefault &&
@@ -550,7 +571,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="drawer-mask" @click.self="closeDrawer">
+  <div class="drawer-mask">
     <div class="drawer">
       <!-- 顶部标题栏 -->
       <div class="dr-head">
@@ -579,20 +600,14 @@ onUnmounted(() => {
 
       <!-- 日志源与嗅探栏 -->
       <div class="dr-source-bar">
-        <select
-          v-model="selectedSpec"
-          class="input sm-in"
-          style="width: 260px"
+        <UiSelect
+          :model-value="selectedSpec || null"
+          :options="candidateOptions"
+          :placeholder="discovering ? '正在嗅探候选日志…' : candidates.length ? '选择嗅探到的日志源…' : '未自动嗅探到日志文件'"
           :disabled="discovering || candidates.length === 0"
-          @change="onSelectCandidate"
-        >
-          <option value="" disabled>
-            {{ discovering ? "正在嗅探候选日志…" : candidates.length ? "选择嗅探到的日志源…" : "未自动嗅探到日志文件" }}
-          </option>
-          <option v-for="c in candidates" :key="formatLogSpec(c.source)" :value="formatLogSpec(c.source)">
-            [{{ originLabel(c.origin) }}] {{ c.label }}{{ c.size_bytes !== null ? ` (${fmtSize(c.size_bytes)})` : "" }}
-          </option>
-        </select>
+          width="260px"
+          @update:model-value="(v) => { if (typeof v === 'string') { selectedSpec = v; onSelectCandidate(); } }"
+        />
 
         <input
           v-model="manualSpec"
@@ -618,12 +633,12 @@ onUnmounted(() => {
 
       <!-- 排查与实时控制栏 -->
       <div class="dr-ctrl-bar">
-        <select v-model.number="tailLines" class="input sm-in" style="width: 96px">
-          <option :value="100">100 行</option>
-          <option :value="300">300 行</option>
-          <option :value="1000">1000 行</option>
-          <option :value="3000">3000 行</option>
-        </select>
+        <UiSelect
+          :model-value="tailLines"
+          :options="tailLineOptions"
+          width="98px"
+          @update:model-value="(v) => { if (typeof v === 'number') tailLines = v; }"
+        />
 
         <template v-if="!isBt">
           <button
@@ -642,11 +657,12 @@ onUnmounted(() => {
           <button class="btn primary sm" :disabled="!currentSource || loading" @click="loadSnapshot(false)">
             {{ loading ? "拉取中…" : "刷新日志" }}
           </button>
-          <select v-model.number="btRefreshSec" class="input sm-in" style="width: 98px" title="宝塔模式自动轮询间隔">
-            <option :value="0">自动: 关</option>
-            <option :value="5">每 5 秒</option>
-            <option :value="10">每 10 秒</option>
-          </select>
+          <UiSelect
+            :model-value="btRefreshSec"
+            :options="btRefreshOptions"
+            width="102px"
+            @update:model-value="(v) => { if (typeof v === 'number') btRefreshSec = v; }"
+          />
         </template>
 
         <input
@@ -718,10 +734,7 @@ onUnmounted(() => {
         </span>
         <div class="foot-actions">
           <button v-if="!autoScroll" class="btn ghost sm" @click="jumpToBottom">↓ 回到底部</button>
-          <label class="chk-foot">
-            <input v-model="autoScroll" type="checkbox" />
-            自动滚底
-          </label>
+          <UiCheckbox v-model="autoScroll" label="自动滚底" />
           <button class="btn ghost sm" :disabled="lines.length === 0" @click="copyErrorForAi">
             复制报错给 AI
           </button>
@@ -735,8 +748,8 @@ onUnmounted(() => {
 
 <style scoped>
 .drawer-mask {
-  position: fixed; inset: 0; z-index: 60;
-  background: rgba(5, 8, 12, 0.62); backdrop-filter: blur(2px);
+  position: fixed; top: 36px; left: 0; right: 0; bottom: 24px; z-index: 60;
+  background: rgba(4, 6, 10, 0.58); backdrop-filter: blur(2px);
   display: flex; justify-content: flex-end;
 }
 .drawer {
@@ -771,17 +784,17 @@ onUnmounted(() => {
 
 .lv-pills { display: flex; align-items: center; gap: 4px; }
 .lv-pill {
-  padding: 4px 9px; border-radius: 14px; border: 1px solid var(--border-light);
+  padding: 4px 9px; border-radius: 6px; border: 1px solid var(--border);
   background: var(--elev); color: var(--muted); font-size: 11.5px; font-weight: 600;
   cursor: pointer; font-family: inherit;
 }
-.lv-pill.active { background: rgba(88, 166, 255, 0.16); border-color: var(--blue); color: var(--blue); }
+.lv-pill.active { background: var(--cyan-dim); border-color: var(--border-accent); color: var(--cyan); }
 .lv-pill.err.active { background: var(--red-dim); border-color: var(--red); color: var(--red); }
 .lv-pill.warn.active { background: var(--yellow-dim); border-color: var(--yellow); color: var(--yellow); }
 
 .dr-err {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
-  padding: 9px 18px; background: var(--red-dim); border-bottom: 1px solid rgba(248, 81, 73, 0.35);
+  padding: 9px 18px; background: var(--red-dim); border-bottom: 1px solid var(--red);
   color: var(--red); font-size: 12.5px;
 }
 .link-btn {
@@ -799,9 +812,9 @@ onUnmounted(() => {
 .log-line:hover { background: rgba(255, 255, 255, 0.04); }
 .ln-no { width: 42px; flex: none; text-align: right; color: #48525e; user-select: none; }
 .ln-txt { flex: 1; min-width: 0; color: #c9d1d9; }
-.log-line.lv-error .ln-txt { color: #ff7b72; }
-.log-line.lv-warn .ln-txt { color: #e3b341; }
-.log-line.lv-info .ln-txt { color: #79c0ff; }
+.log-line.lv-error .ln-txt { color: var(--red); }
+.log-line.lv-warn .ln-txt { color: var(--yellow); }
+.log-line.lv-info .ln-txt { color: var(--cyan); }
 .hl { background: rgba(210, 153, 34, 0.45); color: #fff; border-radius: 2px; padding: 0 1px; }
 
 .dr-foot {

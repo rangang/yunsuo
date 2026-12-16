@@ -3,6 +3,8 @@ import { reactive, ref } from "vue";
 import { api, pickDirectory } from "@/ipc";
 import { credStore } from "@/platform";
 import type { Server, ServerInput, TestResult } from "@/ipc/types";
+import UiDialog from "@/components/ui/UiDialog.vue";
+import UiCheckbox from "@/components/ui/UiCheckbox.vue";
 
 const props = defineProps<{ server: Server | null }>();
 const emit = defineEmits<{ (e: "close"): void; (e: "saved"): void }>();
@@ -134,10 +136,8 @@ async function save() {
 </script>
 
 <template>
-  <div class="overlay">
-    <div class="modal">
-      <div class="m-title">{{ server ? "编辑服务器" : "添加服务器" }}</div>
-      <div class="form-grid">
+  <UiDialog :title="server ? '编辑服务器' : '添加服务器'" width="560px" @close="emit('close')">
+    <div class="form-grid">
         <div class="field full">
           <label>连接方式</label>
           <div class="seg">
@@ -173,7 +173,7 @@ async function save() {
             <label>私钥文件 <span class="req">*</span></label>
             <div class="input-wrap">
               <input v-model="form.key_path" class="input mono" placeholder="C:\Users\me\.ssh\id_ed25519" />
-              <button class="btn ghost sm" @click="browseKey">浏览…</button>
+              <button class="btn ghost sm" @click="browseKey">选择文件</button>
             </div>
           </div>
         </template>
@@ -184,10 +184,7 @@ async function save() {
             <div class="hint">需先在 面板设置 → API 接口 开启接口，并将本机公网 IP 加入白名单</div>
           </div>
           <div class="field full">
-            <label class="check">
-              <input type="checkbox" v-model="form.tls_insecure" />
-              允许自签证书（面板使用自签 HTTPS 证书时勾选）
-            </label>
+            <UiCheckbox v-model="form.tls_insecure" label="允许自签证书（面板使用自签 HTTPS 证书时勾选）" />
           </div>
         </template>
         <div class="field full">
@@ -200,18 +197,17 @@ async function save() {
         </div>
       </div>
 
-      <div v-if="testResult" :class="testResult.ok ? 'm-ok' : 'm-error'">
-        {{ testResult.ok ? `✓ 连接成功 · ${testResult.latency_ms}ms${testResult.os_info ? " · " + testResult.os_info : ""}` : `✕ ${testResult.message}` }}
-      </div>
-      <div v-if="error" class="m-error">{{ error }}</div>
-
-      <div class="m-actions">
-        <button class="btn ghost" :disabled="testing" @click="test">{{ testing ? "连接中…" : "测试连接" }}</button>
-        <button class="btn ghost" @click="emit('close')">取消</button>
-        <button class="btn primary" :disabled="saving" @click="save">{{ saving ? "保存中…" : "保存" }}</button>
-      </div>
+    <div v-if="testResult" style="margin-top: 12px; padding: 8px 12px; border-radius: 7px; font-size: 12px" :style="{ background: testResult.ok ? 'var(--green-dim)' : 'var(--red-dim)', color: testResult.ok ? 'var(--green)' : 'var(--red)' }">
+      {{ testResult.ok ? `✓ 连接成功 · ${testResult.latency_ms}ms${testResult.os_info ? " · " + testResult.os_info : ""}` : `✕ ${testResult.message}` }}
     </div>
-  </div>
+    <div v-if="error" style="margin-top: 12px; padding: 8px 12px; border-radius: 7px; font-size: 12px; background: var(--red-dim); color: var(--red)">{{ error }}</div>
+
+    <template #footer>
+      <button class="btn ghost sm" :disabled="testing" @click="test">{{ testing ? "连接中…" : "测试连接" }}</button>
+      <button class="btn ghost sm" @click="emit('close')">取消</button>
+      <button class="btn primary sm" :disabled="saving" @click="save">{{ saving ? "保存中…" : "保存" }}</button>
+    </template>
+  </UiDialog>
 </template>
 
 <style scoped>

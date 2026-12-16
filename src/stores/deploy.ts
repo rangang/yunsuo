@@ -25,10 +25,11 @@ export interface DeployResult {
   cancelled: boolean;
   message: string;
   duration_ms: number;
+  output_path?: string | null;
 }
 
 export interface ProjectDeployState {
-  mode: "deploy" | "rollback";
+  mode: "deploy" | "rollback" | "package";
   engineSteps: Record<string, StepState>;
   logs: DeployLogLine[];
   logVersion: number;
@@ -104,7 +105,7 @@ export const useDeployStore = defineStore("deploy", () => {
     st.logVersion += 1;
   }
 
-  function startRun(projectId: number, mode: "deploy" | "rollback") {
+  function startRun(projectId: number, mode: "deploy" | "rollback" | "package") {
     const st = ensureState(projectId);
     st.mode = mode;
     st.engineSteps = {};
@@ -152,6 +153,7 @@ export const useDeployStore = defineStore("deploy", () => {
           cancelled: e.cancelled,
           message: e.message,
           duration_ms: e.duration_ms,
+          output_path: e.output_path ?? null,
         };
         useAppStore().refresh();
         break;

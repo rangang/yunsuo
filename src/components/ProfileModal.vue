@@ -2,7 +2,15 @@
 import { computed, onMounted, reactive, ref } from "vue";
 import { api } from "@/ipc";
 import { useAppStore } from "@/stores/app";
-import { effectiveDeployMode, type DeployProfile, type Project } from "@/ipc/types";
+import {
+  effectiveDeployMode,
+  type DeployProfile,
+  type Project,
+  type SuggestedProfileResult,
+} from "@/ipc/types";
+import UiDialog from "@/components/ui/UiDialog.vue";
+import UiSwitch from "@/components/ui/UiSwitch.vue";
+import UiSelect, { type SelectOption } from "@/components/ui/UiSelect.vue";
 
 const props = defineProps<{ project: Project; serverId: number; envName: string; profile: DeployProfile | null }>();
 const emit = defineEmits<{ (e: "close"): void; (e: "saved", p: DeployProfile): void }>();
@@ -40,11 +48,68 @@ const form = reactive({
   log_path: props.profile?.log_path ?? "",
 });
 const saving = ref(false);
+const probing = ref(false);
+const suggestInfo = ref<SuggestedProfileResult | null>(null);
+const selectedCandidateIdx = ref<number>(0);
 const error = ref("");
+
+const candidateOptions = computed<SelectOption[]>(() =>
+  (suggestInfo.value?.candidates ?? []).map((c, idx) => ({
+    label: c.label,
+    value: idx,
+    sub: c.detail,
+  }))
+);
+
+function onCandidateSelect(val: string | number | null) {
+  if (typeof val !== "number") return;
+  const c = suggestInfo.value?.candidates[val];
+  if (!c) return;
+  selectedCandidateIdx.value = val;
+  form.remote_dir = c.remote_dir;
+  form.site_dir = c.site_dir || "current";
+  form.jar_name = c.jar_name;
+  form.restart_command = c.restart_command;
+  form.log_path = c.log_path;
+}
+
+async function autoDetectProfile() {
+  probing.value = true;
+  error.value = "";
+  try {
+    const res = await api.suggestDeployProfile({
+      server_id: props.serverId,
+      project_name: props.project.name,
+      type: props.project.type,
+      deploy_mode: deployMode.value,
+      source_type: props.project.source_type,
+    });
+    suggestInfo.value = res;
+    const matchedIdx = res.candidates.findIndex(
+      (c) => c.remote_dir === res.remote_dir && c.jar_name === res.jar_name
+    );
+    selectedCandidateIdx.value = matchedIdx >= 0 ? matchedIdx : 0;
+    form.remote_dir = res.remote_dir;
+    form.site_dir = res.site_dir || "current";
+    form.jar_name = res.jar_name;
+    form.restart_command = res.restart_command;
+    form.health_check_url = res.health_check_url;
+    form.backup_keep = res.backup_keep;
+    form.is_prod = res.is_prod;
+    form.strip_root = res.strip_root;
+    form.log_path = res.log_path;
+  } catch (e) {
+    error.value = `智能探测失败：${String(e)}`;
+  } finally {
+    probing.value = false;
+  }
+}
 
 onMounted(async () => {
   if (!props.profile) {
     form.backup_keep = Number(await api.getSetting("default_backup_keep", "3")) || 3;
+    // 新建配置时自动探测目标服务器并智能填充，免去手动填写
+    await autoDetectProfile();
   }
 });
 
@@ -81,13 +146,50 @@ async function save() {
 </script>
 
 <template>
-  <div class="overlay">
-    <div class="modal">
-      <div class="m-title">
-        部署配置 — {{ project.name }}
-        <span class="tag blue" style="vertical-align: 2px">{{ envName === "default" ? "默认环境" : envName }}</span>
+  <UiDialog width="580px" @close="emit('close')">
+    <template #header>
+      <div style="display: flex; align-items: center; gap: 8px">
+        <span class="ui-dialog-title">部署配置 — {{ project.name }}</span>
+        <span class="tag blue">{{ envName === "default" ? "默认环境" : envName }}</span>
       </div>
-      <div class="form-grid">
+    </template>
+    <div class="auto-banner">
+      <div class="auto-banner-top">
+        <div class="auto-banner-body">
+          <div class="auto-banner-title">
+            {{
+              probing
+                ? "正在扫描服务器上的真实站点、运行中服务与目录…"
+                : suggestInfo
+                  ? suggestInfo.summary
+                  : "不懂配置？可一键扫描服务器真实站点与服务，点选自动填写"
+            }}
+          </div>
+          <div v-if="suggestInfo && suggestInfo.notes.length > 0" class="auto-banner-notes">
+            <div v-for="(note, idx) in suggestInfo.notes" :key="idx">{{ note }}</div>
+          </div>
+        </div>
+        <button
+          type="button"
+          class="btn ghost sm"
+          :disabled="probing"
+          @click="autoDetectProfile"
+        >
+          {{ probing ? "扫描中" : "扫描服务器" }}
+        </button>
+      </div>
+      <div v-if="candidateOptions.length > 0" class="auto-banner-picker">
+        <label class="auto-picker-label">从服务器选择部署位置（共 {{ candidateOptions.length }} 项）</label>
+        <UiSelect
+          :model-value="selectedCandidateIdx"
+          :options="candidateOptions"
+          placeholder="选择服务器上的真实站点或运行中服务…"
+          @change="onCandidateSelect"
+        />
+      </div>
+    </div>
+
+    <div class="form-grid">
         <div class="field full">
           <label>远程目录 <span class="req">*</span></label>
           <input v-model="form.remote_dir" class="input mono" placeholder="/var/www/myapp 或 /opt/order-service" />
@@ -156,31 +258,76 @@ async function save() {
       </div>
 
       <div v-if="deployMode === 'extract'" class="prod-row">
-        <div>
+        <div style="flex: 1">
           <div class="p-label">自动剥离单层顶层目录</div>
           <div class="p-desc">压缩包内仅有一个顶层目录（如 dist/index.html）时自动去除外层，防止多套一层目录导致 404</div>
         </div>
-        <button class="toggle" :class="{ on: form.strip_root }" @click="form.strip_root = !form.strip_root"></button>
+        <UiSwitch v-model="form.strip_root" />
       </div>
 
       <div class="prod-row">
-        <div>
+        <div style="flex: 1">
           <div class="p-label">生产环境标记</div>
           <div class="p-desc">开启后每次部署前弹窗二次确认，防止误操作线上服务</div>
         </div>
-        <button class="toggle" :class="{ on: form.is_prod }" @click="form.is_prod = !form.is_prod"></button>
+        <UiSwitch v-model="form.is_prod" />
       </div>
 
-      <div v-if="error" class="m-error">{{ error }}</div>
-      <div class="m-actions">
-        <button class="btn ghost" @click="emit('close')">取消</button>
-        <button class="btn primary" :disabled="saving" @click="save">{{ saving ? "保存中…" : "保存配置" }}</button>
-      </div>
-    </div>
-  </div>
+      <div v-if="error" style="margin-top: 12px; padding: 8px 12px; border-radius: 7px; font-size: 12px; background: var(--red-dim); color: var(--red)">{{ error }}</div>
+    <template #footer>
+      <button class="btn ghost sm" @click="emit('close')">取消</button>
+      <button class="btn primary sm" :disabled="saving" @click="save">{{ saving ? "保存中…" : "保存配置" }}</button>
+    </template>
+  </UiDialog>
 </template>
 
 <style scoped>
+.auto-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 14px;
+  border-radius: 8px;
+  background: var(--elev);
+  border: 1px solid var(--border-accent);
+}
+.auto-banner-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.auto-banner-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+.auto-picker-label {
+  font-size: 11.5px;
+  color: var(--muted);
+  font-weight: 500;
+}
+.auto-banner-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+.auto-banner-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.45;
+}
+.auto-banner-notes {
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.45;
+}
 .prod-row {
   display: flex; align-items: center; gap: 12px; margin-top: 14px;
   padding: 12px 14px; background: var(--elev); border: 1px solid var(--border); border-radius: 10px;

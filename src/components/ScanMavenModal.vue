@@ -3,6 +3,8 @@ import { computed, reactive, ref } from "vue";
 import { api, pickDirectory } from "@/ipc";
 import type { LocalServiceInput, ScannedMavenModule } from "@/ipc/types";
 import { useLocalRunStore } from "@/stores/localRun";
+import UiDialog from "@/components/ui/UiDialog.vue";
+import UiCheckbox from "@/components/ui/UiCheckbox.vue";
 
 const emit = defineEmits<{ (e: "close"): void; (e: "imported"): void }>();
 const localRun = useLocalRunStore();
@@ -119,13 +121,14 @@ async function importSelected() {
 </script>
 
 <template>
-  <div class="overlay">
-    <div class="modal scan-modal">
-      <div class="m-title" style="display: flex; align-items: center; gap: 10px; margin-bottom: 6px">
-        <span>扫描 Maven 多模块项目</span>
+  <UiDialog width="760px" @close="emit('close')">
+    <template #header>
+      <div style="display: flex; align-items: center; gap: 10px">
+        <span class="ui-dialog-title">扫描 Maven 多模块项目</span>
         <span class="tag blue">批量导入微服务</span>
       </div>
-      <div class="m-desc">选择包含父 pom.xml 的根目录，自动识别所有可启动的 Spring Boot 子模块并推测端口</div>
+    </template>
+    <div class="m-desc">选择包含父 pom.xml 的根目录，自动识别所有可启动的 Spring Boot 子模块并推测端口</div>
 
       <div class="scan-path-row">
         <input v-model="rootDir" class="input mono" placeholder="D:\projects\my-cloud" @keyup.enter="scan" />
@@ -149,7 +152,7 @@ async function importSelected() {
           <tbody>
             <tr v-for="r in rows" :key="r.module_path || r.name" :class="{ dim: !r.selected && !r.is_bootable }">
               <td>
-                <input v-model="r.selected" type="checkbox" class="chk" />
+                <UiCheckbox v-model="r.selected" />
               </td>
               <td>
                 <div class="mod-name">{{ r.name }}</div>
@@ -189,25 +192,25 @@ async function importSelected() {
             <input v-model="batch.jvmArgs" class="input mono" placeholder="-Xmx512m -Xms256m" />
           </div>
         </div>
-        <label class="batch-check">
-          <input v-model="batch.autoBuildCmd" type="checkbox" class="chk" />
-          <span>「编译并重启」自动生成前置命令：<code class="mono" style="color: var(--blue)">mvn install -pl &lt;模块&gt; -am -DskipTests</code>（确保公共模块变更生效）</span>
-        </label>
+        <div style="margin-top: 12px">
+          <UiCheckbox v-model="batch.autoBuildCmd">
+            <span>「编译并重启」自动生成前置命令：<code class="mono" style="color: var(--cyan)">mvn install -pl &lt;模块&gt; -am -DskipTests</code></span>
+          </UiCheckbox>
+        </div>
       </div>
 
-      <div v-if="error" class="m-error">{{ error }}</div>
+      <div v-if="error" style="margin-top: 12px; padding: 8px 12px; border-radius: 7px; font-size: 12px; background: var(--red-dim); color: var(--red)">{{ error }}</div>
 
-      <div class="m-actions">
-        <span style="margin-right: auto; align-self: center; font-size: 12.5px; color: var(--muted)">
-          已选中 <b style="color: var(--text)">{{ selectedRows.length }}</b> 个微服务（共扫描到 {{ rows.length }} 个模块）
-        </span>
-        <button type="button" class="btn ghost" @click="emit('close')">取消</button>
-        <button type="button" class="btn primary" :disabled="importing || selectedRows.length === 0" @click="importSelected">
-          {{ importing ? "导入中…" : `一键导入 ${selectedRows.length} 个服务` }}
-        </button>
-      </div>
-    </div>
-  </div>
+    <template #footer>
+      <span style="margin-right: auto; font-size: 12px; color: var(--muted)">
+        已选中 <b style="color: var(--text)">{{ selectedRows.length }}</b> 个微服务（共 {{ rows.length }} 个模块）
+      </span>
+      <button type="button" class="btn ghost sm" @click="emit('close')">取消</button>
+      <button type="button" class="btn primary sm" :disabled="importing || selectedRows.length === 0" @click="importSelected">
+        {{ importing ? "导入中…" : `一键导入 ${selectedRows.length} 个服务` }}
+      </button>
+    </template>
+  </UiDialog>
 </template>
 
 <style scoped>

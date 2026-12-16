@@ -4,7 +4,7 @@ import { api } from "@/ipc";
 import type { Project, Server, TestResult } from "@/ipc/types";
 
 export type View =
-  | { kind: "project"; id: number }
+  | { kind: "project"; id: number | null }
   | { kind: "local-run" }
   | { kind: "monitor" }
   | { kind: "servers" }
@@ -14,6 +14,17 @@ export type View =
 export interface ProjectTarget {
   serverId: number;
   env: string;
+}
+
+export interface TelemetrySummary {
+  serverId: number;
+  serverName: string;
+  host: string;
+  protocol: string;
+  latencyMs: number | null;
+  sampledAt: string;
+  live: boolean;
+  cpuPercent: number | null;
 }
 
 const TARGET_STORAGE_KEY = "yunsuo_project_targets";
@@ -40,7 +51,7 @@ function persistTargets(map: Record<number, ProjectTarget>) {
 export const useAppStore = defineStore("app", () => {
   const servers = ref<Server[]>([]);
   const projects = ref<Project[]>([]);
-  const view = ref<View>({ kind: "servers" });
+  const view = ref<View>({ kind: "monitor" });
   const loaded = ref(false);
   /** 各项目最近一次部署/回滚状态（success/failed/cancelled） */
   const projectStatus = ref<Record<number, string>>({});
@@ -50,6 +61,14 @@ export const useAppStore = defineStore("app", () => {
   const serverTests = ref<Record<number, { status: "testing" | "done"; result?: TestResult }>>({});
   /** 服务器监控页当前选中的服务器 ID */
   const monitorServerId = ref<number | null>(null);
+  /** 上次选中的项目 ID，便于从图标轨一键回到部署页 */
+  const lastProjectId = ref<number | null>(null);
+  /** 动态上下文侧栏是否折叠 */
+  const sidebarCollapsed = ref(false);
+  /** 供底部状态栏与节点列表复用的最新遥测摘要 */
+  const telemetrySummary = ref<TelemetrySummary | null>(null);
+  /** 各节点最近一次采样 CPU%（用于侧栏迷你读数展示） */
+  const serverCpuCache = ref<Record<number, number | null>>({});
 
   function getProjectTarget(projectId: number): ProjectTarget | null {
     return projectTargets.value[projectId] ?? null;
@@ -77,18 +96,49 @@ export const useAppStore = defineStore("app", () => {
     }
     projectStatus.value = map;
     loaded.value = true;
-    if (view.value.kind === "project" && !p.some((x) => x.id === (view.value as { id: number }).id)) {
-      view.value = p.length ? { kind: "project", id: p[0].id } : { kind: "servers" };
+
+    if (!monitorServerId.value && s.length > 0) {
+      monitorServerId.value = s[0].id;
+    }
+    if (!lastProjectId.value && p.length > 0) {
+      lastProjectId.value = p[0].id;
+    }
+    if (view.value.kind === "project") {
+      const curId = view.value.id;
+      if (curId !== null && !p.some((x) => x.id === curId)) {
+        view.value = { kind: "project", id: p.length ? p[0].id : null };
+      } else if (curId === null && p.length > 0) {
+        view.value = { kind: "project", id: p[0].id };
+      }
     }
   }
 
   function openProject(id: number) {
+    lastProjectId.value = id;
+    view.value = { kind: "project", id };
+  }
+
+  function openDeployView() {
+    const validLast = lastProjectId.value && projects.value.some((p) => p.id === lastProjectId.value);
+    const id = validLast ? lastProjectId.value : projects.value[0]?.id ?? null;
+    if (id !== null) lastProjectId.value = id;
     view.value = { kind: "project", id };
   }
 
   function openServerMonitor(serverId: number) {
     monitorServerId.value = serverId;
     view.value = { kind: "monitor" };
+  }
+
+  function toggleSidebar() {
+    sidebarCollapsed.value = !sidebarCollapsed.value;
+  }
+
+  function updateTelemetrySummary(summary: TelemetrySummary | null) {
+    telemetrySummary.value = summary;
+    if (summary) {
+      serverCpuCache.value[summary.serverId] = summary.cpuPercent;
+    }
   }
 
   return {
@@ -100,11 +150,18 @@ export const useAppStore = defineStore("app", () => {
     projectTargets,
     serverTests,
     monitorServerId,
+    lastProjectId,
+    sidebarCollapsed,
+    telemetrySummary,
+    serverCpuCache,
     getProjectTarget,
     setProjectTarget,
     removeProjectTarget,
     refresh,
     openProject,
+    openDeployView,
     openServerMonitor,
+    toggleSidebar,
+    updateTelemetrySummary,
   };
 });

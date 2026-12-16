@@ -3,7 +3,10 @@ import { onMounted, ref } from "vue";
 import { useAppStore } from "@/stores/app";
 import { useDeployStore } from "@/stores/deploy";
 import { useLocalRunStore } from "@/stores/localRun";
-import Sidebar from "@/components/Sidebar.vue";
+import TitleBar from "@/components/TitleBar.vue";
+import ActivityRail from "@/components/ActivityRail.vue";
+import ContextSidebar from "@/components/ContextSidebar.vue";
+import StatusBar from "@/components/StatusBar.vue";
 import LocalRunView from "@/views/LocalRunView.vue";
 import ServerMonitorView from "@/views/ServerMonitorView.vue";
 import ServersView from "@/views/ServersView.vue";
@@ -13,10 +16,19 @@ import SettingsView from "@/views/SettingsView.vue";
 import ProjectModal from "@/components/ProjectModal.vue";
 import AppDialogs from "@/components/AppDialogs.vue";
 
+import type { Project } from "@/ipc/types";
+
 const store = useAppStore();
 const deployStore = useDeployStore();
 const localRun = useLocalRunStore();
 const showProjectModal = ref(false);
+
+async function onProjectCreated(created?: Project) {
+  await store.refresh();
+  if (created) {
+    store.openProject(created.id);
+  }
+}
 
 onMounted(() => {
   store.refresh();
@@ -26,15 +38,24 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="layout">
-    <Sidebar @add-project="showProjectModal = true" />
-    <ProjectView v-if="store.view.kind === 'project'" :key="store.view.id" />
-    <LocalRunView v-else-if="store.view.kind === 'local-run'" />
-    <ServerMonitorView v-else-if="store.view.kind === 'monitor'" />
-    <ServersView v-else-if="store.view.kind === 'servers'" />
-    <HistoryView v-else-if="store.view.kind === 'history'" />
-    <SettingsView v-else />
+  <div class="app-shell">
+    <TitleBar />
+    <div class="layout">
+      <ActivityRail />
+      <ContextSidebar @add-project="showProjectModal = true" />
+      <ProjectView
+        v-if="store.view.kind === 'project'"
+        :key="store.view.id ?? 'empty'"
+        @add-project="showProjectModal = true"
+      />
+      <LocalRunView v-else-if="store.view.kind === 'local-run'" />
+      <ServerMonitorView v-else-if="store.view.kind === 'monitor'" />
+      <ServersView v-else-if="store.view.kind === 'servers'" />
+      <HistoryView v-else-if="store.view.kind === 'history'" />
+      <SettingsView v-else />
+    </div>
+    <StatusBar />
   </div>
-  <ProjectModal v-if="showProjectModal" :project="null" @close="showProjectModal = false" @saved="store.refresh()" />
+  <ProjectModal v-if="showProjectModal" :project="null" @close="showProjectModal = false" @saved="onProjectCreated" />
   <AppDialogs />
 </template>

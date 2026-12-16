@@ -1,19 +1,50 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { onMounted, ref, type Component } from "vue";
+import { Bell, Info, Rocket, Shield, SlidersHorizontal } from "lucide-vue-next";
 import { api, autostart, isTauri } from "@/ipc";
 import { useDialogs } from "@/stores/dialogs";
 import { applyTheme } from "@/theme";
 import { credStore, osName } from "@/platform";
 import logoUrl from "@/assets/logo.png";
+import UiSelect, { type SelectOption } from "@/components/ui/UiSelect.vue";
+import UiSwitch from "@/components/ui/UiSwitch.vue";
+
+const langOptions: SelectOption[] = [{ label: "简体中文", value: "zh-CN" }];
+const hourOptions: SelectOption[] = Array.from({ length: 24 }, (_, i) => ({
+  label: `${String(i).padStart(2, "0")}:00`,
+  value: i,
+}));
+
+const themeOptions: SelectOption[] = [
+  { label: "深色", value: "dark" },
+  { label: "浅色", value: "light" },
+  { label: "跟随系统", value: "system" },
+];
+const closeTrayOptions: SelectOption[] = [
+  { label: "最小化到托盘", value: "1" },
+  { label: "退出应用", value: "0" },
+];
+const retryOptions: SelectOption[] = [
+  { label: "不重试", value: "0" },
+  { label: "1 次", value: "1" },
+  { label: "2 次", value: "2" },
+  { label: "3 次", value: "3" },
+];
+const timeoutOptions: SelectOption[] = [
+  { label: "5 秒", value: "5" },
+  { label: "10 秒", value: "10" },
+  { label: "15 秒", value: "15" },
+  { label: "30 秒", value: "30" },
+];
 
 const dialogs = useDialogs();
 const section = ref("general");
-const navs = [
-  { id: "general", name: "通用", icon: "M12 3a9 9 0 1 0 9 9 7 7 0 0 1-9-9z" },
-  { id: "deploy", name: "部署默认值", icon: "M12 19V5M5 12l7-7 7 7" },
-  { id: "notify", name: "通知", icon: "M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0" },
-  { id: "security", name: "安全与数据", icon: "M12 2l8 4v6c0 5-3.5 8.5-8 10-4.5-1.5-8-5-8-10V6z" },
-  { id: "about", name: "关于", icon: "M12 16v-4M12 8h.01M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z" },
+const navs: { id: string; name: string; icon: Component }[] = [
+  { id: "general", name: "通用", icon: SlidersHorizontal },
+  { id: "deploy", name: "部署默认值", icon: Rocket },
+  { id: "notify", name: "通知", icon: Bell },
+  { id: "security", name: "安全与数据", icon: Shield },
+  { id: "about", name: "关于", icon: Info },
 ];
 
 const theme = ref("dark");
@@ -41,12 +72,12 @@ async function changeTheme(v: string) {
   await set("theme", v);
 }
 
-async function changeAutostart() {
-  autoStart.value = !autoStart.value;
+async function changeAutostart(nextVal: boolean) {
+  autoStart.value = nextVal;
   try {
     await autostart.setEnabled(autoStart.value);
   } catch (e) {
-    autoStart.value = !autoStart.value;
+    autoStart.value = !nextVal;
     await dialogs.alert(String(e), "设置自启动失败");
   }
 }
@@ -90,10 +121,7 @@ onMounted(async () => {
 <template>
   <div class="main">
     <div class="page-head">
-      <div>
-        <div class="page-title">设置</div>
-        <div class="page-sub">全局偏好 · 部署默认值 · 通知与安全</div>
-      </div>
+      <div class="page-title">设置</div>
     </div>
 
     <div class="settings-wrap">
@@ -105,7 +133,7 @@ onMounted(async () => {
           :class="{ active: section === n.id }"
           @click="section = n.id"
         >
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path :d="n.icon" /></svg>
+          <component :is="n.icon" :size="17" :stroke-width="1.9" />
           {{ n.name }}
         </div>
       </div>
@@ -116,28 +144,31 @@ onMounted(async () => {
           <div class="set-row">
             <div><div class="r-label">主题</div><div class="r-desc">深色 / 浅色 / 跟随系统</div></div>
             <div class="r-ctrl">
-              <select class="input" style="width: 140px" :value="theme" @change="changeTheme(($event.target as HTMLSelectElement).value)">
-                <option value="dark">深色</option>
-                <option value="light">浅色</option>
-                <option value="system">跟随系统</option>
-              </select>
+              <UiSelect
+                :model-value="theme"
+                :options="themeOptions"
+                width="140px"
+                @update:model-value="(v) => { if (typeof v === 'string') changeTheme(v); }"
+              />
             </div>
           </div>
           <div class="set-row">
             <div><div class="r-label">界面语言</div><div class="r-desc">更多语言后续版本支持</div></div>
-            <div class="r-ctrl"><select class="input" style="width: 140px" disabled><option>简体中文</option></select></div>
+            <div class="r-ctrl"><UiSelect model-value="zh-CN" :options="langOptions" width="140px" disabled /></div>
           </div>
           <div class="set-row">
             <div><div class="r-label">开机自启动</div><div class="r-desc">登录 {{ osName }} 后自动运行</div></div>
-            <div class="r-ctrl"><button class="toggle" :class="{ on: autoStart }" @click="changeAutostart"></button></div>
+            <div class="r-ctrl"><UiSwitch :model-value="autoStart" @update:model-value="changeAutostart" /></div>
           </div>
           <div class="set-row">
             <div><div class="r-label">关闭主窗口时</div><div class="r-desc">部署进行中始终最小化到托盘继续执行</div></div>
             <div class="r-ctrl">
-              <select class="input" style="width: 160px" :value="closeToTray ? '1' : '0'" @change="changeCloseToTray(($event.target as HTMLSelectElement).value)">
-                <option value="1">最小化到托盘</option>
-                <option value="0">退出应用</option>
-              </select>
+              <UiSelect
+                :model-value="closeToTray ? '1' : '0'"
+                :options="closeTrayOptions"
+                width="156px"
+                @update:model-value="(v) => { if (typeof v === 'string') changeCloseToTray(v); }"
+              />
             </div>
           </div>
         </div>
@@ -152,22 +183,28 @@ onMounted(async () => {
           </div>
           <div class="set-row">
             <div><div class="r-label">部署后自动健康检查</div><div class="r-desc">配置了检查 URL 的项目部署后自动执行</div></div>
-            <div class="r-ctrl"><button class="toggle" :class="{ on: autoHealth }" @click="autoHealth = !autoHealth; set('auto_health_check', autoHealth ? '1' : '0')"></button></div>
+            <div class="r-ctrl"><UiSwitch v-model="autoHealth" @change="(v) => set('auto_health_check', v ? '1' : '0')" /></div>
           </div>
           <div class="set-row">
             <div><div class="r-label">上传失败自动重试</div><div class="r-desc">SFTP 中断后的重试次数</div></div>
             <div class="r-ctrl">
-              <select v-model="uploadRetry" class="input" style="width: 110px" @change="set('upload_retry', uploadRetry)">
-                <option value="0">不重试</option><option value="1">1 次</option><option value="2">2 次</option><option value="3">3 次</option>
-              </select>
+              <UiSelect
+                :model-value="uploadRetry"
+                :options="retryOptions"
+                width="116px"
+                @update:model-value="(v) => { if (typeof v === 'string') { uploadRetry = v; set('upload_retry', v); } }"
+              />
             </div>
           </div>
           <div class="set-row">
             <div><div class="r-label">SSH 连接超时</div><div class="r-desc">部署与回滚时建立 SSH 连接的等待上限</div></div>
             <div class="r-ctrl">
-              <select v-model="sshTimeout" class="input" style="width: 110px" @change="set('ssh_timeout', sshTimeout)">
-                <option value="5">5 秒</option><option value="10">10 秒</option><option value="15">15 秒</option><option value="30">30 秒</option>
-              </select>
+              <UiSelect
+                :model-value="sshTimeout"
+                :options="timeoutOptions"
+                width="116px"
+                @update:model-value="(v) => { if (typeof v === 'string') { sshTimeout = v; set('ssh_timeout', v); } }"
+              />
             </div>
           </div>
           <div class="set-row">
@@ -183,22 +220,28 @@ onMounted(async () => {
         <div v-if="section === 'notify'" class="set-card">
           <div class="set-row">
             <div><div class="r-label">部署/回滚成功通知</div><div class="r-desc">任务完成时发送 {{ osName }} 桌面通知</div></div>
-            <div class="r-ctrl"><button class="toggle" :class="{ on: notifySuccess }" @click="notifySuccess = !notifySuccess; set('notify_success', notifySuccess ? '1' : '0')"></button></div>
+            <div class="r-ctrl"><UiSwitch v-model="notifySuccess" @change="(v) => set('notify_success', v ? '1' : '0')" /></div>
           </div>
           <div class="set-row">
             <div><div class="r-label">部署/回滚失败通知</div><div class="r-desc">失败时及时提醒，便于快速回滚</div></div>
-            <div class="r-ctrl"><button class="toggle" :class="{ on: notifyFailure }" @click="notifyFailure = !notifyFailure; set('notify_failure', notifyFailure ? '1' : '0')"></button></div>
+            <div class="r-ctrl"><UiSwitch v-model="notifyFailure" @change="(v) => set('notify_failure', v ? '1' : '0')" /></div>
           </div>
           <div class="set-row">
             <div><div class="r-label">通知免打扰时段</div><div class="r-desc">起止相同 = 关闭；时段内仅记录不弹通知</div></div>
             <div class="r-ctrl" style="display: flex; gap: 6px; align-items: center">
-              <select v-model.number="quietStart" class="input" style="width: 86px" @change="set('quiet_start', String(quietStart))">
-                <option v-for="h in hours" :key="h" :value="h">{{ String(h).padStart(2, "0") }}:00</option>
-              </select>
+              <UiSelect
+                :model-value="quietStart"
+                :options="hourOptions"
+                width="92px"
+                @update:model-value="(v) => { if (typeof v === 'number') { quietStart = v; set('quiet_start', String(v)); } }"
+              />
               <span style="color: var(--faint)">至</span>
-              <select v-model.number="quietEnd" class="input" style="width: 86px" @change="set('quiet_end', String(quietEnd))">
-                <option v-for="h in hours" :key="h" :value="h">{{ String(h).padStart(2, "0") }}:00</option>
-              </select>
+              <UiSelect
+                :model-value="quietEnd"
+                :options="hourOptions"
+                width="92px"
+                @update:model-value="(v) => { if (typeof v === 'number') { quietEnd = v; set('quiet_end', String(v)); } }"
+              />
             </div>
           </div>
         </div>
@@ -211,7 +254,7 @@ onMounted(async () => {
           </div>
           <div class="set-row">
             <div><div class="r-label">日志敏感信息脱敏</div><div class="r-desc">密码等字符串在日志中替换为 ***</div></div>
-            <div class="r-ctrl"><button class="toggle" :class="{ on: logMasking }" @click="logMasking = !logMasking; set('log_masking', logMasking ? '1' : '0')"></button></div>
+            <div class="r-ctrl"><UiSwitch v-model="logMasking" @change="(v) => set('log_masking', v ? '1' : '0')" /></div>
           </div>
           <div class="set-row">
             <div><div class="r-label">日志保存目录</div><div class="r-desc mono" style="font-size: 11px">%APPDATA%\com.deploypilot.app\logs</div></div>
@@ -228,7 +271,7 @@ onMounted(async () => {
           <div class="a-mark">
             <img :src="logoUrl" alt="云梭" />
           </div>
-          <div style="font-size: 17px; font-weight: 700">云梭 <span style="color: var(--faint); font-weight: 400; font-size: 12.5px">v0.1.11</span></div>
+          <div style="font-size: 17px; font-weight: 700">云梭 <span class="mono" style="color: var(--cyan); font-weight: 600; font-size: 12px">v0.3.0</span></div>
           <div style="font-size: 12.5px; color: var(--muted); margin-top: 6px">一键打包部署 · 让发版像穿梭一样快</div>
           <div style="font-size: 12px; color: var(--faint); margin-top: 10px">Tauri 2 · Rust · Vue 3　|　{{ isTauri ? "桌面应用" : "浏览器调试模式" }}</div>
         </div>
@@ -245,7 +288,7 @@ onMounted(async () => {
   border-radius: 8px; font-size: 13.5px; color: var(--muted); cursor: pointer;
 }
 .sn-item:hover { background: var(--hover); }
-.sn-item.active { background: rgba(31, 111, 235, 0.16); color: var(--blue); font-weight: 600; }
+.sn-item.active { background: var(--elev); color: var(--text); font-weight: 600; }
 .settings-body { flex: 1; max-width: 680px; }
 .set-card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 8px 20px; }
 .set-row { display: flex; align-items: center; gap: 16px; padding: 16px 0; border-bottom: 1px solid var(--border); }

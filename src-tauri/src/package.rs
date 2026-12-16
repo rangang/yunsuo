@@ -27,6 +27,15 @@ pub struct PreparedArtifact {
     pub deploy_kind: PreparedDeployKind,
 }
 
+/// 「仅打包」导出的本地成品包信息
+#[derive(Debug, Clone)]
+pub struct ExportedArtifact {
+    pub output_path: PathBuf,
+    pub file_name: String,
+    pub display_name: String,
+    pub size_bytes: u64,
+}
+
 /// 校验远程文件名安全性（仅允许 ASCII 字母、数字与 `. _ -`，禁止路径穿越与空白字符）
 pub fn validate_safe_filename(name: &str) -> Result<(), String> {
     if name.is_empty()
@@ -140,6 +149,166 @@ pub fn prepare_artifact(
     }
 }
 
+fn resolve_source_extract_path(project: &Project) -> Result<PathBuf, String> {
+    let artifact_rel = project.artifact_path.trim();
+    if artifact_rel.is_empty() {
+        return Err("产物路径未配置，请在「编辑项目」中填写产物路径".into());
+    }
+    let local_dir = PathBuf::from(&project.local_path);
+    let direct = local_dir.join(artifact_rel);
+    if direct.exists() {
+        Ok(direct)
+    } else {
+        let pattern = direct.to_string_lossy().replace('\\', "/");
+        find_latest_glob(&pattern, |p| {
+            p.is_dir() || detect_archive_kind(p).is_some()
+        })?
+        .ok_or_else(|| format!("产物目录或压缩包不存在: {}（构建是否成功？）", direct.display()))
+    }
+}
+
+fn resolve_source_file_path(project: &Project) -> Result<PathBuf, String> {
+    let artifact_rel = project.artifact_path.trim();
+    if artifact_rel.is_empty() {
+        return Err("产物路径未配置，请在「编辑项目」中填写产物路径".into());
+    }
+    let local_dir = PathBuf::from(&project.local_path);
+    let direct = local_dir.join(artifact_rel);
+    if direct.is_file() {
+        Ok(direct)
+    } else {
+        let pattern = direct.to_string_lossy().replace('\\', "/");
+        find_latest_glob(&pattern, |p| {
+            let n = p
+                .file_name()
+                .map(|s| s.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            p.is_file()
+                && !n.contains("sources")
+                && !n.contains("javadoc")
+                && !n.starts_with("original")
+                && !n.ends_with(".plain.jar")
+        })?
+        .ok_or_else(|| format!("未找到产物文件（模式: {pattern}）"))
+    }
+}
+
+/// 清理项目名中不适合作为本地文件名的字符，保证跨平台安全落盘
+fn sanitize_export_prefix(name: &str) -> String {
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| c == '.' || c == ' ');
+    if trimmed.is_empty() {
+        "package".into()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// 按基础名和目标扩展名拼接最终文件名，若用户已自带相同扩展名则不重复拼接
+fn build_export_filename(base: &str, ext: Option<&str>, extra_suffixes: &[&str]) -> String {
+    let lower = base.to_lowercase();
+    if let Some(e) = ext {
+        let dot_ext = format!(".{}", e.to_lowercase());
+        if lower.ends_with(&dot_ext)
+            || extra_suffixes
+                .iter()
+                .any(|s| lower.ends_with(&s.to_lowercase()))
+        {
+            return base.to_string();
+        }
+        format!("{base}.{e}")
+    } else {
+        base.to_string()
+    }
+}
+
+/// 将源码构建产物打包或复制到指定本地目录，供离线/无源码环境直接部署
+/// 默认以项目（服务模块）名作为包名，支持通过 `custom_name` 自定义包名
+pub fn export_artifact(
+    project: &Project,
+    output_dir: &Path,
+    custom_name: Option<&str>,
+) -> Result<ExportedArtifact, String> {
+    if project.is_package_source() {
+        return Err("成品包项目本身已是成品包，无需再次打包".into());
+    }
+    std::fs::create_dir_all(output_dir).map_err(|e| format!("无法创建输出目录: {e}"))?;
+    let raw_name = custom_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&project.name);
+    let base_name = sanitize_export_prefix(raw_name);
+
+    if project.effective_deploy_mode() == "extract" {
+        let source_path = resolve_source_extract_path(project)?;
+        let display_name = source_path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| source_path.display().to_string());
+
+        if source_path.is_dir() {
+            let file_name = build_export_filename(&base_name, Some("zip"), &[]);
+            let output_path = output_dir.join(&file_name);
+            let size_bytes = zip_dir(&source_path, &output_path)?;
+            return Ok(ExportedArtifact {
+                output_path,
+                file_name,
+                display_name,
+                size_bytes,
+            });
+        }
+
+        let (ext, extras): (&str, &[&str]) = match detect_archive_kind(&source_path) {
+            Some(ArchiveKind::Zip) => ("zip", &[]),
+            Some(ArchiveKind::TarGz) => ("tar.gz", &[".tgz"]),
+            None => {
+                return Err(
+                    "解压部署模式仅支持文件夹、.zip、.tar.gz / .tgz；若需原样导出单文件，请在项目设置中切换为「单文件替换」模式"
+                        .into(),
+                )
+            }
+        };
+        let file_name = build_export_filename(&base_name, Some(ext), extras);
+        let output_path = output_dir.join(&file_name);
+        let size_bytes = std::fs::copy(&source_path, &output_path)
+            .map_err(|e| format!("复制成品包失败: {e}"))?;
+        Ok(ExportedArtifact {
+            output_path,
+            file_name,
+            display_name,
+            size_bytes,
+        })
+    } else {
+        let source_file = resolve_source_file_path(project)?;
+        let display_name = source_file
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .ok_or_else(|| "无法解析产物文件名".to_string())?;
+        let ext = source_file
+            .extension()
+            .map(|s| s.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty());
+        let file_name = build_export_filename(&base_name, ext.as_deref(), &[]);
+        let output_path = output_dir.join(&file_name);
+        let size_bytes = std::fs::copy(&source_file, &output_path)
+            .map_err(|e| format!("复制产物文件失败: {e}"))?;
+        Ok(ExportedArtifact {
+            output_path,
+            file_name,
+            display_name,
+            size_bytes,
+        })
+    }
+}
+
 fn prepare_extract_artifact(
     project: &Project,
     override_path: Option<&str>,
@@ -157,21 +326,7 @@ fn prepare_extract_artifact(
         }
         p
     } else {
-        let artifact_rel = project.artifact_path.trim();
-        if artifact_rel.is_empty() {
-            return Err("产物路径未配置，请在「编辑项目」中填写产物路径".into());
-        }
-        let local_dir = PathBuf::from(&project.local_path);
-        let direct = local_dir.join(artifact_rel);
-        if direct.exists() {
-            direct
-        } else {
-            let pattern = direct.to_string_lossy().replace('\\', "/");
-            find_latest_glob(&pattern, |p| {
-                p.is_dir() || detect_archive_kind(p).is_some()
-            })?
-            .ok_or_else(|| format!("产物目录或压缩包不存在: {}（构建是否成功？）", direct.display()))?
-        }
+        resolve_source_extract_path(project)?
     };
 
     let display_name = source_path
@@ -252,29 +407,7 @@ fn prepare_file_artifact(
         }
         p
     } else {
-        let artifact_rel = project.artifact_path.trim();
-        if artifact_rel.is_empty() {
-            return Err("产物路径未配置，请在「编辑项目」中填写产物路径".into());
-        }
-        let local_dir = PathBuf::from(&project.local_path);
-        let direct = local_dir.join(artifact_rel);
-        if direct.is_file() {
-            direct
-        } else {
-            let pattern = direct.to_string_lossy().replace('\\', "/");
-            find_latest_glob(&pattern, |p| {
-                let n = p
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_lowercase())
-                    .unwrap_or_default();
-                p.is_file()
-                    && !n.contains("sources")
-                    && !n.contains("javadoc")
-                    && !n.starts_with("original")
-                    && !n.ends_with(".plain.jar")
-            })?
-            .ok_or_else(|| format!("未找到产物文件（模式: {pattern}）"))?
-        }
+        resolve_source_file_path(project)?
     };
 
     let display_name = source_file
@@ -623,6 +756,44 @@ mod tests {
         let err2 = prepare_artifact(&p_file, &mk_profile("app.jar"), &DeployOptions::default(), &tmp)
             .unwrap_err();
         assert!(err2.contains("产物路径"), "unexpected: {err2}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_artifact_zips_dir_and_copies_jar() {
+        let dir = std::env::temp_dir().join(format!("ys_pkg_export_{}", std::process::id()));
+        let out = dir.join("out");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("dist")).unwrap();
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        std::fs::write(dir.join("dist/index.html"), "<h1>ok</h1>").unwrap();
+        std::fs::write(dir.join("target/demo-1.0.0.jar"), "jar-bytes").unwrap();
+
+        let mut p_web = mk_project("source", "frontend", "extract", &dir.to_string_lossy(), "dist");
+        p_web.name = "web/portal:prod".into();
+        let exported_web = export_artifact(&p_web, &out, None).unwrap();
+        assert_eq!(exported_web.file_name, "web_portal_prod.zip");
+        assert!(exported_web.output_path.is_file());
+        assert!(exported_web.size_bytes > 0);
+
+        let exported_web_custom = export_artifact(&p_web, &out, Some("portal-v2.zip")).unwrap();
+        assert_eq!(exported_web_custom.file_name, "portal-v2.zip");
+
+        let mut p_java = mk_project("source", "java", "file", &dir.to_string_lossy(), "target/*.jar");
+        p_java.name = "order-service".into();
+        let exported_jar = export_artifact(&p_java, &out, None).unwrap();
+        assert_eq!(exported_jar.file_name, "order-service.jar");
+        assert_eq!(std::fs::read(&exported_jar.output_path).unwrap(), b"jar-bytes");
+
+        let exported_jar_custom = export_artifact(&p_java, &out, Some("order-v1.2")).unwrap();
+        assert_eq!(exported_jar_custom.file_name, "order-v1.2.jar");
+
+        let exported_jar_with_ext = export_artifact(&p_java, &out, Some("order-final.JAR")).unwrap();
+        assert_eq!(exported_jar_with_ext.file_name, "order-final.JAR");
+
+        let p_pkg = mk_project("package", "java", "file", "", "app.jar");
+        assert!(export_artifact(&p_pkg, &out, None).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

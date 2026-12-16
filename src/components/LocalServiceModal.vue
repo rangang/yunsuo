@@ -3,6 +3,7 @@ import { computed, reactive, ref } from "vue";
 import { api, pickDirectory } from "@/ipc";
 import type { LocalRunMode, LocalService, LocalServiceInput } from "@/ipc/types";
 import { useDialogs } from "@/stores/dialogs";
+import UiDialog from "@/components/ui/UiDialog.vue";
 
 const props = defineProps<{ service: LocalService | null }>();
 const emit = defineEmits<{ (e: "close"): void; (e: "saved"): void; (e: "deleted"): void }>();
@@ -150,13 +151,14 @@ async function remove() {
 </script>
 
 <template>
-  <div class="overlay">
-    <div class="modal cfg-modal">
-      <div class="m-title" style="display: flex; align-items: center; gap: 10px; margin-bottom: 6px">
-        <span>{{ service ? "编辑本地服务" : "添加本地服务" }}</span>
+  <UiDialog width="720px" @close="emit('close')">
+    <template #header>
+      <div style="display: flex; align-items: center; gap: 10px">
+        <span class="ui-dialog-title">{{ service ? "编辑本地服务" : "添加本地服务" }}</span>
         <span v-if="service" class="tag blue">{{ service.name }}</span>
       </div>
-      <div class="m-desc">配置本地启动命令、JVM 参数与端口检测，支持一键「编译并重启」</div>
+    </template>
+    <div class="m-desc">配置本地启动命令、JVM 参数与端口检测，支持一键「编译并重启」</div>
 
       <div class="mode-tabs">
         <button type="button" class="mode-tab" :class="{ active: form.run_mode === 'maven' }" @click="setMode('maven')">
@@ -187,7 +189,7 @@ async function remove() {
           <label>工作目录（父项目根目录）<span class="req">*</span></label>
           <div class="input-wrap">
             <input v-model="form.work_dir" class="input mono" placeholder="D:\projects\my-cloud" />
-            <button type="button" class="btn ghost sm" @click="browseDir">浏览…</button>
+            <button type="button" class="btn ghost sm" @click="browseDir">选择目录</button>
           </div>
         </div>
 
@@ -261,17 +263,16 @@ async function remove() {
         </div>
       </div>
 
-      <div v-if="error" class="m-error">{{ error }}</div>
+      <div v-if="error" style="margin-top: 12px; padding: 8px 12px; border-radius: 7px; font-size: 12px; background: var(--red-dim); color: var(--red)">{{ error }}</div>
 
-      <div class="m-actions" style="margin-top: 18px">
-        <button v-if="service" type="button" class="btn danger-ghost" style="margin-right: auto" @click="remove">删除服务</button>
-        <button type="button" class="btn ghost" @click="emit('close')">取消</button>
-        <button type="button" class="btn primary" :disabled="saving" @click="save">
-          {{ saving ? "保存中…" : "保存配置" }}
-        </button>
-      </div>
-    </div>
-  </div>
+    <template #footer>
+      <button v-if="service" type="button" class="btn danger-ghost sm" style="margin-right: auto" @click="remove">删除服务</button>
+      <button type="button" class="btn ghost sm" @click="emit('close')">取消</button>
+      <button type="button" class="btn primary sm" :disabled="saving" @click="save">
+        {{ saving ? "保存中…" : "保存配置" }}
+      </button>
+    </template>
+  </UiDialog>
 </template>
 
 <style scoped>
@@ -284,7 +285,7 @@ async function remove() {
   color: var(--muted); cursor: pointer; font-family: inherit;
 }
 .mode-tab:hover { border-color: var(--blue); }
-.mode-tab.active { background: rgba(31, 111, 235, 0.16); border-color: var(--blue); color: var(--text); }
+.mode-tab.active { background: var(--cyan-dim); border-color: var(--border-accent); color: var(--text); }
 .mode-tab b { display: block; font-size: 13px; margin-bottom: 2px; }
 .mode-tab span { font-size: 11px; color: var(--faint); }
 .mode-tab.active span { color: var(--blue); }

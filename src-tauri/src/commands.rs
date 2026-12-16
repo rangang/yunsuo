@@ -1,9 +1,10 @@
 use crate::model::{
     DeployOptions, DeployProfile, DetectResult, DiscoveredLogSource, HistoryRecord,
     LocalLogLine, LocalService, LocalServiceInput, LocalServiceState, LogDiscoverRequest,
-    LogSource, PackageInspectResult, ProfileInput, Project, ProjectInput, RemoteLogSnapshot,
-    RemoteService, RemoteServiceInput, ScannedMavenModule, Server, ServerActionRequest,
-    ServerActionResult, ServerInput, ServerSnapshot, TestResult,
+    LogSource, PackageInspectResult, PackageOptions, ProfileInput, Project, ProjectInput,
+    RemoteLogSnapshot, RemoteService, RemoteServiceInput, ScannedMavenModule, Server,
+    ServerActionRequest, ServerActionResult, ServerInput, ServerSnapshot, SuggestProfileRequest,
+    SuggestedProfileResult, TestResult,
 };
 use crate::pipeline::DeployControl;
 use crate::{bt, builder, monitor, package, remote_log, runner, ssh, store, vault};
@@ -151,39 +152,58 @@ pub fn delete_project(state: State<AppState>, id: i64) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn detect_project(path: String) -> DetectResult {
-    let p = std::path::Path::new(&path);
-    let name = p
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string());
-    if p.join("package.json").exists() {
-        DetectResult {
-            kind: Some("frontend".into()),
-            build_command: Some("npm run build".into()),
-            artifact_path: Some("dist".into()),
-            name,
-        }
-    } else if p.join("pom.xml").exists() {
-        DetectResult {
-            kind: Some("java".into()),
-            build_command: Some("mvn -DskipTests package".into()),
-            artifact_path: Some("target/*.jar".into()),
-            name,
-        }
-    } else if p.join("build.gradle").exists() || p.join("build.gradle.kts").exists() {
-        DetectResult {
-            kind: Some("java".into()),
-            build_command: Some("gradle build -x test".into()),
-            artifact_path: Some("build/libs/*.jar".into()),
-            name,
-        }
-    } else {
-        DetectResult {
-            kind: None,
-            build_command: None,
-            artifact_path: None,
-            name,
-        }
+pub async fn detect_project(state: State<'_, AppState>, path: String) -> Result<DetectResult, String> {
+    let maven_setting = {
+        let db = state.db.lock().unwrap();
+        store::get_setting(&db, "maven_path", "")
+    };
+    tokio::task::spawn_blocking(move || crate::detect::detect_project(&path, &maven_setting))
+        .await
+        .map_err(|e| format!("项目识别任务异常: {e}"))
+}
+
+#[tauri::command]
+pub async fn suggest_deploy_profile(
+    state: State<'_, AppState>,
+    req: SuggestProfileRequest,
+) -> Result<SuggestedProfileResult, String> {
+    let (server, secret, backup_keep) = {
+        let db = state.db.lock().unwrap();
+        let server = store::get_server(&db, req.server_id)?;
+        let secret = vault::get_secret(req.server_id).ok().flatten();
+        let keep = store::get_setting(&db, "default_backup_keep", "3")
+            .parse::<i64>()
+            .unwrap_or(3);
+        (server, secret, keep)
+    };
+
+    let slug = crate::detect::sanitize_slug(&req.project_name);
+    let script = crate::detect::build_remote_probe_script(&slug, req.kind == "java");
+
+    match monitor::exec_on_server(
+        &state.ssh_pool,
+        &server,
+        secret.as_deref(),
+        &script,
+        15,
+        true,
+    )
+    .await
+    {
+        Ok((_code, output)) => Ok(crate::detect::build_suggested_profile(
+            &server,
+            &req,
+            backup_keep,
+            Some(&output),
+            None,
+        )),
+        Err(err) => Ok(crate::detect::build_suggested_profile(
+            &server,
+            &req,
+            backup_keep,
+            None,
+            Some(&err),
+        )),
     }
 }
 
@@ -259,6 +279,54 @@ pub fn open_log_dir(state: State<AppState>) -> Result<(), String> {
         .arg(&state.log_dir)
         .spawn()
         .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// 在系统文件管理器中打开或高亮定位指定文件/目录（供打包导出后快速获取成品包）
+#[tauri::command]
+pub fn reveal_path(path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("路径不能为空".into());
+    }
+    let p = std::path::Path::new(trimmed);
+    if !p.exists() {
+        return Err(format!("路径不存在: {trimmed}"));
+    }
+    #[cfg(windows)]
+    {
+        if p.is_file() {
+            std::process::Command::new("explorer.exe")
+                .arg(format!("/select,{}", p.display()))
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        } else {
+            std::process::Command::new("explorer.exe")
+                .arg(p)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        if p.is_file() {
+            cmd.arg("-R");
+        }
+        cmd.arg(p).spawn().map_err(|e| e.to_string())?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let target = if p.is_file() {
+            p.parent().unwrap_or(p)
+        } else {
+            p
+        };
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -370,6 +438,50 @@ pub async fn start_deploy(
             app, db, log_dir, project, server, secret, profile, deploy_options,
             control.cancel, control.child_pid,
         ).await;
+        *slot.lock().unwrap() = None;
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn start_package(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    project_id: i64,
+    output_dir: String,
+    options: Option<PackageOptions>,
+) -> Result<(), String> {
+    let output_dir = output_dir.trim().to_string();
+    if output_dir.is_empty() {
+        return Err("请选择打包输出目录".into());
+    }
+    let project = {
+        let db = state.db.lock().unwrap();
+        let proj = store::get_project(&db, project_id)?;
+        if proj.is_package_source() {
+            return Err("成品包项目本身已是成品包，无需再次打包".into());
+        }
+        // 记住上次使用的打包输出目录，减少重复选择
+        let _ = store::set_setting(&db, "package_output_dir", &output_dir);
+        proj
+    };
+    let control = acquire_control(&state)?;
+    let slot = state.deploy.clone();
+    let db = state.db.clone();
+    let log_dir = state.log_dir.clone();
+    let pkg_options = options.unwrap_or_default();
+    tokio::spawn(async move {
+        crate::pipeline::run_package(
+            app,
+            db,
+            log_dir,
+            project,
+            PathBuf::from(output_dir),
+            pkg_options,
+            control.cancel,
+            control.child_pid,
+        )
+        .await;
         *slot.lock().unwrap() = None;
     });
     Ok(())

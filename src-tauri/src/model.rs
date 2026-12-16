@@ -111,13 +111,50 @@ pub struct TestResult {
     pub message: String,
 }
 
-#[derive(Debug, Serialize)]
+/// 探测出的可选构建方案（前端多 build 脚本 / Maven 多模块）
+#[derive(Debug, Clone, Serialize)]
+pub struct DetectBuildOption {
+    pub label: String,
+    pub build_command: String,
+    pub artifact_path: String,
+    pub suggested_name: Option<String>,
+    pub detail: Option<String>,
+}
+
+/// 本机运行环境检测条目
+#[derive(Debug, Clone, Serialize)]
+pub struct EnvCheckItem {
+    pub name: String,
+    /// "ok" | "warn" | "missing"
+    pub status: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct DetectResult {
     #[serde(rename = "type")]
     pub kind: Option<String>,
     pub build_command: Option<String>,
     pub artifact_path: Option<String>,
     pub name: Option<String>,
+    /// 建议来源模式："source" | "package"
+    pub suggested_source_type: String,
+    /// 识别出的框架/技术栈名称，如 "Vue + Vite"、"Spring Boot (Maven 多模块)"
+    pub framework: Option<String>,
+    /// 当前操作系统名称："Windows" | "macOS" | "Linux"
+    pub os_name: String,
+    /// 可选构建方案列表
+    pub build_options: Vec<DetectBuildOption>,
+    /// 建议的构建前钩子（例如缺失 node_modules 时建议安装依赖）
+    pub pre_build_command: Option<String>,
+    /// 前端项目是否缺少 node_modules
+    pub needs_install: bool,
+    /// 本机工具链环境体检结果
+    pub env_checks: Vec<EnvCheckItem>,
+    /// 面向用户的友好提示或告警
+    pub warnings: Vec<String>,
+    /// 简短识别摘要
+    pub summary: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -154,6 +191,60 @@ pub struct ProfileInput {
     pub log_path: String,
 }
 
+/// 智能推荐部署配置请求
+#[derive(Debug, Deserialize)]
+pub struct SuggestProfileRequest {
+    pub server_id: i64,
+    pub project_name: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub deploy_mode: String,
+    #[serde(default = "default_source_type")]
+    pub source_type: String,
+}
+
+/// 从目标服务器真实扫描出的部署位置候选项（运行中 Java 服务 / Nginx 站点 / 宝塔目录 / 已有目录）
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoteDeployCandidate {
+    /// 面向用户的展示名称，如 "yjl-auth.jar（运行中服务）" 或 "school.cn（Nginx 站点）"
+    pub label: String,
+    /// 来源标签："运行中服务" | "Nginx 站点" | "服务器目录" | "新建默认目录"
+    pub source: String,
+    /// 与当前项目的相似度评分（越高越靠前）
+    pub score: i32,
+    pub remote_dir: String,
+    pub site_dir: String,
+    pub jar_name: String,
+    pub restart_command: String,
+    pub log_path: String,
+    pub detail: String,
+}
+
+/// 智能推荐部署配置结果（结合服务器远程探测与常规最佳实践）
+#[derive(Debug, Clone, Serialize)]
+pub struct SuggestedProfileResult {
+    pub remote_dir: String,
+    pub site_dir: String,
+    pub jar_name: String,
+    pub restart_command: String,
+    pub health_check_url: String,
+    pub backup_keep: i64,
+    pub is_prod: bool,
+    pub strip_root: bool,
+    pub log_path: String,
+    /// 是否成功连接服务器完成了远程探测
+    pub probed_remote: bool,
+    /// 是否在服务器上命中了已有运行服务或同名目录
+    pub matched_existing: bool,
+    /// 面向用户的简短中文说明
+    pub summary: String,
+    /// 补充说明（如探测明细或离线降级提示）
+    pub notes: Vec<String>,
+    /// 从服务器扫描出的真实部署目标候选列表（供用户直接点选回填全套配置）
+    pub candidates: Vec<RemoteDeployCandidate>,
+}
+
 /// 成品包本地探测结果（供添加项目与部署页选包/拖放自动识别）
 #[derive(Debug, Clone, Serialize)]
 pub struct PackageInspectResult {
@@ -176,6 +267,15 @@ pub struct DeployOptions {
     pub skip_build: bool,
     #[serde(default)]
     pub package_override: Option<String>,
+}
+
+/// 单次「仅打包」导出选项
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PackageOptions {
+    #[serde(default)]
+    pub skip_build: bool,
+    #[serde(default)]
+    pub package_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

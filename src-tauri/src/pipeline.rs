@@ -1,6 +1,6 @@
 //! 部署流水线引擎（M3：prepare → build → package → connect → upload → deploy → verify）。
 //! 每步状态 / 日志 / 进度通过 Tauri event 推给前端；日志落盘 + 历史入库；支持取消与回滚。
-use crate::model::{DeployOptions, DeployProfile, Project, Server};
+use crate::model::{DeployOptions, DeployProfile, PackageOptions, Project, Server};
 use crate::{bt, builder, package, scripts, ssh, store};
 use rusqlite::Connection;
 use serde::Serialize;
@@ -23,7 +23,15 @@ pub enum DeployEvent {
     Step { project_id: i64, step: String, status: String, detail: Option<String> },
     Log { project_id: i64, line: String, level: String },
     Progress { project_id: i64, uploaded: u64, total: u64, speed_bps: u64 },
-    Finished { project_id: i64, ok: bool, cancelled: bool, message: String, duration_ms: u64 },
+    Finished {
+        project_id: i64,
+        ok: bool,
+        cancelled: bool,
+        message: String,
+        duration_ms: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        output_path: Option<String>,
+    },
 }
 
 const EVENT: &str = "deploy-event";
@@ -74,6 +82,7 @@ pub struct DeployRunOutcome {
     pub message: String,
     pub duration_ms: u64,
     pub backup_ref: Option<String>,
+    pub output_path: Option<String>,
     pub log_file: String,
     pub logs: Vec<String>,
 }
@@ -278,6 +287,7 @@ fn finish(
     log_name: &str,
     backup_ref: Option<&str>,
     remote_dir: &str,
+    output_path: Option<String>,
 ) -> DeployRunOutcome {
     let duration_ms = start.elapsed().as_millis() as u64;
     let (ok, cancelled, message) = match result {
@@ -302,7 +312,11 @@ fn finish(
     if notify_on {
         if let Some(app) = &ctx.app {
             use tauri_plugin_notification::NotificationExt;
-            let action = if kind == "rollback" { "回滚" } else { "部署" };
+            let action = match kind {
+                "rollback" => "回滚",
+                "package" => "打包",
+                _ => "部署",
+            };
             let title = format!("{project_name} {action}{}", if ok { "成功" } else { "失败" });
             let _ = app.notification().builder()
                 .title(title)
@@ -313,7 +327,12 @@ fn finish(
     ctx.log(message.clone(), if ok { "ok" } else if cancelled { "stderr" } else { "error" });
     if let Some(app) = &ctx.app {
         let _ = app.emit(EVENT, DeployEvent::Finished {
-            project_id, ok, cancelled, message: message.clone(), duration_ms,
+            project_id,
+            ok,
+            cancelled,
+            message: message.clone(),
+            duration_ms,
+            output_path: output_path.clone(),
         });
     }
     DeployRunOutcome {
@@ -324,6 +343,7 @@ fn finish(
         message,
         duration_ms,
         backup_ref: backup_ref.map(str::to_string),
+        output_path,
         log_file,
         logs: ctx.lines.lock().unwrap().clone(),
     }
@@ -389,8 +409,53 @@ async fn run_with_app(
     let backup_ref = if step_index(&current_step) >= step_index("deploy") { Some(ts.as_str()) } else { None };
     finish(
         &ctx, &db, &log_dir, project.id, &project.name, server.id, &profile.env_name,
-        "deploy", &started_at, start, result, &current_step, &format!("deploy_{ts}"), backup_ref, &profile.remote_dir,
+        "deploy", &started_at, start, result, &current_step, &format!("deploy_{ts}"), backup_ref, &profile.remote_dir, None,
     )
+}
+
+/// 公共本地构建步骤（部署流水线与「仅打包」流水线共用）
+async fn run_local_build(
+    ctx: &Ctx,
+    project: &Project,
+    local_dir: &Path,
+    cancel: &Arc<AtomicBool>,
+    child_pid: &Arc<Mutex<Option<u32>>>,
+    settings: &RunSettings,
+) -> Result<(), String> {
+    ctx.step("build", "running", None);
+    if let Some(hook) = project.pre_build_command.as_deref().filter(|s| !s.trim().is_empty()) {
+        let (hook_cmd, _) = builder::prepare_command(hook, &settings.maven_path).map_err(|e| {
+            ctx.step("build", "failed", None);
+            e
+        })?;
+        ctx.log(format!("▶ 构建前钩子: {hook_cmd}"), "info");
+        let code = builder::run_streaming(local_dir, &hook_cmd, cancel.clone(), child_pid.clone(), |line, err| {
+            ctx.log(line, if err { "stderr" } else { "stdout" });
+        }).await?;
+        if code != 0 {
+            ctx.step("build", "failed", Some(format!("退出码 {code}")));
+            return Err(format!("构建前钩子失败，退出码 {code}"));
+        }
+    }
+    check_cancel(cancel)?;
+    let (build_cmd, resolved_maven) = builder::prepare_command(&project.build_command, &settings.maven_path).map_err(|e| {
+        ctx.step("build", "failed", None);
+        e
+    })?;
+    if let Some(p) = resolved_maven {
+        ctx.log(format!("已定位 Maven: {p}"), "info");
+    }
+    ctx.log(format!("▶ 构建命令: {build_cmd}"), "info");
+    let build_start = Instant::now();
+    let code = builder::run_streaming(local_dir, &build_cmd, cancel.clone(), child_pid.clone(), |line, err| {
+        ctx.log(line, if err { "stderr" } else { "stdout" });
+    }).await?;
+    if code != 0 {
+        ctx.step("build", "failed", Some(format!("退出码 {code}")));
+        return Err(format!("构建失败，退出码 {code}"));
+    }
+    ctx.step("build", "done", Some(format!("{:.1}s", build_start.elapsed().as_secs_f64())));
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -428,39 +493,7 @@ async fn run_inner(
         ctx.log("▶ 已开启「跳过构建」，直接使用本地现有产物", "info");
         ctx.step("build", "done", Some("已跳过".into()));
     } else {
-        ctx.step("build", "running", None);
-        if let Some(hook) = project.pre_build_command.as_deref().filter(|s| !s.trim().is_empty()) {
-            let (hook_cmd, _) = builder::prepare_command(hook, &settings.maven_path).map_err(|e| {
-                ctx.step("build", "failed", None);
-                e
-            })?;
-            ctx.log(format!("▶ 构建前钩子: {hook_cmd}"), "info");
-            let code = builder::run_streaming(&local_dir, &hook_cmd, cancel.clone(), child_pid.clone(), |line, err| {
-                ctx.log(line, if err { "stderr" } else { "stdout" });
-            }).await?;
-            if code != 0 {
-                ctx.step("build", "failed", Some(format!("退出码 {code}")));
-                return Err(format!("构建前钩子失败，退出码 {code}"));
-            }
-        }
-        check_cancel(cancel)?;
-        let (build_cmd, resolved_maven) = builder::prepare_command(&project.build_command, &settings.maven_path).map_err(|e| {
-            ctx.step("build", "failed", None);
-            e
-        })?;
-        if let Some(p) = resolved_maven {
-            ctx.log(format!("已定位 Maven: {p}"), "info");
-        }
-        ctx.log(format!("▶ 构建命令: {build_cmd}"), "info");
-        let build_start = Instant::now();
-        let code = builder::run_streaming(&local_dir, &build_cmd, cancel.clone(), child_pid.clone(), |line, err| {
-            ctx.log(line, if err { "stderr" } else { "stdout" });
-        }).await?;
-        if code != 0 {
-            ctx.step("build", "failed", Some(format!("退出码 {code}")));
-            return Err(format!("构建失败，退出码 {code}"));
-        }
-        ctx.step("build", "done", Some(format!("{:.1}s", build_start.elapsed().as_secs_f64())));
+        run_local_build(ctx, project, &local_dir, cancel, child_pid, settings).await?;
     }
     check_cancel(cancel)?;
 
@@ -744,6 +777,134 @@ async fn run_rollback_with_app(
 
     finish(
         &ctx, &db, &log_dir, project.id, &project.name, server.id, &profile.env_name,
-        "rollback", &started_at, start, result, &current_step, &format!("rollback_{log_ts}"), backup_ts.as_deref(), &profile.remote_dir,
+        "rollback", &started_at, start, result, &current_step, &format!("rollback_{log_ts}"), backup_ts.as_deref(), &profile.remote_dir, None,
     )
+}
+
+/// 「仅打包」运行器：prepare → build → package（导出成品包到本地目录，无需服务器）
+#[allow(clippy::too_many_arguments)]
+pub async fn run_package(
+    app: AppHandle,
+    db: Arc<Mutex<Connection>>,
+    log_dir: PathBuf,
+    project: Project,
+    output_dir: PathBuf,
+    options: PackageOptions,
+    cancel: Arc<AtomicBool>,
+    child_pid: Arc<Mutex<Option<u32>>>,
+) {
+    let _ = run_package_with_app(
+        Some(app), db, log_dir, project, output_dir, options, cancel, child_pid,
+    ).await;
+}
+
+/// 无头「仅打包」入口：供 CLI / MCP 复用
+#[allow(clippy::too_many_arguments)]
+pub async fn run_package_headless(
+    db: Arc<Mutex<Connection>>,
+    log_dir: PathBuf,
+    project: Project,
+    output_dir: PathBuf,
+    options: PackageOptions,
+    cancel: Arc<AtomicBool>,
+    child_pid: Arc<Mutex<Option<u32>>>,
+) -> DeployRunOutcome {
+    run_package_with_app(None, db, log_dir, project, output_dir, options, cancel, child_pid).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_package_with_app(
+    app: Option<AppHandle>,
+    db: Arc<Mutex<Connection>>,
+    log_dir: PathBuf,
+    project: Project,
+    output_dir: PathBuf,
+    options: PackageOptions,
+    cancel: Arc<AtomicBool>,
+    child_pid: Arc<Mutex<Option<u32>>>,
+) -> DeployRunOutcome {
+    let ctx = Ctx::new(app, project.id, None);
+    let start = Instant::now();
+    let started_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let ts = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
+    let settings = RunSettings::load(&db.lock().unwrap());
+    let mut current_step = "prepare".to_string();
+    let mut exported_path: Option<String> = None;
+
+    let result = run_package_inner(
+        &ctx, &project, &output_dir, &options, &cancel, &child_pid, &mut current_step, &mut exported_path, &settings,
+    ).await;
+
+    let record_target = exported_path
+        .clone()
+        .unwrap_or_else(|| output_dir.to_string_lossy().to_string());
+    finish(
+        &ctx, &db, &log_dir, project.id, &project.name, 0, "local",
+        "package", &started_at, start, result, &current_step, &format!("package_{ts}"), None, &record_target, exported_path,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_package_inner(
+    ctx: &Ctx,
+    project: &Project,
+    output_dir: &Path,
+    options: &PackageOptions,
+    cancel: &Arc<AtomicBool>,
+    child_pid: &Arc<Mutex<Option<u32>>>,
+    current_step: &mut String,
+    exported_path: &mut Option<String>,
+    settings: &RunSettings,
+) -> Result<String, String> {
+    let local_dir = PathBuf::from(&project.local_path);
+
+    // ---- 1. prepare ----
+    ctx.step("prepare", "running", None);
+    if project.is_package_source() {
+        ctx.step("prepare", "failed", None);
+        return Err("成品包项目本身已是成品包，无需再次打包".into());
+    }
+    if !local_dir.is_dir() {
+        ctx.step("prepare", "failed", None);
+        return Err(format!("项目路径不存在: {}", project.local_path));
+    }
+    ctx.step("prepare", "done", None);
+    check_cancel(cancel)?;
+
+    // ---- 2. build ----
+    *current_step = "build".into();
+    if options.skip_build {
+        ctx.log("▶ 已开启「跳过构建」，直接使用本地现有产物打包", "info");
+        ctx.step("build", "done", Some("已跳过".into()));
+    } else {
+        run_local_build(ctx, project, &local_dir, cancel, child_pid, settings).await?;
+    }
+    check_cancel(cancel)?;
+
+    // ---- 3. package ----
+    *current_step = "package".into();
+    ctx.step("package", "running", None);
+    ctx.log(format!("▶ 导出成品包至 {}", output_dir.display()), "info");
+    let (proj_c, out_c, custom_name) = (
+        project.clone(),
+        output_dir.to_path_buf(),
+        options.package_name.clone(),
+    );
+    let exported = tokio::task::spawn_blocking(move || {
+        package::export_artifact(&proj_c, &out_c, custom_name.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| {
+        ctx.step("package", "failed", None);
+        e
+    })?;
+    let path_str = exported.output_path.to_string_lossy().to_string();
+    ctx.log(
+        format!("{} → {}（{}）", exported.display_name, path_str, mb(exported.size_bytes)),
+        "info",
+    );
+    ctx.step("package", "done", Some(mb(exported.size_bytes)));
+    *exported_path = Some(path_str.clone());
+    Ok(format!("打包成功：已导出 {}（{}）", exported.file_name, mb(exported.size_bytes)))
 }

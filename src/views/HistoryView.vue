@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
+import { Clock, RefreshCw } from "lucide-vue-next";
 import { useAppStore } from "@/stores/app";
 import { useDeployStore } from "@/stores/deploy";
 import { useDialogs } from "@/stores/dialogs";
 import { api, exportTextFile } from "@/ipc";
 import type { HistoryRecord } from "@/ipc/types";
+import UiSelect, { type SelectOption } from "@/components/ui/UiSelect.vue";
+import UiDialog from "@/components/ui/UiDialog.vue";
 
 const store = useAppStore();
 const deployStore = useDeployStore();
@@ -15,7 +18,11 @@ const loading = ref(false);
 const logModal = ref<{ id: number; content: string } | null>(null);
 
 const projectName = (id: number) => store.projects.find((p) => p.id === id)?.name ?? `#${id}`;
-const serverName = (id: number) => store.servers.find((s) => s.id === id)?.name ?? `#${id}`;
+const serverName = (id: number) => (id === 0 ? "本地" : store.servers.find((s) => s.id === id)?.name ?? `#${id}`);
+const projectFilterOptions = computed<SelectOption[]>(() => [
+  { label: "全部项目", value: null },
+  ...store.projects.map((p) => ({ label: p.name, value: p.id })),
+]);
 
 const stats = computed(() => {
   const total = records.value.length;
@@ -74,29 +81,43 @@ async function exportLog() {
   await exportTextFile(`deploy_${logModal.value.id}.log`, logModal.value.content);
 }
 
+async function openExportedPath(path: string) {
+  try {
+    await api.revealPath(path);
+  } catch (e) {
+    await dialogs.alert(String(e), "无法打开文件位置");
+  }
+}
+
 onMounted(load);
 </script>
 
 <template>
   <div class="main">
     <div class="page-head">
-      <div>
-        <div class="page-title">部署历史</div>
-        <div class="page-sub">完整日志落盘保存 · 失败记录可定位到具体步骤 · 成功记录可回滚</div>
+      <div style="display: flex; align-items: center; gap: 10px">
+        <span class="page-title">部署历史</span>
+        <span v-if="records.length" class="tag gray mono">{{ stats.total }}</span>
       </div>
       <div class="head-right">
-        <select v-model="filterProject" class="input" style="width: 180px" @change="load">
-          <option :value="null">项目：全部</option>
-          <option v-for="p in store.projects" :key="p.id" :value="p.id">{{ p.name }}</option>
-        </select>
-        <button class="btn ghost sm" :disabled="loading" @click="load">{{ loading ? "刷新中…" : "刷新" }}</button>
+        <UiSelect
+          :model-value="filterProject"
+          :options="projectFilterOptions"
+          placeholder="全部项目"
+          width="176px"
+          @update:model-value="(v) => { filterProject = typeof v === 'number' ? v : null; load(); }"
+        />
+        <button class="btn ghost sm" :disabled="loading" @click="load">
+          <RefreshCw :size="15" :stroke-width="2" :class="{ 'animate-spin': loading }" />
+          {{ loading ? "刷新中…" : "刷新" }}
+        </button>
       </div>
     </div>
 
     <div class="stat-cards" v-if="records.length">
-      <div class="stat-card"><div class="s-label">记录总数</div><div class="s-num blue">{{ stats.total }}</div></div>
-      <div class="stat-card"><div class="s-label">成功率</div><div class="s-num green">{{ stats.rate }}%</div></div>
-      <div class="stat-card"><div class="s-label">平均耗时</div><div class="s-num">{{ fmtDuration(stats.avg) }}</div></div>
+      <div class="stat-card"><div class="s-label">总次数</div><div class="s-num mono blue">{{ stats.total }}</div></div>
+      <div class="stat-card"><div class="s-label">成功率</div><div class="s-num mono green">{{ stats.rate }}%</div></div>
+      <div class="stat-card"><div class="s-label">平均耗时</div><div class="s-num mono">{{ fmtDuration(stats.avg) }}</div></div>
     </div>
 
     <div v-if="records.length" class="card" style="padding: 6px 10px; flex: 1">
@@ -112,8 +133,12 @@ onMounted(load);
             <td class="mono" style="color: var(--faint)">{{ r.id }}</td>
             <td>{{ r.started_at }}</td>
             <td><b>{{ projectName(r.project_id) }}</b><div class="sub mono">{{ r.remote_dir }}</div></td>
-            <td><span class="tag" :class="r.env_name === 'default' ? 'gray' : 'red'">{{ r.env_name === "default" ? "默认" : r.env_name }}</span></td>
-            <td><span class="tag" :class="r.kind === 'rollback' ? 'yellow' : 'blue'">{{ r.kind === "rollback" ? "回滚" : "部署" }}</span></td>
+            <td><span class="tag" :class="r.env_name === 'default' || r.env_name === 'local' ? 'gray' : 'red'">{{ r.env_name === "default" ? "默认" : r.env_name === "local" ? "本地" : r.env_name }}</span></td>
+            <td>
+              <span class="tag" :class="r.kind === 'rollback' ? 'yellow' : r.kind === 'package' ? 'purple' : 'blue'">
+                {{ r.kind === "rollback" ? "回滚" : r.kind === "package" ? "仅打包" : "部署" }}
+              </span>
+            </td>
             <td>{{ serverName(r.server_id) }}</td>
             <td>
               <span class="tag" :class="r.status === 'success' ? 'green' : r.status === 'failed' ? 'red' : 'gray'">
@@ -128,6 +153,7 @@ onMounted(load);
             </td>
             <td style="text-align: right; white-space: nowrap">
               <span v-if="r.log_file" class="link" @click="viewLog(r)">查看日志</span>
+              <template v-if="r.kind === 'package' && r.status === 'success' && r.remote_dir">&nbsp;&nbsp;<span class="link" @click="openExportedPath(r.remote_dir)">打开位置</span></template>
               <template v-if="r.backup_ref && r.kind === 'deploy'">&nbsp;&nbsp;<span class="link" @click="rollbackTo(r)">回滚到此</span></template>
             </td>
           </tr>
@@ -137,24 +163,26 @@ onMounted(load);
 
     <div v-else-if="!loading" class="empty-state">
       <div class="e-icon">
-        <svg width="52" height="52" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 3" /></svg>
+        <Clock :size="44" :stroke-width="1.5" />
       </div>
       <div class="e-title">暂无部署记录</div>
-      <div class="e-desc">完成一次一键部署后，这里会记录时间、耗时、结果与完整日志，并支持回滚到任意备份版本。</div>
+      <div class="e-desc">执行部署后将自动记录耗时、日志与可回滚版本</div>
     </div>
 
-    <div v-if="logModal" class="overlay">
-      <div class="modal" style="width: 760px">
-        <div class="m-title">部署日志 #{{ logModal.id }}</div>
-        <div class="terminal" style="max-height: 60vh">
-          <div class="term-body" style="max-height: 56vh">{{ logModal.content }}</div>
-        </div>
-        <div class="m-actions">
-          <button class="btn ghost" @click="exportLog">导出日志</button>
-          <button class="btn ghost" @click="logModal = null">关闭</button>
-        </div>
+    <UiDialog
+      v-if="logModal"
+      :title="`部署日志 #${logModal.id}`"
+      width="760px"
+      @close="logModal = null"
+    >
+      <div class="terminal" style="max-height: 60vh">
+        <div class="term-body" style="max-height: 56vh">{{ logModal.content }}</div>
       </div>
-    </div>
+      <template #footer>
+        <button class="btn ghost sm" @click="exportLog">导出日志</button>
+        <button class="btn ghost sm" @click="logModal = null">关闭</button>
+      </template>
+    </UiDialog>
   </div>
 </template>
 

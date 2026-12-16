@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref } from "vue";
+import { Activity, Pencil, Plus, Server as ServerIcon, Trash2 } from "lucide-vue-next";
 import { useAppStore } from "@/stores/app";
 import { useDialogs } from "@/stores/dialogs";
 import { api } from "@/ipc";
@@ -35,11 +36,11 @@ async function remove(s: Server) {
 
 function testText(s: Server): string {
   const t = tests[s.id];
-  if (!t) return "尚未测试连接，点击「测试连接」验证配置";
-  if (t.status === "testing") return "正在连接…";
+  if (!t) return "未检测连接";
+  if (t.status === "testing") return "检测中…";
   const r = t.result!;
   return r.ok
-    ? `✓ 连接成功 · ${r.latency_ms}ms${r.os_info ? " · " + r.os_info : ""}`
+    ? `✓ ${r.latency_ms}ms${r.os_info ? " · " + r.os_info : ""}`
     : `✕ ${r.message}`;
 }
 function testClass(s: Server): string {
@@ -52,12 +53,16 @@ function testClass(s: Server): string {
 <template>
   <div class="main">
     <div class="page-head">
-      <div>
-        <div class="page-title">服务器管理</div>
-        <div class="page-sub">SSH / 宝塔面板连接配置 · 凭据加密保存在 {{ credStore }}</div>
+      <div style="display: flex; align-items: center; gap: 10px">
+        <span class="page-title">服务器</span>
+        <span class="tag gray mono">{{ store.servers.length }}</span>
+        <span class="tag cyan" :title="`凭据加密保存在 ${credStore}`">安全凭据</span>
       </div>
       <div class="head-right">
-        <button class="btn primary" @click="modal = { mode: 'add' }">＋ 添加服务器</button>
+        <button class="btn primary sm" @click="modal = { mode: 'add' }">
+          <Plus :size="15" :stroke-width="2.2" />
+          添加服务器
+        </button>
       </div>
     </div>
 
@@ -98,13 +103,16 @@ function testClass(s: Server): string {
           <button class="btn ghost sm" :disabled="tests[s.id]?.status === 'testing'" @click="test(s)">
             {{ tests[s.id]?.status === "testing" ? "连接中…" : "测试连接" }}
           </button>
-          <button class="btn ghost sm" @click="store.openServerMonitor(s.id)">运行监控</button>
+          <button class="btn ghost sm" @click="store.openServerMonitor(s.id)">
+            <Activity :size="15" :stroke-width="2" />
+            监控
+          </button>
           <span class="spacer"></span>
           <button class="icon-btn" title="编辑" @click="modal = { mode: 'edit', server: s }">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5z" /></svg>
+            <Pencil :size="15" :stroke-width="1.9" />
           </button>
           <button class="icon-btn danger" title="删除" @click="remove(s)">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" /></svg>
+            <Trash2 :size="15" :stroke-width="1.9" />
           </button>
         </div>
       </div>
@@ -112,11 +120,14 @@ function testClass(s: Server): string {
 
     <div v-else-if="store.loaded" class="empty-state">
       <div class="e-icon">
-        <svg width="52" height="52" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="4" width="18" height="7" rx="2" /><rect x="3" y="13" width="18" height="7" rx="2" /><circle cx="7" cy="7.5" r=".5" fill="currentColor" /><circle cx="7" cy="16.5" r=".5" fill="currentColor" /></svg>
+        <ServerIcon :size="44" :stroke-width="1.5" />
       </div>
-      <div class="e-title">还没有服务器</div>
-      <div class="e-desc">添加一台 Linux 服务器（SSH 密码/私钥），或一个宝塔面板（API 密钥，无需 SSH），之后即可将项目产物一键部署上去。</div>
-      <button class="btn primary" @click="modal = { mode: 'add' }">＋ 添加服务器</button>
+      <div class="e-title">暂无服务器</div>
+      <div class="e-desc">支持 SSH（密码/私钥）与宝塔 API 接入</div>
+      <button class="btn primary" @click="modal = { mode: 'add' }">
+        <Plus :size="16" :stroke-width="2.2" />
+        添加服务器
+      </button>
     </div>
 
     <ServerModal

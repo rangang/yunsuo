@@ -1,9 +1,18 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { Copy, FolderOpen, MoreHorizontal, Package, Pencil, Play, Plus, RotateCcw, ScrollText, Server as ServerIcon, Settings2, Sparkles, Square, Trash2 } from "lucide-vue-next";
+import {
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuPortal,
+  DropdownMenuRoot,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "reka-ui";
 import { useAppStore } from "@/stores/app";
 import { useDeployStore, type StepState } from "@/stores/deploy";
 import { useDialogs } from "@/stores/dialogs";
-import { api, exportTextFile, onFileDrop, pickDirectory, pickFile } from "@/ipc";
+import { api, exportTextFile, onFileDrop } from "@/ipc";
 import {
   effectiveDeployMode,
   isPackageProject,
@@ -15,21 +24,27 @@ import {
 import ProjectModal from "@/components/ProjectModal.vue";
 import ProfileModal from "@/components/ProfileModal.vue";
 import ConfirmDeployModal from "@/components/ConfirmDeployModal.vue";
+import PackageExportModal from "@/components/PackageExportModal.vue";
 import RemoteLogDrawer from "@/components/RemoteLogDrawer.vue";
+import BorderBeam from "@/components/ui/BorderBeam.vue";
+import UiSelect, { type SelectOption } from "@/components/ui/UiSelect.vue";
 
 const store = useAppStore();
 const deployStore = useDeployStore();
 const dialogs = useDialogs();
+const emit = defineEmits<{ (e: "add-project"): void }>();
 const project = computed(() =>
-  store.view.kind === "project" ? store.projects.find((p) => p.id === (store.view as { id: number }).id) : undefined
+  store.view.kind === "project" && store.view.id !== null
+    ? store.projects.find((p) => p.id === (store.view as { id: number | null }).id)
+    : undefined
 );
 const isPkg = computed(() => (project.value ? isPackageProject(project.value) : false));
-const deployMode = computed(() => (project.value ? effectiveDeployMode(project.value) : "extract"));
 
 const editing = ref(false);
 const cloning = ref(false);
 const showProfile = ref(false);
 const showConfirm = ref(false);
+const showPackageModal = ref(false);
 const showRemoteLog = ref(false);
 
 /* ---------- 成品包 / 跳过构建状态（随组件按项目 ID 隔离挂载，绝不跨项目串联） ---------- */
@@ -39,7 +54,6 @@ const pkgInfo = ref<PackageInspectResult | null>(null);
 const pkgInspecting = ref(false);
 const pkgInspectError = ref("");
 const dragOver = ref(false);
-const savingDefaultPkg = ref(false);
 let inspectSeq = 0;
 let unlistenDrop: (() => void) | null = null;
 let disposed = false;
@@ -53,12 +67,6 @@ const effectivePackagePath = computed(() => {
 });
 
 const hasOverride = computed(() => !!packageOverride.value?.trim());
-const canSetAsDefault = computed(
-  () =>
-    isPkg.value &&
-    hasOverride.value &&
-    packageOverride.value!.trim() !== (project.value?.artifact_path.trim() ?? "")
-);
 const canDeployPackage = computed(() => {
   if (isPkg.value || hasOverride.value) {
     return (
@@ -107,53 +115,63 @@ function fmtSize(bytes: number): string {
   return `${(bytes / 1048576).toFixed(1)} MB`;
 }
 
-async function choosePackageFile() {
-  const path = await pickFile();
-  if (path) packageOverride.value = path;
-}
-
-async function choosePackageDir() {
-  const path = await pickDirectory();
-  if (path) packageOverride.value = path;
-}
-
-function clearOverride() {
-  packageOverride.value = null;
-}
-
-async function setOverrideAsDefault() {
-  if (!project.value || !packageOverride.value?.trim()) return;
-  savingDefaultPkg.value = true;
-  try {
-    const p = project.value;
-    await api.saveProject({
-      id: p.id,
-      name: p.name,
-      type: p.type,
-      source_type: p.source_type,
-      deploy_mode: p.deploy_mode,
-      local_path: p.local_path,
-      build_command: p.build_command,
-      artifact_path: packageOverride.value.trim(),
-      pre_build_command: p.pre_build_command,
-    });
-    packageOverride.value = null;
-    await store.refresh();
-  } catch (e) {
-    deployStore.pushLog(project.value.id, `更新默认包路径失败: ${String(e)}`, "error");
-  } finally {
-    savingDefaultPkg.value = false;
-  }
-}
-
 /* ---------- 部署配置 ---------- */
 const serverId = ref<number | null>(null);
 const envs = ref<string[]>(["default"]);
 const env = ref("default");
 const remoteDir = ref("");
 const profile = ref<DeployProfile | null>(null);
+const autoConfiguring = ref(false);
 const currentServer = computed(() => store.servers.find((s) => s.id === serverId.value) ?? null);
+const serverOptions = computed<SelectOption[]>(() =>
+  store.servers.map((s) => ({
+    label: s.name,
+    value: s.id,
+    sub: s.server_type === "bt" ? "宝塔面板" : s.host,
+  }))
+);
 let restoringTarget = false;
+
+function onSelectServer(val: string | number | null) {
+  if (typeof val === "number") {
+    serverId.value = val;
+  }
+}
+
+/** 切换到尚未配置过的新服务器时，一键自动探测并保存默认部署配置 */
+async function quickAutoConfigure() {
+  if (!project.value || !serverId.value || autoConfiguring.value) return;
+  autoConfiguring.value = true;
+  try {
+    const suggested = await api.suggestDeployProfile({
+      server_id: serverId.value,
+      project_name: project.value.name,
+      type: project.value.type,
+      deploy_mode: effectiveDeployMode(project.value),
+      source_type: project.value.source_type,
+    });
+    const saved = await api.saveProfile({
+      project_id: project.value.id,
+      server_id: serverId.value,
+      env_name: env.value,
+      remote_dir: suggested.remote_dir,
+      site_dir: suggested.site_dir || "current",
+      jar_name: suggested.jar_name,
+      restart_command: suggested.restart_command,
+      health_check_url: suggested.health_check_url,
+      backup_keep: suggested.backup_keep,
+      is_prod: suggested.is_prod,
+      strip_root: suggested.strip_root,
+      log_path: suggested.log_path,
+    });
+    profile.value = saved;
+    remoteDir.value = saved.remote_dir;
+  } catch (e) {
+    await dialogs.alert(`自动配置失败：${String(e)}`, "自动配置失败");
+  } finally {
+    autoConfiguring.value = false;
+  }
+}
 
 async function loadProfile() {
   if (serverId.value && project.value) {
@@ -210,20 +228,6 @@ watch(
   }
 );
 
-async function newEnv() {
-  const name = (await dialogs.prompt("新环境名称（如：测试 / 预发 / 生产）", "", "新建环境"))?.trim();
-  if (!name) return;
-  if (envs.value.includes(name)) {
-    env.value = name;
-    return;
-  }
-  envs.value.push(name);
-  env.value = name;
-  profile.value = null;
-  remoteDir.value = "";
-  showProfile.value = true;
-}
-
 async function exportLogs() {
   if (!project.value || logs.value.length === 0) return;
   const content = logs.value.map((l) => l.line).join("\n");
@@ -261,7 +265,6 @@ const progress = computed(() => deployState.value.progress);
 const result = computed(() => deployState.value.result);
 const running = computed(() => deployState.value.running);
 const mode = computed(() => deployState.value.mode);
-const elapsed = computed(() => deployState.value.elapsed);
 const termRef = ref<HTMLElement | null>(null);
 
 function scrollTermToBottom() {
@@ -285,6 +288,12 @@ function mergeSteps(...names: string[]): StepState {
 }
 
 const uiSteps = computed(() => {
+  if (mode.value === "package") {
+    return [
+      { label: "本地构建", ...mergeSteps("prepare", "build") },
+      { label: "导出成品包", ...mergeSteps("package") },
+    ];
+  }
   if (isPkg.value) {
     return [
       { label: "产物准备", ...mergeSteps("prepare", "package") },
@@ -362,6 +371,28 @@ async function doStart() {
   }
 }
 
+async function doStartPackage(payload: { outputDir: string; packageName: string; skipBuild: boolean }) {
+  showPackageModal.value = false;
+  if (!project.value) return;
+  deployStore.startRun(project.value.id, "package");
+  try {
+    await api.startPackage(project.value.id, payload.outputDir, {
+      skip_build: payload.skipBuild,
+      package_name: payload.packageName || null,
+    });
+  } catch (e) {
+    deployStore.failLocal(project.value.id, e);
+  }
+}
+
+async function openOutputLocation(path: string) {
+  try {
+    await api.revealPath(path);
+  } catch (e) {
+    await dialogs.alert(String(e), "无法打开文件位置");
+  }
+}
+
 async function rollbackLatest() {
   if (!project.value || !serverId.value) return;
   const ok = await dialogs.confirm("确定回滚到上一版本？\n将恢复最近一次备份并重启服务。", { title: "回滚确认", danger: true });
@@ -397,6 +428,7 @@ async function onProjectEdited() {
   packageOverride.value = null;
   skipBuild.value = false;
   await store.refresh();
+  await initTarget();
 }
 
 async function onProjectCloned(created?: Project) {
@@ -418,7 +450,13 @@ onMounted(async () => {
   }
   const unlisten = await onFileDrop((ev) => {
     const blocked =
-      running.value || editing.value || cloning.value || showProfile.value || showConfirm.value || showRemoteLog.value;
+      running.value ||
+      editing.value ||
+      cloning.value ||
+      showProfile.value ||
+      showConfirm.value ||
+      showPackageModal.value ||
+      showRemoteLog.value;
     if (blocked) {
       dragOver.value = false;
       return;
@@ -451,213 +489,224 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="main" style="position: relative" v-if="project">
+  <div v-if="!project && store.loaded" class="main">
+    <div class="empty-state">
+      <div class="e-title">暂无部署项目</div>
+      <div class="e-desc">添加前端、Java 或成品包项目后，即可一键构建、上传与原子发布</div>
+      <button class="btn primary" @click="emit('add-project')">
+        <Plus :size="16" :stroke-width="2.2" />
+        添加项目
+      </button>
+    </div>
+  </div>
+
+  <div class="main deploy-main" style="position: relative" v-else-if="project">
     <div v-if="dragOver" class="drop-overlay">
       <div class="drop-box">
-        <div class="drop-title">松开鼠标即可选为本次待部署成品包</div>
-        <div class="drop-sub">支持文件夹、.zip、.tar.gz / .tgz、.jar、.war 或任意单文件</div>
+        <div class="drop-title">松开即可载入待部署包</div>
+        <div class="drop-sub mono">DIR · .zip · .tar.gz · .jar · .war</div>
       </div>
     </div>
 
-    <div class="page-head">
-      <div>
-        <div style="display: flex; align-items: center; gap: 10px">
+    <div class="page-head" style="margin-bottom: 10px">
+      <div style="min-width: 0">
+        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
           <span class="page-title">{{ project.name }}</span>
           <span class="tag" :class="typeTagClass">{{ typeLabel }}</span>
           <span v-if="isPkg" class="tag green">成品包</span>
-          <span v-if="profile?.is_prod" class="tag red">生产</span>
+          <span v-if="profile?.is_prod" class="tag red">PROD</span>
           <span v-if="result" class="tag" :class="result.ok ? 'green' : result.cancelled ? 'yellow' : 'red'">
-            {{ result.ok ? (mode === "rollback" ? "回滚成功" : "部署成功") : result.cancelled ? "已取消" : (mode === "rollback" ? "回滚失败" : "部署失败") }}
+            {{
+              result.ok
+                ? mode === "rollback"
+                  ? "回滚成功"
+                  : mode === "package"
+                    ? "打包成功"
+                    : "部署成功"
+                : result.cancelled
+                  ? "已取消"
+                  : mode === "rollback"
+                    ? "回滚失败"
+                    : mode === "package"
+                      ? "打包失败"
+                      : "部署失败"
+            }}
           </span>
         </div>
-        <div class="page-sub mono">
-          {{ isPkg ? (project.artifact_path || "未固定默认包 · 发版前点击选择或直接拖拽包到窗口") : project.local_path }}
+        <div class="page-sub mono" style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis">
+          {{ isPkg ? (project.artifact_path || "未指定默认包 · 可选包或直接拖入窗口") : project.local_path }}
         </div>
       </div>
       <div class="head-right">
-        <button class="btn ghost sm" :disabled="!serverId" @click="showRemoteLog = true">运行日志</button>
-        <button class="btn ghost sm" :disabled="running || !serverId" @click="showProfile = true">部署配置</button>
-        <button class="btn ghost sm" :disabled="running" @click="editing = true">编辑项目</button>
-        <button class="btn ghost sm" :disabled="running" @click="cloning = true">克隆</button>
-        <button class="btn danger-ghost sm" :disabled="running" @click="remove">删除</button>
+        <button v-if="!isPkg" class="btn ghost sm" :disabled="running" @click="showPackageModal = true">
+          <Package :size="15" :stroke-width="2" />
+          {{ running && mode === "package" ? "打包中…" : "仅打包" }}
+        </button>
+        <button class="btn ghost sm" :disabled="running || !serverId || !remoteDir.trim()" @click="rollbackLatest">
+          <RotateCcw :size="15" :stroke-width="2" />
+          {{ running && mode === "rollback" ? "回滚中…" : "回滚" }}
+        </button>
+        <button v-if="running" class="btn danger-ghost sm" @click="cancel">
+          <Square :size="13" fill="currentColor" :stroke-width="2" />
+          取消
+        </button>
+        <button
+          class="btn primary sm"
+          :disabled="running || !serverId || !remoteDir.trim() || !canDeployPackage"
+          @click="start"
+        >
+          <Play :size="14" fill="currentColor" :stroke-width="2" />
+          {{ running && mode === "deploy" ? "部署中…" : result ? "再次部署" : "一键部署" }}
+        </button>
+        <DropdownMenuRoot>
+          <DropdownMenuTrigger as-child>
+            <button class="btn ghost sm icon-only" title="更多操作" aria-label="更多操作">
+              <MoreHorizontal :size="18" :stroke-width="2" />
+            </button>
+          </DropdownMenuTrigger>
+          <DropdownMenuPortal>
+            <DropdownMenuContent class="deploy-more-menu" :side-offset="6" align="end">
+              <DropdownMenuItem class="deploy-more-item" :disabled="!serverId" @select="showRemoteLog = true">
+                <ScrollText :size="15" :stroke-width="1.9" />
+                <span>运行日志</span>
+              </DropdownMenuItem>
+              <DropdownMenuItem class="deploy-more-item" :disabled="running || !serverId" @select="showProfile = true">
+                <Settings2 :size="15" :stroke-width="1.9" />
+                <span>部署配置</span>
+              </DropdownMenuItem>
+              <DropdownMenuItem class="deploy-more-item" :disabled="running" @select="editing = true">
+                <Pencil :size="15" :stroke-width="1.9" />
+                <span>编辑项目</span>
+              </DropdownMenuItem>
+              <DropdownMenuItem class="deploy-more-item" :disabled="running" @select="cloning = true">
+                <Copy :size="15" :stroke-width="1.9" />
+                <span>克隆项目</span>
+              </DropdownMenuItem>
+              <DropdownMenuSeparator class="deploy-more-sep" />
+              <DropdownMenuItem class="deploy-more-item danger" :disabled="running" @select="remove">
+                <Trash2 :size="15" :stroke-width="1.9" />
+                <span>删除项目</span>
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenuPortal>
+        </DropdownMenuRoot>
       </div>
     </div>
 
-    <div class="target-card">
-      <div class="t-row">
-        <span class="t-label">目标服务器</span>
-        <select v-model="serverId" class="input" style="flex: 1" :disabled="running">
-          <option v-for="s in store.servers" :key="s.id" :value="s.id">
-            {{ s.name }}（{{ s.server_type === "bt" ? s.panel_url : `${s.username}@${s.host}:${s.port}` }}）
-          </option>
-        </select>
-        <span class="t-label" style="margin-left: 14px">环境</span>
-        <select v-model="env" class="input" style="width: 130px" :disabled="running">
-          <option v-for="e in envs" :key="e" :value="e">{{ e === "default" ? "默认" : e }}</option>
-        </select>
-        <button class="btn ghost sm" :disabled="running" title="新建环境" @click="newEnv">＋</button>
-      </div>
-      <div class="t-row">
-        <span class="t-label">远程目录</span>
-        <input v-model="remoteDir" class="input mono" style="flex: 1" placeholder="/var/www/myapp" :disabled="running" />
-      </div>
-
-      <!-- 成品包直传项目：待部署成品包卡片条 -->
-      <div v-if="isPkg" class="pkg-bar" :class="{ missing: !!pkgInspectError || (pkgInfo && !pkgInfo.exists), empty: !effectivePackagePath }">
-        <div class="pkg-main">
-          <template v-if="effectivePackagePath">
-            <div class="pkg-head">
-              <span class="pkg-name mono">{{ pkgInfo?.name ?? effectivePackagePath }}</span>
-              <span v-if="pkgInfo" class="tag blue">{{ pkgInfo.format_label }}</span>
-              <span v-if="hasOverride" class="tag yellow">本次临时包</span>
-              <span v-else class="tag gray">默认包</span>
-              <span v-if="pkgInfo?.exists" class="pkg-meta mono">
-                {{ fmtSize(pkgInfo.size_bytes) }}<template v-if="pkgInfo.modified_at"> · {{ pkgInfo.modified_at }}</template>
-              </span>
-              <span v-else-if="pkgInspecting" class="pkg-meta">读取中…</span>
-              <span v-else-if="pkgInspectError" class="pkg-err">探测失败：{{ pkgInspectError }}</span>
-              <span v-else-if="pkgInfo && !pkgInfo.exists" class="pkg-err">文件或目录不存在，请重新选择</span>
-            </div>
-            <div class="pkg-path mono">{{ effectivePackagePath }}</div>
-          </template>
-          <template v-else>
-            <div class="pkg-empty-tip">尚未选择待部署成品包 — 点击右侧按钮选择，或直接将文件 / 文件夹拖入窗口</div>
-          </template>
-        </div>
-        <div class="pkg-actions">
-          <button class="btn ghost sm" :disabled="running" @click="choosePackageFile">选文件…</button>
-          <button class="btn ghost sm" :disabled="running" @click="choosePackageDir">选目录…</button>
-          <button
-            v-if="canSetAsDefault"
-            class="btn ghost sm"
-            :disabled="running || savingDefaultPkg"
-            @click="setOverrideAsDefault"
-          >
-            {{ savingDefaultPkg ? "保存中…" : "设为默认" }}
-          </button>
-          <button v-if="hasOverride" class="btn ghost sm" :disabled="running" @click="clearOverride">
-            {{ project.artifact_path ? "恢复默认" : "清除" }}
-          </button>
-        </div>
+    <!-- 部署目标栏：一眼看清当前部署的服务器与远程目录，支持一键切换与自动配置 -->
+    <div class="target-bar" style="margin-bottom: 10px">
+      <div class="target-bar-item">
+        <ServerIcon :size="14" :stroke-width="2" class="target-bar-icon" />
+        <span class="target-bar-label">目标服务器</span>
+        <template v-if="store.servers.length > 0">
+          <UiSelect
+            :model-value="serverId"
+            :options="serverOptions"
+            :disabled="running"
+            placeholder="选择服务器"
+            width="210px"
+            @change="onSelectServer"
+          />
+        </template>
+        <button
+          v-else
+          type="button"
+          class="btn ghost sm"
+          @click="store.view = { kind: 'servers' }"
+        >
+          去添加服务器
+        </button>
       </div>
 
-      <!-- 源码项目：临时包覆写提示条（仅在用户临时选包或拖入包时展示） -->
-      <div v-else-if="hasOverride" class="pkg-bar" :class="{ missing: !!pkgInspectError || (pkgInfo && !pkgInfo.exists) }">
-        <div class="pkg-main">
-          <div class="pkg-head">
-            <span class="tag yellow">本次临时包（自动跳过构建）</span>
-            <span class="pkg-name mono">{{ pkgInfo?.name ?? packageOverride }}</span>
-            <span v-if="pkgInfo?.exists" class="pkg-meta mono">
-              {{ pkgInfo.format_label }} · {{ fmtSize(pkgInfo.size_bytes) }}
-            </span>
-            <span v-else-if="pkgInspecting" class="pkg-meta">读取中…</span>
-            <span v-else-if="pkgInspectError" class="pkg-err">探测失败：{{ pkgInspectError }}</span>
-            <span v-else-if="pkgInfo && !pkgInfo.exists" class="pkg-err">路径不存在</span>
-          </div>
-          <div class="pkg-path mono">{{ packageOverride }}</div>
-        </div>
-        <div class="pkg-actions">
-          <button class="btn ghost sm" :disabled="running" @click="choosePackageFile">换文件…</button>
-          <button class="btn ghost sm" :disabled="running" @click="choosePackageDir">换目录…</button>
-          <button class="btn ghost sm" :disabled="running" @click="clearOverride">恢复源码构建</button>
-        </div>
-      </div>
-
-      <div class="t-row t-meta">
-        <template v-if="isPkg">
-          <span>部署方式 <b>{{ deployMode === "extract" ? "解压覆盖目录" : "单文件原子替换" }}</b></span>
-          <span v-if="deployMode === 'extract'">目标子目录 <b class="mono">{{ profile?.site_dir || "current" }}</b></span>
-          <span v-else>目标文件名 <b class="mono">{{ profile?.jar_name || pkgInfo?.name || "沿用原文件名" }}</b></span>
+      <div v-if="serverId" class="target-bar-meta">
+        <template v-if="remoteDir.trim()">
+          <span class="target-bar-label">远程目录</span>
+          <span class="target-bar-path mono" :title="remoteDir">{{ remoteDir }}</span>
         </template>
         <template v-else>
-          <span>构建命令 <b class="mono">{{ project.build_command }}</b></span>
-          <span>产物 <b class="mono">{{ project.artifact_path }}</b></span>
-          <label class="skip-check" :class="{ disabled: running || hasOverride }">
-            <input v-model="skipBuild" type="checkbox" :disabled="running || hasOverride" />
-            跳过构建（直接部署已有产物）
-          </label>
-          <button v-if="!hasOverride" class="link-btn" :disabled="running" @click="choosePackageFile">临时选包…</button>
+          <span class="target-bar-warn">该服务器尚未配置部署目录</span>
+          <button
+            type="button"
+            class="btn primary sm"
+            :disabled="running || autoConfiguring"
+            @click="quickAutoConfigure"
+          >
+            <Sparkles :size="13" :stroke-width="2" />
+            {{ autoConfiguring ? "自动配置中" : "一键自动配置" }}
+          </button>
         </template>
-        <span v-if="running || elapsed" style="margin-left: auto">已用时 <b class="mono">{{ fmtElapsed(elapsed) }}</b></span>
+      </div>
+
+      <div v-if="serverId" class="target-bar-actions">
+        <button
+          type="button"
+          class="btn ghost sm"
+          :disabled="running"
+          @click="showProfile = true"
+        >
+          <Settings2 :size="14" :stroke-width="2" />
+          部署配置
+        </button>
       </div>
     </div>
 
-    <div class="steps">
+    <div class="steps" style="margin-bottom: 12px">
+      <BorderBeam :active="running" :duration="5" />
       <template v-for="(s, i) in uiSteps" :key="s.label">
         <div class="step" :class="s.status">
           <div class="s-circle">{{ s.status === "done" ? "✓" : s.status === "failed" ? "✕" : i + 1 }}</div>
           <div class="s-label">{{ s.label }}</div>
-          <div class="s-state">{{ s.detail ?? (s.status === "running" ? "进行中" : s.status === "pending" ? "等待" : "") }}</div>
+          <div v-if="s.detail" class="s-state">{{ s.detail }}</div>
         </div>
-        <div v-if="i < uiSteps.length - 1" class="step-line" :class="{ done: s.status === 'done' }"></div>
+        <div
+          v-if="i < uiSteps.length - 1"
+          class="step-line"
+          :class="{ done: s.status === 'done', running: s.status === 'running' }"
+        ></div>
       </template>
+      <div v-if="progress" class="upload-rail" aria-hidden="true">
+        <div class="upload-rail-fill" :class="{ done: pct >= 100 }" :style="{ width: pct + '%' }"></div>
+      </div>
     </div>
 
-    <div v-if="result" class="result-banner" :class="result.ok ? 'ok' : result.cancelled ? 'cancel' : 'fail'">
+    <div v-if="result" class="result-banner" style="margin-bottom: 12px" :class="result.ok ? 'ok' : result.cancelled ? 'cancel' : 'fail'">
       <b>{{ result.ok ? "✓" : result.cancelled ? "○" : "✕" }}</b>
       <span>{{ result.message }}</span>
-      <button v-if="!result.ok && !result.cancelled && mode === 'deploy'" class="btn danger-ghost sm" style="margin-left: auto" @click="rollbackLatest">立即回滚</button>
-      <span v-else-if="result.duration_ms" style="margin-left: auto" class="mono">{{ fmtElapsed(result.duration_ms) }}</span>
+      <button
+        v-if="result.ok && mode === 'package' && result.output_path"
+        class="btn ghost sm"
+        style="margin-left: auto"
+        @click="openOutputLocation(result.output_path)"
+      >
+        <FolderOpen :size="14" :stroke-width="2" />
+        打开所在目录
+      </button>
+      <button v-else-if="!result.ok && !result.cancelled && mode === 'deploy'" class="btn danger-ghost sm" style="margin-left: auto" @click="rollbackLatest">立即回滚</button>
+      <span v-if="result.duration_ms" :style="{ marginLeft: (result.ok && mode === 'package' && result.output_path) || (!result.ok && !result.cancelled && mode === 'deploy') ? '8px' : 'auto' }" class="mono">{{ fmtElapsed(result.duration_ms) }}</span>
     </div>
 
-    <div class="terminal" style="flex: 1; min-height: 220px">
+    <div class="terminal" style="flex: 1; min-height: 240px">
       <div class="term-head">
-        <span class="t-dot" style="background: #f85149"></span>
-        <span class="t-dot" style="background: #d29922"></span>
-        <span class="t-dot" style="background: #3fb950"></span>
-        <span style="margin-left: 6px">实时日志{{ mode === "rollback" && running ? " — 回滚" : "" }}</span>
+        <span class="dot" :class="running ? 'blue pulse' : logs.length ? 'green' : 'gray'"></span>
+        <span class="mono" style="font-weight: 600; letter-spacing: 0.4px">
+          {{ mode === "rollback" && running ? "ROLLBACK STREAM" : mode === "package" ? "PACKAGE STREAM" : "DEPLOY STREAM" }}
+        </span>
+        <span v-if="progress" class="mono" style="margin-left: 10px; font-size: 11px; color: var(--cyan)">
+          {{ fmtBytes(progress.uploaded) }} / {{ fmtBytes(progress.total) }}
+          <template v-if="pct < 100"> · {{ fmtBytes(progress.speed_bps) }}/s</template>
+        </span>
         <span style="margin-left: auto; display: flex; gap: 12px; align-items: center">
+          <span v-if="store.servers.length === 0 || !canDeployPackage" style="font-size: 11.5px; color: var(--yellow)">
+            {{ store.servers.length === 0 ? (isPkg ? "请先添加服务器" : "未添加服务器（可仅打包）") : "请先选择有效成品包" }}
+          </span>
           <span class="link" :style="{ opacity: logs.length ? 1 : 0.4 }" @click="exportLogs">导出</span>
-          <span style="color: var(--faint)">{{ logs.length }} 行</span>
+          <span class="mono" style="color: var(--faint)">{{ logs.length }} 行</span>
         </span>
       </div>
       <div ref="termRef" class="term-body">
-        <div v-if="logs.length === 0" class="ln lv-muted">
-          {{
-            isPkg
-              ? "选择成品包与目标服务器后，点击「一键部署」，上传与部署日志将在此实时显示。"
-              : "选择目标服务器与远程目录后，点击「一键部署」，构建、上传与部署日志将在此实时显示。"
-          }}
-        </div>
+        <div v-if="logs.length === 0" class="ln lv-muted">就绪 · 等待部署指令</div>
         <div v-for="(l, i) in logs" :key="i" class="ln" :class="'lv-' + l.level">{{ l.line }}</div>
       </div>
-    </div>
-
-    <div v-if="progress" class="card" style="margin-top: 14px; padding: 13px 18px">
-      <div class="progress-row">
-        <span style="font-size: 12.5px; color: var(--muted); width: 130px">
-          {{ pct >= 100 ? "上传完成" : "产物上传中" }}
-        </span>
-        <div class="progress-track">
-          <div class="progress-fill" :class="{ green: pct >= 100 }" :style="{ width: pct + '%' }"></div>
-        </div>
-        <span class="mono" style="font-size: 12.5px; width: 210px; text-align: right" :style="{ color: pct >= 100 ? 'var(--green)' : 'var(--blue)' }">
-          {{ fmtBytes(progress.uploaded) }} / {{ fmtBytes(progress.total) }}<template v-if="pct < 100"> · {{ fmtBytes(progress.speed_bps) }}/s</template>
-        </span>
-      </div>
-    </div>
-
-    <div style="display: flex; align-items: center; gap: 12px; margin-top: 16px">
-      <button
-        class="btn primary lg"
-        :disabled="running || !serverId || !remoteDir.trim() || !canDeployPackage"
-        @click="start"
-      >
-        {{ running && mode === "deploy" ? "部署中…" : result ? "再次部署" : "一键部署" }}
-      </button>
-      <button v-if="running" class="btn danger-ghost lg" @click="cancel">取消</button>
-      <button class="btn ghost lg" :disabled="running || !serverId || !remoteDir.trim()" @click="rollbackLatest">
-        {{ running && mode === "rollback" ? "回滚中…" : "回滚上一版本" }}
-      </button>
-      <span style="margin-left: auto; font-size: 12.5px; color: var(--faint)">
-        {{
-          store.servers.length === 0
-            ? "请先在「服务器」页添加服务器"
-            : !canDeployPackage
-              ? "请先选择有效的成品包文件或文件夹"
-              : "备份 → 原子替换 → 重启 → 健康检查，失败可一键回滚"
-        }}
-      </span>
     </div>
 
     <ProjectModal v-if="editing" :project="project" @close="editing = false" @saved="onProjectEdited" />
@@ -682,6 +731,12 @@ onUnmounted(() => {
       @cancel="showConfirm = false"
       @confirm="doStart"
     />
+    <PackageExportModal
+      v-if="showPackageModal"
+      :project="project"
+      @close="showPackageModal = false"
+      @confirm="doStartPackage"
+    />
     <RemoteLogDrawer
       v-if="showRemoteLog && currentServer"
       :server-id="currentServer.id"
@@ -703,43 +758,87 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.target-card {
-  background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
-  padding: 14px 16px; margin-bottom: 16px; display: flex; flex-direction: column; gap: 10px;
+.target-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-radius: 9px;
+  background: var(--panel);
+  border: 1px solid var(--border);
 }
-.t-row { display: flex; align-items: center; gap: 10px; }
-.t-label { font-size: 12.5px; color: var(--muted); font-weight: 600; width: 70px; flex: none; }
-.t-meta { font-size: 12px; color: var(--faint); gap: 18px; padding-top: 6px; border-top: 1px dashed var(--border); flex-wrap: wrap; }
-.t-meta b { color: var(--muted); font-weight: 600; }
 
-.pkg-bar {
-  display: flex; align-items: center; gap: 12px;
-  padding: 10px 12px; border-radius: 8px;
-  background: var(--elev); border: 1px dashed var(--border-light);
+.target-bar-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
-.pkg-bar.empty { border-color: rgba(88, 166, 255, 0.45); }
-.pkg-bar.missing { border-color: rgba(248, 81, 73, 0.55); background: var(--red-dim); }
-.pkg-main { flex: 1; min-width: 0; }
-.pkg-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.pkg-name { font-size: 13px; font-weight: 600; color: var(--text); }
-.pkg-meta { font-size: 11.5px; color: var(--muted); }
-.pkg-err { font-size: 12px; color: var(--red); font-weight: 600; }
-.pkg-path { font-size: 11.5px; color: var(--faint); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.pkg-empty-tip { font-size: 12.5px; color: var(--muted); }
-.pkg-actions { display: flex; align-items: center; gap: 6px; flex: none; }
 
-.skip-check {
-  display: inline-flex; align-items: center; gap: 6px;
-  color: var(--muted); cursor: pointer; user-select: none;
+.target-bar-icon {
+  color: var(--cyan);
+  flex-shrink: 0;
 }
-.skip-check input { width: 14px; height: 14px; accent-color: var(--blue); cursor: pointer; }
-.skip-check.disabled { opacity: 0.5; cursor: not-allowed; }
-.link-btn {
-  background: none; border: none; padding: 0; color: var(--blue);
-  font-size: 12px; cursor: pointer; font-family: inherit;
+
+.target-bar-label {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
 }
-.link-btn:hover:not(:disabled) { text-decoration: underline; }
-.link-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+.target-bar-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.target-bar-path {
+  font-size: 12px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.target-bar-warn {
+  font-size: 12px;
+  color: var(--yellow);
+  white-space: nowrap;
+}
+
+.target-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.icon-only {
+  padding: 0;
+  width: 30px;
+  justify-content: center;
+}
+
+.upload-rail {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: var(--elev);
+}
+.upload-rail-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--blue-deep), var(--cyan));
+  transition: width 0.16s linear;
+}
+.upload-rail-fill.done {
+  background: var(--green);
+}
 
 .drop-overlay {
   position: absolute; inset: 12px; z-index: 40;
@@ -754,4 +853,61 @@ onUnmounted(() => {
 }
 .drop-title { font-size: 16px; font-weight: 700; color: var(--blue); }
 .drop-sub { font-size: 12.5px; color: var(--muted); margin-top: 6px; }
+</style>
+
+<style>
+.deploy-more-menu {
+  z-index: 200;
+  min-width: 148px;
+  padding: 4px;
+  background: var(--panel);
+  border: 1px solid var(--border-light);
+  border-radius: 9px;
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.36);
+  animation: deployMoreIn 0.14s cubic-bezier(0.22, 1, 0.36, 1);
+}
+@keyframes deployMoreIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+.deploy-more-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  color: var(--muted);
+  cursor: pointer;
+  outline: none;
+  user-select: none;
+  transition: background 0.1s, color 0.1s;
+}
+.deploy-more-item[data-highlighted] {
+  background: var(--hover);
+  color: var(--text);
+}
+.deploy-more-item[data-disabled] {
+  opacity: 0.4;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+.deploy-more-item.danger {
+  color: var(--red);
+}
+.deploy-more-item.danger[data-highlighted] {
+  background: var(--red-dim);
+  color: var(--red);
+}
+.deploy-more-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border);
+}
 </style>

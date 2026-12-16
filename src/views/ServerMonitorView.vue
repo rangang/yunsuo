@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
+import { Plus, RefreshCw } from "lucide-vue-next";
 import { api } from "@/ipc";
 import { useAppStore } from "@/stores/app";
 import { useDialogs } from "@/stores/dialogs";
@@ -20,13 +21,24 @@ import {
 } from "@/ipc/types";
 import RemoteServiceModal, { type RemoteServicePrefill } from "@/components/RemoteServiceModal.vue";
 import RemoteLogDrawer from "@/components/RemoteLogDrawer.vue";
+import TelemetryOscilloscope, { type TelemetrySample } from "@/components/TelemetryOscilloscope.vue";
+import TelemetryKpiCard from "@/components/TelemetryKpiCard.vue";
+import UiCheckbox from "@/components/ui/UiCheckbox.vue";
 
 type TabKind = "services" | "processes" | "systemd" | "docker";
+
+const MAX_SAMPLES = 40;
 
 const store = useAppStore();
 const dialogs = useDialogs();
 
-const selectedServerId = ref<number | null>(null);
+const selectedServerId = computed({
+  get: () => store.monitorServerId,
+  set: (v) => {
+    store.monitorServerId = v;
+  },
+});
+
 const currentServer = computed(
   () => store.servers.find((s) => s.id === selectedServerId.value) ?? null
 );
@@ -34,10 +46,39 @@ const isBtServer = computed(() => currentServer.value?.server_type === "bt");
 
 const snapshot = ref<ServerSnapshot | null>(null);
 const loading = ref(false);
+const pulsing = ref(false);
 const acting = ref(false);
 const error = ref("");
 const activeTab = ref<TabKind>("services");
-const autoRefreshSec = ref(0);
+const autoRefreshSec = ref(5);
+
+// 按服务器 ID 隔离保存真实采样历史，切换节点不丢失波形
+const sampleMap = reactive<Record<number, TelemetrySample[]>>({});
+
+const currentSamples = computed<TelemetrySample[]>(() => {
+  const sid = selectedServerId.value;
+  if (!sid) return [];
+  return sampleMap[sid] ?? [];
+});
+
+function pushSample(sid: number, snap: ServerSnapshot) {
+  if (!sampleMap[sid]) sampleMap[sid] = [];
+  const arr = sampleMap[sid];
+  // 截取 HH:MM:SS 紧凑时间展示
+  const shortTs = snap.sampled_at.includes(" ")
+    ? snap.sampled_at.split(" ").pop() || snap.sampled_at
+    : snap.sampled_at;
+  arr.push({
+    ts: shortTs,
+    cpu: snap.system.cpu_percent,
+    mem: snap.system.mem_percent,
+  });
+  if (arr.length > MAX_SAMPLES) arr.shift();
+}
+
+const isLiveStreaming = computed(
+  () => !isBtServer.value && autoRefreshSec.value > 0 && !!snapshot.value
+);
 
 const actionBanner = ref<(ServerActionResult & { showOutput: boolean }) | null>(null);
 
@@ -66,6 +107,18 @@ const logDrawer = ref<{
   onSaveDefault?: (spec: string) => Promise<boolean>;
 } | null>(null);
 
+// 窄屏打开日志抽屉时自动折叠左侧上下文栏，关闭后恢复
+let autoCollapsedForLog = false;
+watch(logDrawer, (next, prev) => {
+  if (next && !prev && window.innerWidth < 1320 && !store.sidebarCollapsed) {
+    store.sidebarCollapsed = true;
+    autoCollapsedForLog = true;
+  } else if (!next && prev && autoCollapsedForLog) {
+    store.sidebarCollapsed = false;
+    autoCollapsedForLog = false;
+  }
+});
+
 let refreshSeq = 0;
 let refreshInFlight = false;
 let actionSeq = 0;
@@ -76,11 +129,11 @@ let hasPickedInitialTab = false;
 
 const categoryMeta: Record<ServiceCategory, { label: string; tagClass: string }> = {
   nginx: { label: "Nginx", tagClass: "green" },
-  nacos: { label: "Nacos", tagClass: "blue" },
+  nacos: { label: "Nacos", tagClass: "cyan" },
   java: { label: "Java", tagClass: "purple" },
   python: { label: "Python", tagClass: "yellow" },
-  node: { label: "Node·前端", tagClass: "blue" },
-  database: { label: "数据库", tagClass: "red" },
+  node: { label: "Node", tagClass: "blue" },
+  database: { label: "DB", tagClass: "red" },
   other: { label: "其他", tagClass: "gray" },
 };
 
@@ -92,6 +145,13 @@ const categoryOrder: ServiceCategory[] = [
   "node",
   "database",
   "other",
+];
+
+const refreshOptions = [
+  { label: "3s", sec: 3 },
+  { label: "5s", sec: 5 },
+  { label: "10s", sec: 10 },
+  { label: "暂停", sec: 0 },
 ];
 
 function clearTimers() {
@@ -120,12 +180,31 @@ function resetAutoRefresh() {
   }, autoRefreshSec.value * 1000);
 }
 
+function syncGlobalStatus(snap: ServerSnapshot) {
+  const srv = currentServer.value;
+  if (!srv) return;
+  store.updateTelemetrySummary({
+    serverId: srv.id,
+    serverName: srv.name,
+    host: srv.server_type === "bt" ? (srv.panel_url ?? "") : `${srv.host}:${srv.port}`,
+    protocol: srv.server_type === "bt" ? "BT API" : "SSH",
+    latencyMs: snap.latency_ms,
+    sampledAt: snap.sampled_at.includes(" ")
+      ? snap.sampled_at.split(" ").pop() || snap.sampled_at
+      : snap.sampled_at,
+    live: !isBtServer.value && autoRefreshSec.value > 0,
+    cpuPercent: snap.system.cpu_percent,
+  });
+}
+
 async function refresh(silent = false) {
   const sid = selectedServerId.value;
   if (!sid) return;
   const seq = ++refreshSeq;
   refreshInFlight = true;
-  if (!silent) {
+  if (silent) {
+    pulsing.value = true;
+  } else {
     loading.value = true;
     error.value = "";
   }
@@ -133,6 +212,8 @@ async function refresh(silent = false) {
     const snap = await api.getServerSnapshot(sid);
     if (disposed || seq !== refreshSeq || sid !== selectedServerId.value) return;
     snapshot.value = snap;
+    pushSample(sid, snap);
+    syncGlobalStatus(snap);
     error.value = "";
     if (!hasPickedInitialTab) {
       hasPickedInitialTab = true;
@@ -152,6 +233,7 @@ async function refresh(silent = false) {
     if (!disposed && seq === refreshSeq) {
       refreshInFlight = false;
       loading.value = false;
+      pulsing.value = false;
     }
   }
 }
@@ -164,7 +246,15 @@ function initSelectedServer() {
   }
   const preferred = store.monitorServerId;
   const valid = preferred && store.servers.some((s) => s.id === preferred);
-  selectedServerId.value = valid ? preferred : store.servers[0].id;
+  const nextId = valid ? preferred : store.servers[0].id;
+  if (selectedServerId.value !== nextId) {
+    selectedServerId.value = nextId;
+  } else if (nextId && !snapshot.value && !loading.value) {
+    const srv = store.servers.find((s) => s.id === nextId);
+    autoRefreshSec.value = srv?.server_type === "bt" ? 0 : 5;
+    refresh(false);
+    resetAutoRefresh();
+  }
 }
 
 watch(selectedServerId, (id, prev) => {
@@ -173,7 +263,8 @@ watch(selectedServerId, (id, prev) => {
   refreshInFlight = false;
   actionSeq += 1;
   acting.value = false;
-  autoRefreshSec.value = 0;
+  const srv = store.servers.find((s) => s.id === id);
+  autoRefreshSec.value = srv?.server_type === "bt" ? 0 : 5;
   snapshot.value = null;
   error.value = "";
   actionBanner.value = null;
@@ -183,8 +274,8 @@ watch(selectedServerId, (id, prev) => {
   procQuery.value = "";
   hasPickedInitialTab = false;
   if (id) {
-    store.monitorServerId = id;
     refresh(false);
+    resetAutoRefresh();
   }
 });
 
@@ -194,6 +285,7 @@ watch(autoRefreshSec, () => {
     return;
   }
   resetAutoRefresh();
+  if (snapshot.value) syncGlobalStatus(snapshot.value);
 });
 
 watch(
@@ -201,15 +293,6 @@ watch(
   () => {
     if (!selectedServerId.value || !store.servers.some((s) => s.id === selectedServerId.value)) {
       initSelectedServer();
-    }
-  }
-);
-
-watch(
-  () => store.monitorServerId,
-  (id) => {
-    if (id && id !== selectedServerId.value && store.servers.some((s) => s.id === id)) {
-      selectedServerId.value = id;
     }
   }
 );
@@ -279,15 +362,9 @@ function fmtUptime(secs: number | null): string {
   const d = Math.floor(secs / 86400);
   const h = Math.floor((secs % 86400) / 3600);
   const m = Math.floor((secs % 3600) / 60);
-  if (d > 0) return `${d}天 ${h}小时`;
-  if (h > 0) return `${h}小时 ${m}分`;
-  return `${Math.max(1, m)}分钟`;
-}
-
-function barLevel(pct: number): string {
-  if (pct >= 85) return "danger";
-  if (pct >= 70) return "warn";
-  return "normal";
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${Math.max(1, m)}m`;
 }
 
 function isProtectedSystemdUnit(unit: string): boolean {
@@ -370,7 +447,7 @@ function onNginxReload() {
     { kind: "nginx_reload" },
     {
       title: "校验并重载 Nginx",
-      message: `服务器：${currentServer.value?.name}\n将先执行 nginx -t 校验语法，通过后执行 reload（无语法错误不会中断连接）。确定继续？`,
+      message: `服务器：${currentServer.value?.name}\n先执行 nginx -t 校验语法，通过后执行 reload。确定继续？`,
       danger: false,
     }
   );
@@ -403,7 +480,7 @@ function canStopRemoteService(item: RemoteServiceStatus): { enabled: boolean; mo
     }
   }
   if (item.pids.length > 1) {
-    return { enabled: false, mode: "disabled", tip: "匹配到多个进程且未配置停止命令，请编辑填写停止命令或到运行进程页按 PID 操作" };
+    return { enabled: false, mode: "disabled", tip: "匹配到多个进程且未配置停止命令，请编辑填写停止命令或按 PID 操作" };
   }
   return { enabled: false, mode: "disabled", tip: "未配置停止命令" };
 }
@@ -427,7 +504,7 @@ function onRemoteServiceOp(item: RemoteServiceStatus, op: "start" | "stop" | "re
     op === "start"
       ? undefined
       : {
-          title: `${opText}常用服务`,
+          title: `${opText}固定服务`,
           message: `服务器：${currentServer.value?.name}\n服务：${svc.name}\n\n确定执行${opText}操作？`,
           danger: op === "stop",
         }
@@ -435,7 +512,7 @@ function onRemoteServiceOp(item: RemoteServiceStatus, op: "start" | "stop" | "re
 }
 
 async function onDeleteRemoteService(svc: RemoteService) {
-  const ok = await dialogs.confirm(`确定移除固定服务「${svc.name}」？（仅删除云梭本地配置，不影响服务器进程）`, {
+  const ok = await dialogs.confirm(`确定移除固定服务「${svc.name}」？（仅删除本地配置，不影响服务器进程）`, {
     title: "移除固定服务",
     danger: true,
   });
@@ -449,7 +526,7 @@ function onProjectRestart(item: LinkedProjectStatus) {
     { kind: "project_restart", project_id: item.project_id, env_name: item.env_name },
     {
       title: "重启关联项目",
-      message: `服务器：${currentServer.value?.name}\n项目：${item.project_name}（${item.env_name === "default" ? "默认环境" : item.env_name}）\n将执行：${item.restart_command}\n\n确定继续？`,
+      message: `服务器：${currentServer.value?.name}\n项目：${item.project_name}（${item.env_name === "default" ? "默认" : item.env_name}）\n将执行：${item.restart_command}\n\n确定继续？`,
       danger: item.is_prod,
     }
   );
@@ -530,7 +607,6 @@ function openRemoteServiceLog(item: RemoteServiceStatus) {
         work_dir: svc.work_dir,
         sort_order: svc.sort_order,
       });
-      // 立即同步更新本地快照与抽屉默认态，避免宝塔刷新耗时期间重开抽屉仍带入旧路径
       item.service.log_path = spec;
       if (logDrawer.value) logDrawer.value.savedDefaultSpec = spec;
       refresh(true);
@@ -542,7 +618,7 @@ function openRemoteServiceLog(item: RemoteServiceStatus) {
 function openLinkedProjectLog(proj: LinkedProjectStatus) {
   const sid = selectedServerId.value;
   logDrawer.value = {
-    title: `${proj.project_name}（${proj.env_name === "default" ? "默认环境" : proj.env_name}）`,
+    title: `${proj.project_name}（${proj.env_name === "default" ? "默认" : proj.env_name}）`,
     discoverReq: {
       base_dir: proj.remote_dir || null,
       pid: proj.pids[0] ?? null,
@@ -611,95 +687,89 @@ onUnmounted(() => {
   refreshInFlight = false;
   actionSeq += 1;
   clearTimers();
+  if (autoCollapsedForLog) {
+    store.sidebarCollapsed = false;
+  }
 });
 </script>
 
 <template>
-  <div class="main">
-    <div class="page-head">
-      <div>
-        <div style="display: flex; align-items: center; gap: 10px">
-          <span class="page-title">服务器监控</span>
-          <span v-if="currentServer" class="tag blue">{{ currentServer.server_type === "bt" ? "宝塔 API" : "SSH" }}</span>
-          <span v-if="snapshot?.is_prod_server" class="tag red">生产服务器</span>
-        </div>
-        <div class="page-sub">
-          可视化查看服务器系统资源、Nginx / Nacos / Java / Python / Node 等业务进程与端口，直接启停与重载服务
-        </div>
-      </div>
-      <div class="head-right">
-        <button
-          v-if="selectedServerId"
-          class="btn primary sm"
-          :disabled="acting"
-          @click="serviceModal = { service: null, prefill: null }"
-        >
-          ＋ 添加固定服务
-        </button>
-      </div>
-    </div>
-
+  <div class="main monitor-main">
     <!-- 无服务器空态 -->
     <div v-if="store.loaded && store.servers.length === 0" class="empty-state">
-      <div class="e-title">还没有配置服务器</div>
-      <div class="e-desc">先添加一台 SSH 服务器或宝塔面板，即可在此直观查看服务器进程、端口与资源状态并进行可视化运维。</div>
-      <button class="btn primary" @click="store.view = { kind: 'servers' }">前往添加服务器</button>
+      <div class="e-title">尚未配置服务器</div>
+      <div class="e-desc">添加 SSH 服务器或宝塔面板后，即可开启实时遥测与服务运维。</div>
+      <button class="btn primary" @click="store.view = { kind: 'servers' }">添加服务器</button>
     </div>
 
-    <template v-else-if="selectedServerId">
-      <!-- 顶栏：服务器切换 + 刷新控制 -->
-      <div class="mon-toolbar">
-        <select v-model="selectedServerId" class="input" style="min-width: 280px; max-width: 420px; flex: 1">
-          <option v-for="s in store.servers" :key="s.id" :value="s.id">
-            {{ s.name }}（{{ s.server_type === "bt" ? s.panel_url : `${s.username}@${s.host}:${s.port}` }}）
-          </option>
-        </select>
-
-        <button class="btn ghost sm" :disabled="loading" @click="refresh(false)">
-          {{ loading ? "采集中…" : "立即刷新" }}
-        </button>
-
-        <div class="auto-box">
-          <span class="auto-label">自动刷新</span>
-          <select
-            v-model.number="autoRefreshSec"
-            class="input sm-select"
-            :disabled="isBtServer"
-            :title="isBtServer ? '宝塔 API 模式通过计划任务采集，仅支持手动刷新' : 'SSH 模式支持定时自动刷新'"
-          >
-            <option :value="0">关闭</option>
-            <option :value="5">5 秒</option>
-            <option :value="10">10 秒</option>
-            <option :value="30">30 秒</option>
-          </select>
-          <span v-if="isBtServer" class="bt-tip">宝塔仅手动</span>
+    <template v-else-if="selectedServerId && currentServer">
+      <!-- 顶部紧凑控制条 -->
+      <div class="mon-head">
+        <div class="mon-title-group">
+          <span class="page-title">{{ currentServer.name }}</span>
+          <span class="tag cyan mono">{{ currentServer.server_type === "bt" ? "BT API" : "SSH" }}</span>
+          <span v-if="snapshot?.is_prod_server" class="tag red mono">PROD</span>
+          <span class="host-txt mono">
+            {{ currentServer.server_type === "bt" ? currentServer.panel_url : `${currentServer.host}:${currentServer.port}` }}
+          </span>
         </div>
 
-        <span v-if="snapshot" class="sample-meta mono">
-          {{ snapshot.sampled_at }} · {{ snapshot.latency_ms }}ms
-        </span>
+        <div class="mon-actions">
+          <div v-if="!isBtServer" class="live-seg" role="group" aria-label="实时采样频率">
+            <span class="live-indicator" :class="{ active: isLiveStreaming }">
+              <i class="live-dot"></i>
+              LIVE
+            </span>
+            <button
+              v-for="opt in refreshOptions"
+              :key="opt.sec"
+              type="button"
+              class="seg-btn mono"
+              :class="{ active: autoRefreshSec === opt.sec }"
+              @click="autoRefreshSec = opt.sec"
+            >
+              {{ opt.label }}
+            </button>
+          </div>
+          <span v-else class="tag gray">宝塔手动采样</span>
+
+          <button type="button" class="btn ghost sm" :disabled="loading" @click="refresh(false)">
+            <RefreshCw :size="15" :stroke-width="2" class="spin-icon" :class="{ spinning: loading || pulsing }" />
+            刷新
+          </button>
+
+          <button
+            type="button"
+            class="btn primary sm"
+            :disabled="acting"
+            @click="serviceModal = { service: null, prefill: null }"
+          >
+            <Plus :size="15" :stroke-width="2.2" />
+            固定服务
+          </button>
+        </div>
       </div>
 
-      <!-- 采集报错提示 -->
-      <div v-if="error" class="result-banner fail" style="margin-bottom: 14px">
+      <!-- 采集报错 -->
+      <div v-if="error" class="result-banner fail">
         <b>✕</b>
         <span style="flex: 1; word-break: break-all">{{ error }}</span>
         <button class="btn ghost sm" @click="refresh(false)">重试</button>
       </div>
 
-      <!-- 操作执行结果回显条 -->
+      <!-- 操作执行回显 -->
       <div v-if="actionBanner" class="action-banner" :class="actionBanner.ok ? 'ok' : 'fail'">
         <div class="ab-head">
           <b>{{ actionBanner.ok ? "✓" : "✕" }}</b>
           <span>{{ actionBanner.summary }}</span>
-          <span class="mono" style="opacity: 0.75; font-size: 11.5px">{{ actionBanner.duration_ms }}ms</span>
+          <span class="mono" style="opacity: 0.75; font-size: 11px">{{ actionBanner.duration_ms }}ms</span>
           <button
             v-if="actionBanner.output"
             class="link-btn"
             style="margin-left: auto"
             @click="actionBanner.showOutput = !actionBanner.showOutput"
           >
-            {{ actionBanner.showOutput ? "收起输出" : "查看输出" }}
+            {{ actionBanner.showOutput ? "收起" : "输出" }}
           </button>
           <button
             class="link-btn"
@@ -712,119 +782,110 @@ onUnmounted(() => {
         <pre v-if="actionBanner.showOutput && actionBanner.output" class="ab-out">{{ actionBanner.output }}</pre>
       </div>
 
-      <!-- 首次加载中 -->
+      <!-- 首次采样加载 -->
       <div v-if="loading && !snapshot" class="empty-state">
-        <div class="e-title">正在连接服务器采集运行状态…</div>
-        <div class="e-desc">
-          {{ isBtServer ? "宝塔 API 通道约需 2~3 秒返回完整快照" : "正在读取系统资源、监听端口、业务进程与服务列表" }}
-        </div>
+        <div class="loader-ring"></div>
+        <div class="e-title">正在建立遥测连接…</div>
       </div>
 
       <template v-else-if="snapshot">
-        <!-- 4 张资源概览卡 -->
-        <div class="stat-grid">
-          <div class="stat-card">
-            <div class="st-top">
-              <span class="st-label">CPU</span>
-              <span class="st-val mono">
-                {{ snapshot.system.cpu_percent !== null ? `${snapshot.system.cpu_percent.toFixed(1)}%` : "--" }}
-              </span>
-            </div>
-            <div class="st-bar">
-              <div
-                class="st-fill"
-                :class="barLevel(snapshot.system.cpu_percent ?? 0)"
-                :style="{ width: `${Math.min(100, snapshot.system.cpu_percent ?? 0)}%` }"
-              ></div>
-            </div>
-            <div class="st-sub mono">
-              {{ snapshot.system.cpu_cores }} 核 · 负载 {{ snapshot.system.load_avg.map((v) => v.toFixed(2)).join(" / ") }}
-            </div>
-          </div>
+        <!-- 核心遥测舞台：左 60fps 双通道示波器 + 右 2x2 精密数字矩阵 -->
+        <div class="telemetry-stage">
+          <TelemetryOscilloscope
+            :samples="currentSamples"
+            :cpu-current="snapshot.system.cpu_percent"
+            :mem-current="snapshot.system.mem_percent"
+            :live="isLiveStreaming"
+            :interval-sec="autoRefreshSec"
+          />
 
-          <div class="stat-card">
-            <div class="st-top">
-              <span class="st-label">内存</span>
-              <span class="st-val mono">{{ snapshot.system.mem_percent.toFixed(1) }}%</span>
-            </div>
-            <div class="st-bar">
-              <div
-                class="st-fill"
-                :class="barLevel(snapshot.system.mem_percent)"
-                :style="{ width: `${Math.min(100, snapshot.system.mem_percent)}%` }"
-              ></div>
-            </div>
-            <div class="st-sub mono">
-              {{ fmtMemMb(snapshot.system.mem_used_mb) }} / {{ fmtMemMb(snapshot.system.mem_total_mb) }}
-            </div>
-          </div>
+          <div class="kpi-stack">
+            <TelemetryKpiCard
+              label="CPU 负载"
+              :value="snapshot.system.cpu_percent"
+              :badge="`${snapshot.system.cpu_cores} CORES`"
+              :subtitle="`Load ${snapshot.system.load_avg.map((v) => v.toFixed(2)).join(' / ')}`"
+            />
 
-          <div class="stat-card">
-            <div class="st-top">
-              <span class="st-label">磁盘（{{ snapshot.system.disk_mount || "/" }}）</span>
-              <span class="st-val mono">{{ snapshot.system.disk_percent.toFixed(1) }}%</span>
-            </div>
-            <div class="st-bar">
-              <div
-                class="st-fill"
-                :class="barLevel(snapshot.system.disk_percent)"
-                :style="{ width: `${Math.min(100, snapshot.system.disk_percent)}%` }"
-              ></div>
-            </div>
-            <div class="st-sub mono">
-              {{ snapshot.system.disk_used_gb.toFixed(1) }} GB / {{ snapshot.system.disk_total_gb.toFixed(1) }} GB
-            </div>
-          </div>
+            <TelemetryKpiCard
+              label="内存占用"
+              :value="snapshot.system.mem_percent"
+              :badge="fmtMemMb(snapshot.system.mem_total_mb)"
+              :subtitle="`${fmtMemMb(snapshot.system.mem_used_mb)} / ${fmtMemMb(snapshot.system.mem_total_mb)}`"
+            />
 
-          <div class="stat-card">
-            <div class="st-top">
-              <span class="st-label">{{ snapshot.system.hostname || "系统摘要" }}</span>
-              <span class="tag green">{{ snapshot.active_business_procs }} 业务进程</span>
-            </div>
-            <div class="st-sub" style="margin-top: 6px; color: var(--text)">
-              {{ snapshot.system.os_name || "Linux" }}
-            </div>
-            <div class="st-sub mono">
-              运行 {{ fmtUptime(snapshot.system.uptime_secs) }} · 监听 {{ snapshot.total_listening_ports }} 端口
+            <TelemetryKpiCard
+              label="系统磁盘"
+              :value="snapshot.system.disk_percent"
+              :badge="snapshot.system.disk_mount || '/'"
+              :subtitle="`${snapshot.system.disk_used_gb.toFixed(1)} / ${snapshot.system.disk_total_gb.toFixed(1)} GB`"
+            />
+
+            <div class="node-tile">
+              <div class="nt-head">
+                <span class="nt-label">节点态势</span>
+                <span
+                  class="tag mono"
+                  :class="snapshot.latency_ms >= 500 ? 'yellow' : 'green'"
+                  style="font-size: 10px"
+                >
+                  {{ snapshot.latency_ms }}ms
+                </span>
+              </div>
+              <div class="nt-nums">
+                <div>
+                  <div class="nt-k">业务进程</div>
+                  <div class="nt-v mono accent">{{ snapshot.active_business_procs }}</div>
+                </div>
+                <div>
+                  <div class="nt-k">监听端口</div>
+                  <div class="nt-v mono">{{ snapshot.total_listening_ports }}</div>
+                </div>
+              </div>
+              <div class="nt-sub mono" :title="`${snapshot.system.hostname} · ${snapshot.system.os_name}`">
+                运行 {{ fmtUptime(snapshot.system.uptime_secs) }} · {{ snapshot.system.os_name || "Linux" }}
+              </div>
             </div>
           </div>
         </div>
 
         <!-- 页签切换栏 -->
-        <div class="tabs">
-          <button class="tab-btn" :class="{ active: activeTab === 'services' }" @click="activeTab = 'services'">
-            关注与项目服务
-            <span class="tab-cnt">{{ snapshot.remote_services.length + snapshot.linked_projects.length }}</span>
-          </button>
-          <button class="tab-btn" :class="{ active: activeTab === 'processes' }" @click="activeTab = 'processes'">
-            运行进程
-            <span class="tab-cnt">{{ snapshot.active_business_procs }}</span>
-          </button>
-          <button
-            v-if="snapshot.has_systemd"
-            class="tab-btn"
-            :class="{ active: activeTab === 'systemd' }"
-            @click="activeTab = 'systemd'"
-          >
-            Systemd 服务
-            <span class="tab-cnt">{{ snapshot.systemd_services.filter((s) => !s.is_system).length }}</span>
-          </button>
-          <button
-            v-if="snapshot.has_docker && snapshot.docker_containers.length > 0"
-            class="tab-btn"
-            :class="{ active: activeTab === 'docker' }"
-            @click="activeTab = 'docker'"
-          >
-            Docker 容器
-            <span class="tab-cnt">{{ snapshot.docker_containers.length }}</span>
-          </button>
+        <div class="tabs-bar">
+          <div class="tabs">
+            <button class="tab-btn" :class="{ active: activeTab === 'services' }" @click="activeTab = 'services'">
+              服务
+              <span class="tab-cnt mono">{{ snapshot.remote_services.length + snapshot.linked_projects.length }}</span>
+            </button>
+            <button class="tab-btn" :class="{ active: activeTab === 'processes' }" @click="activeTab = 'processes'">
+              进程
+              <span class="tab-cnt mono">{{ snapshot.active_business_procs }}</span>
+            </button>
+            <button
+              v-if="snapshot.has_systemd"
+              class="tab-btn"
+              :class="{ active: activeTab === 'systemd' }"
+              @click="activeTab = 'systemd'"
+            >
+              Systemd
+              <span class="tab-cnt mono">{{ snapshot.systemd_services.filter((s) => !s.is_system).length }}</span>
+            </button>
+            <button
+              v-if="snapshot.has_docker && snapshot.docker_containers.length > 0"
+              class="tab-btn"
+              :class="{ active: activeTab === 'docker' }"
+              @click="activeTab = 'docker'"
+            >
+              Docker
+              <span class="tab-cnt mono">{{ snapshot.docker_containers.length }}</span>
+            </button>
+          </div>
         </div>
 
-        <!-- Tab 1: 关注与项目服务 -->
+        <!-- Tab 1: 服务 -->
         <div v-if="activeTab === 'services'" class="tab-pane">
           <div class="sec-head">
-            <span>固定常用服务（停机也能一键启动）</span>
-            <button class="btn ghost sm" @click="serviceModal = { service: null, prefill: null }">＋ 添加固定服务</button>
+            <span>固定服务</span>
+            <span class="sec-cnt mono">{{ snapshot.remote_services.length }}</span>
           </div>
           <div v-if="snapshot.remote_services.length" class="svc-list">
             <div v-for="item in snapshot.remote_services" :key="item.service.id" class="svc-card">
@@ -832,41 +893,37 @@ onUnmounted(() => {
                 <div class="svc-title-row">
                   <span
                     class="dot"
-                    :class="item.status === 'running' ? 'green' : item.status === 'failed' ? 'red' : 'gray'"
+                    :class="item.status === 'running' ? 'green pulse' : item.status === 'failed' ? 'red' : 'gray'"
                   ></span>
                   <span class="svc-name">{{ item.service.name }}</span>
                   <span class="tag" :class="categoryMeta[item.service.category]?.tagClass ?? 'gray'">
                     {{ categoryMeta[item.service.category]?.label ?? item.service.category }}
                   </span>
-                  <span class="tag" :class="item.status === 'running' ? 'green' : item.status === 'failed' ? 'red' : 'gray'">
-                    {{ item.status === "running" ? "运行中" : item.status === "failed" ? "异常" : "已停止" }}
-                  </span>
                   <span v-for="port in item.ports" :key="port" class="port-pill mono">:{{ port }}</span>
                 </div>
                 <div class="svc-meta mono">
-                  <span>匹配：{{ item.service.match_type }}={{ item.service.match_value }}</span>
+                  <span>{{ item.service.match_type }}={{ item.service.match_value }}</span>
                   <span v-if="item.pids.length">PID {{ item.pids.join(",") }}</span>
-                  <span v-if="item.status === 'running'">CPU {{ item.cpu_percent.toFixed(1) }}% · 内存 {{ fmtRssKb(item.rss_kb) }}</span>
-                  <span v-if="item.service.log_path" title="已配置运行日志路径，点击右侧「日志」即可直接查看">日志 {{ item.service.log_path }}</span>
+                  <span v-if="item.status === 'running'" class="metric-hl">
+                    CPU {{ item.cpu_percent.toFixed(1) }}% · {{ fmtRssKb(item.rss_kb) }}
+                  </span>
                 </div>
               </div>
               <div class="svc-ops">
-                <button class="btn ghost sm" :disabled="acting" @click="openRemoteServiceLog(item)">
-                  日志
-                </button>
+                <button class="btn ghost sm" :disabled="acting" @click="openRemoteServiceLog(item)">日志</button>
                 <button
                   v-if="item.service.category === 'nginx'"
                   class="btn ghost sm"
                   :disabled="acting"
                   @click="onNginxReload"
                 >
-                  校验重载
+                  重载
                 </button>
                 <button
                   v-if="item.status !== 'running'"
                   class="btn primary sm"
                   :disabled="acting || (!item.service.start_command && item.service.match_type !== 'systemd')"
-                  :title="!item.service.start_command && item.service.match_type !== 'systemd' ? '请先编辑配置启动命令' : ''"
+                  :title="!item.service.start_command && item.service.match_type !== 'systemd' ? '请先配置启动命令' : ''"
                   @click="onRemoteServiceOp(item, 'start')"
                 >
                   启动
@@ -905,12 +962,11 @@ onUnmounted(() => {
               </div>
             </div>
           </div>
-          <div v-else class="panel-empty">
-            暂无固定服务。你可以点击上方「＋ 添加固定服务」，或在「运行进程」页签中一键固定正在运行的服务。
-          </div>
+          <div v-else class="panel-empty">暂无固定服务</div>
 
-          <div class="sec-head" style="margin-top: 18px">
-            <span>云梭已关联项目（自动读取部署配置）</span>
+          <div class="sec-head" style="margin-top: 10px">
+            <span>关联项目</span>
+            <span class="sec-cnt mono">{{ snapshot.linked_projects.length }}</span>
           </div>
           <div v-if="snapshot.linked_projects.length" class="svc-list">
             <div v-for="proj in snapshot.linked_projects" :key="`${proj.project_id}-${proj.env_name}`" class="svc-card">
@@ -918,11 +974,11 @@ onUnmounted(() => {
                 <div class="svc-title-row">
                   <span
                     class="dot"
-                    :class="proj.status === 'running' || proj.status === 'nginx_running' ? 'green' : proj.status === 'failed' ? 'red' : 'gray'"
+                    :class="proj.status === 'running' || proj.status === 'nginx_running' ? 'green pulse' : proj.status === 'failed' ? 'red' : 'gray'"
                   ></span>
                   <span class="svc-name">{{ proj.project_name }}</span>
-                  <span class="tag blue">{{ proj.env_name === "default" ? "默认环境" : proj.env_name }}</span>
-                  <span v-if="proj.is_prod" class="tag red">生产</span>
+                  <span class="tag blue">{{ proj.env_name === "default" ? "默认" : proj.env_name }}</span>
+                  <span v-if="proj.is_prod" class="tag red">PROD</span>
                   <span
                     class="tag"
                     :class="proj.status === 'running' || proj.status === 'nginx_running' ? 'green' : proj.status === 'failed' ? 'red' : 'gray'"
@@ -931,7 +987,7 @@ onUnmounted(() => {
                       proj.status === "running"
                         ? "运行中"
                         : proj.status === "nginx_running"
-                          ? "Nginx 托管中"
+                          ? "Nginx"
                           : proj.status === "failed"
                             ? "异常"
                             : "未运行"
@@ -941,13 +997,11 @@ onUnmounted(() => {
                 </div>
                 <div class="svc-meta mono">
                   <span>{{ proj.detail }}</span>
-                  <span>目录 {{ proj.remote_dir }}</span>
+                  <span>{{ proj.remote_dir }}</span>
                 </div>
               </div>
               <div class="svc-ops">
-                <button class="btn ghost sm" :disabled="acting" @click="openLinkedProjectLog(proj)">
-                  日志
-                </button>
+                <button class="btn ghost sm" :disabled="acting" @click="openLinkedProjectLog(proj)">日志</button>
                 <button
                   v-if="proj.deploy_mode === 'extract'"
                   class="btn ghost sm"
@@ -962,27 +1016,21 @@ onUnmounted(() => {
                   :title="proj.restart_command || '未配置重启命令'"
                   @click="onProjectRestart(proj)"
                 >
-                  执行重启
+                  重启
                 </button>
-                <button class="btn ghost sm" :disabled="acting" @click="pinFromProject(proj)">固定为服务</button>
+                <button class="btn ghost sm" :disabled="acting" @click="pinFromProject(proj)">固定</button>
               </div>
             </div>
           </div>
-          <div v-else class="panel-empty">
-            暂无云梭项目配置部署到此服务器。
-          </div>
+          <div v-else class="panel-empty">暂无关联项目</div>
         </div>
 
-        <!-- Tab 2: 运行进程 -->
+        <!-- Tab 2: 进程 -->
         <div v-else-if="activeTab === 'processes'" class="tab-pane">
           <div class="filter-bar">
             <div class="cat-pills">
-              <button
-                class="pill"
-                :class="{ active: procCategory === 'all' }"
-                @click="procCategory = 'all'"
-              >
-                全部 <span>{{ categoryCounts.all }}</span>
+              <button class="pill" :class="{ active: procCategory === 'all' }" @click="procCategory = 'all'">
+                全部 <span class="mono">{{ categoryCounts.all }}</span>
               </button>
               <button
                 v-for="c in categoryOrder"
@@ -991,19 +1039,12 @@ onUnmounted(() => {
                 :class="{ active: procCategory === c }"
                 @click="procCategory = c"
               >
-                {{ categoryMeta[c].label }} <span>{{ categoryCounts[c] }}</span>
+                {{ categoryMeta[c].label }} <span class="mono">{{ categoryCounts[c] }}</span>
               </button>
             </div>
             <div class="filter-right">
-              <input
-                v-model="procQuery"
-                class="input sm-input"
-                placeholder="搜索进程名 / 端口 / PID / 命令行…"
-              />
-              <label class="chk-inline">
-                <input v-model="showSystemProcs" type="checkbox" />
-                显示系统进程
-              </label>
+              <input v-model="procQuery" class="input sm-input" placeholder="筛选进程 / 端口 / PID…" />
+              <UiCheckbox v-model="showSystemProcs" label="系统进程" />
             </div>
           </div>
 
@@ -1011,11 +1052,11 @@ onUnmounted(() => {
             <table class="mon-table">
               <thead>
                 <tr>
-                  <th>服务 / 进程</th>
-                  <th>监听端口</th>
+                  <th>进程</th>
+                  <th>端口</th>
                   <th>PID / 用户</th>
                   <th>CPU / 内存</th>
-                  <th>运行时长</th>
+                  <th>时长</th>
                   <th style="text-align: right">操作</th>
                 </tr>
               </thead>
@@ -1032,9 +1073,9 @@ onUnmounted(() => {
                           {{ categoryMeta[p.category]?.label ?? p.category }}
                         </span>
                         <span class="p-main-name mono">{{ p.display_name }}</span>
-                        <span v-if="p.worker_count > 0" class="tag gray">master + {{ p.worker_count }} workers</span>
+                        <span v-if="p.worker_count > 0" class="tag gray">+{{ p.worker_count }}w</span>
                         <span v-if="p.systemd_unit" class="unit-badge mono">{{ p.systemd_unit }}</span>
-                        <span v-if="p.protected" class="tag red" title="受保护的关键进程，禁止终止">受保护</span>
+                        <span v-if="p.protected" class="tag red">受保护</span>
                       </div>
                     </td>
                     <td>
@@ -1048,21 +1089,19 @@ onUnmounted(() => {
                       <div class="sub-txt">{{ p.user }}</div>
                     </td>
                     <td class="mono">
-                      <div>{{ p.cpu_percent.toFixed(1) }}%</div>
+                      <div :class="{ 'cpu-hot': p.cpu_percent >= 50 }">{{ p.cpu_percent.toFixed(1) }}%</div>
                       <div class="sub-txt">{{ fmtRssKb(p.rss_kb) }}</div>
                     </td>
                     <td class="mono muted">{{ fmtUptime(p.uptime_secs) }}</td>
                     <td class="ops-cell" @click.stop>
-                      <button class="btn ghost sm" :disabled="acting" @click="openProcessLog(p)">
-                        日志
-                      </button>
+                      <button class="btn ghost sm" :disabled="acting" @click="openProcessLog(p)">日志</button>
                       <button
                         v-if="p.category === 'nginx'"
                         class="btn ghost sm"
                         :disabled="acting"
                         @click="onNginxReload"
                       >
-                        校验重载
+                        重载
                       </button>
                       <button
                         v-if="p.systemd_unit && !p.protected"
@@ -1072,33 +1111,25 @@ onUnmounted(() => {
                       >
                         重启
                       </button>
-                      <button
-                        class="btn ghost sm"
-                        :disabled="acting || p.protected"
-                        :title="p.protected ? '系统/面板关键进程禁止停止' : '发送 SIGTERM 优雅停止'"
-                        @click="onProcessSignal(p, 'term')"
-                      >
+                      <button class="btn ghost sm" :disabled="acting || p.protected" @click="onProcessSignal(p, 'term')">
                         停止
                       </button>
                       <button
                         class="btn danger-ghost sm"
                         :disabled="acting || p.protected"
-                        :title="p.protected ? '系统/面板关键进程禁止终止' : '发送 SIGKILL 强制终止'"
                         @click="onProcessSignal(p, 'kill')"
                       >
                         强杀
                       </button>
-                      <button class="btn ghost sm" :disabled="acting" @click="pinFromProcess(p)">
-                        固定
-                      </button>
+                      <button class="btn ghost sm" :disabled="acting" @click="pinFromProcess(p)">固定</button>
                     </td>
                   </tr>
                   <tr v-if="expandedPid === p.pid" class="detail-row">
                     <td colspan="6">
                       <div class="detail-box mono">
-                        <div><span class="dk">完整命令：</span>{{ p.args }}</div>
-                        <div v-if="p.cwd"><span class="dk">工作目录：</span>{{ p.cwd }}</div>
-                        <div v-if="p.systemd_unit"><span class="dk">Systemd 单元：</span>{{ p.systemd_unit }}</div>
+                        <div><span class="dk">CMD</span> {{ p.args }}</div>
+                        <div v-if="p.cwd"><span class="dk">CWD</span> {{ p.cwd }}</div>
+                        <div v-if="p.systemd_unit"><span class="dk">UNIT</span> {{ p.systemd_unit }}</div>
                       </div>
                     </td>
                   </tr>
@@ -1106,10 +1137,10 @@ onUnmounted(() => {
               </tbody>
             </table>
           </div>
-          <div v-else class="panel-empty">没有匹配当前筛选条件的运行进程。</div>
+          <div v-else class="panel-empty">无匹配进程</div>
         </div>
 
-        <!-- Tab 3: Systemd 服务 -->
+        <!-- Tab 3: Systemd -->
         <div v-else-if="activeTab === 'systemd'" class="tab-pane">
           <div class="filter-bar">
             <div class="cat-pills">
@@ -1119,11 +1150,8 @@ onUnmounted(() => {
               <button class="pill" :class="{ active: systemdFilter === 'inactive' }" @click="systemdFilter = 'inactive'">已停止</button>
             </div>
             <div class="filter-right">
-              <input v-model="systemdQuery" class="input sm-input" placeholder="搜索服务名或描述…" />
-              <label class="chk-inline">
-                <input v-model="systemdHideSystem" type="checkbox" />
-                隐藏系统底座服务
-              </label>
+              <input v-model="systemdQuery" class="input sm-input" placeholder="筛选服务名…" />
+              <UiCheckbox v-model="systemdHideSystem" label="隐藏系统底座" />
             </div>
           </div>
 
@@ -1133,7 +1161,7 @@ onUnmounted(() => {
                 <tr>
                   <th>服务单元</th>
                   <th>状态</th>
-                  <th>描述</th>
+                  <th>说明</th>
                   <th style="text-align: right">操作</th>
                 </tr>
               </thead>
@@ -1145,22 +1173,20 @@ onUnmounted(() => {
                         {{ categoryMeta[u.category]?.label ?? u.category }}
                       </span>
                       <span class="p-main-name">{{ u.unit }}</span>
-                      <span v-if="isProtectedSystemdUnit(u.unit)" class="tag red" title="远程访问关键服务，禁止停止">受保护</span>
+                      <span v-if="isProtectedSystemdUnit(u.unit)" class="tag red">受保护</span>
                     </div>
                   </td>
                   <td>
                     <span
-                      class="tag"
+                      class="tag mono"
                       :class="u.active_state === 'active' ? 'green' : u.active_state === 'failed' ? 'red' : 'gray'"
                     >
-                      {{ u.active_state }} ({{ u.sub_state }})
+                      {{ u.active_state }} · {{ u.sub_state }}
                     </span>
                   </td>
                   <td class="muted">{{ u.description || "-" }}</td>
                   <td class="ops-cell">
-                    <button class="btn ghost sm" :disabled="acting" @click="openSystemdLog(u)">
-                      日志
-                    </button>
+                    <button class="btn ghost sm" :disabled="acting" @click="openSystemdLog(u)">日志</button>
                     <button
                       v-if="u.active_state !== 'active'"
                       class="btn primary sm"
@@ -1169,9 +1195,7 @@ onUnmounted(() => {
                     >
                       启动
                     </button>
-                    <button class="btn ghost sm" :disabled="acting" @click="onSystemdOp(u.unit, 'restart')">
-                      重启
-                    </button>
+                    <button class="btn ghost sm" :disabled="acting" @click="onSystemdOp(u.unit, 'restart')">重启</button>
                     <button
                       v-if="u.active_state === 'active'"
                       class="btn ghost sm"
@@ -1184,7 +1208,6 @@ onUnmounted(() => {
                       v-if="u.active_state === 'active'"
                       class="btn danger-ghost sm"
                       :disabled="acting || isProtectedSystemdUnit(u.unit)"
-                      :title="isProtectedSystemdUnit(u.unit) ? '禁止停止远程访问关键服务，防止服务器失联' : ''"
                       @click="onSystemdOp(u.unit, 'stop')"
                     >
                       停止
@@ -1194,19 +1217,19 @@ onUnmounted(() => {
               </tbody>
             </table>
           </div>
-          <div v-else class="panel-empty">没有匹配的 Systemd 服务。</div>
+          <div v-else class="panel-empty">无匹配服务</div>
         </div>
 
-        <!-- Tab 4: Docker 容器 -->
+        <!-- Tab 4: Docker -->
         <div v-else-if="activeTab === 'docker'" class="tab-pane">
           <div class="tbl-wrap">
             <table class="mon-table">
               <thead>
                 <tr>
-                  <th>容器名称</th>
+                  <th>容器</th>
                   <th>镜像</th>
                   <th>状态</th>
-                  <th>端口映射</th>
+                  <th>端口</th>
                   <th style="text-align: right">操作</th>
                 </tr>
               </thead>
@@ -1220,20 +1243,12 @@ onUnmounted(() => {
                   <td>
                     <span class="tag" :class="c.running ? 'green' : 'gray'">{{ c.status }}</span>
                   </td>
-                  <td class="mono muted" style="font-size: 12px">{{ c.ports || "-" }}</td>
+                  <td class="mono muted" style="font-size: 11.5px">{{ c.ports || "-" }}</td>
                   <td class="ops-cell">
-                    <button class="btn ghost sm" :disabled="acting" @click="openDockerLog(c)">
-                      日志
-                    </button>
-                    <button v-if="!c.running" class="btn primary sm" :disabled="acting" @click="onDockerOp(c, 'start')">
-                      启动
-                    </button>
-                    <button class="btn ghost sm" :disabled="acting" @click="onDockerOp(c, 'restart')">
-                      重启
-                    </button>
-                    <button v-if="c.running" class="btn danger-ghost sm" :disabled="acting" @click="onDockerOp(c, 'stop')">
-                      停止
-                    </button>
+                    <button class="btn ghost sm" :disabled="acting" @click="openDockerLog(c)">日志</button>
+                    <button v-if="!c.running" class="btn primary sm" :disabled="acting" @click="onDockerOp(c, 'start')">启动</button>
+                    <button class="btn ghost sm" :disabled="acting" @click="onDockerOp(c, 'restart')">重启</button>
+                    <button v-if="c.running" class="btn danger-ghost sm" :disabled="acting" @click="onDockerOp(c, 'stop')">停止</button>
                   </td>
                 </tr>
               </tbody>
@@ -1268,142 +1283,521 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.mon-toolbar {
-  display: flex; align-items: center; gap: 10px; flex-wrap: wrap; flex-shrink: 0;
-  padding: 12px 14px; background: var(--panel); border: 1px solid var(--border);
-  border-radius: 10px; margin-bottom: 14px;
+.monitor-main {
+  gap: 14px;
 }
-.auto-box { display: flex; align-items: center; gap: 8px; }
-.auto-label { font-size: 12.5px; color: var(--muted); }
-.sm-select { width: 92px; padding: 5px 8px; font-size: 12.5px; }
-.bt-tip { font-size: 11.5px; color: var(--faint); }
-.sample-meta { margin-left: auto; font-size: 12px; color: var(--faint); }
+
+.mon-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+.mon-title-group {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+.host-txt {
+  font-size: 11.5px;
+  color: var(--faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mon-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* 实时频率分段器 */
+.live-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+}
+.live-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 7px 0 7px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  color: var(--faint);
+}
+.live-indicator.active {
+  color: var(--green);
+}
+.live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--faint);
+}
+.live-indicator.active .live-dot {
+  background: var(--green);
+  box-shadow: 0 0 7px var(--green-glow);
+  animation: pulse-live 1.6s ease-in-out infinite;
+}
+.seg-btn {
+  padding: 3px 7px;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s, color 0.14s;
+}
+.seg-btn:hover {
+  color: var(--text);
+}
+.seg-btn.active {
+  background: var(--cyan-dim);
+  color: var(--cyan);
+}
+
+.spin-icon.spinning {
+  animation: spin-cw 0.85s linear infinite;
+}
+@keyframes spin-cw {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+/* 核心遥测舞台 */
+.telemetry-stage {
+  display: grid;
+  grid-template-columns: 1.55fr 1fr;
+  gap: 12px;
+  flex-shrink: 0;
+}
+@media (max-width: 1080px) {
+  .telemetry-stage {
+    grid-template-columns: 1fr;
+  }
+}
+
+.kpi-stack {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.node-tile {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 7px;
+}
+.nt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.nt-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.nt-nums {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.nt-k {
+  font-size: 10px;
+  color: var(--faint);
+}
+.nt-v {
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--text);
+  line-height: 1.2;
+}
+.nt-v.accent {
+  color: var(--cyan);
+}
+.nt-sub {
+  font-size: 10.8px;
+  color: var(--faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.loader-ring {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 2px solid var(--border-light);
+  border-top-color: var(--cyan);
+  animation: spin-cw 0.8s linear infinite;
+}
 
 .action-banner {
-  border-radius: 10px; padding: 11px 14px; margin-bottom: 14px; font-size: 13px; flex-shrink: 0;
+  border-radius: 8px;
+  padding: 9px 13px;
+  font-size: 12.2px;
+  flex-shrink: 0;
 }
-.action-banner.ok { background: var(--green-dim); border: 1px solid rgba(63, 185, 80, 0.45); color: var(--green); }
-.action-banner.fail { background: var(--red-dim); border: 1px solid rgba(248, 81, 73, 0.45); color: var(--red); }
-.ab-head { display: flex; align-items: center; gap: 8px; }
+.action-banner.ok {
+  background: var(--green-dim);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  color: var(--green);
+}
+.action-banner.fail {
+  background: var(--red-dim);
+  border: 1px solid rgba(244, 63, 94, 0.38);
+  color: var(--red);
+}
+.ab-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 .ab-out {
-  margin-top: 8px; padding: 10px 12px; border-radius: 6px;
-  background: var(--term); color: #c9d1d9; font-family: var(--mono);
-  font-size: 12px; white-space: pre-wrap; word-break: break-all;
-  max-height: 180px; overflow-y: auto; user-select: text;
+  margin-top: 8px;
+  padding: 9px 11px;
+  border-radius: 6px;
+  background: var(--term);
+  color: #cbd5e1;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 160px;
+  overflow-y: auto;
+  user-select: text;
 }
 .link-btn {
-  background: none; border: none; padding: 0; color: inherit;
-  text-decoration: underline; font-size: 12px; cursor: pointer; font-family: inherit;
+  background: none;
+  border: none;
+  padding: 0;
+  color: inherit;
+  text-decoration: underline;
+  font-size: 11.5px;
+  cursor: pointer;
+  font-family: inherit;
 }
 
-.stat-grid {
-  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; flex-shrink: 0;
+/* 页签栏 */
+.tabs-bar {
+  display: flex;
+  align-items: center;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
 }
-@media (max-width: 1180px) {
-  .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-}
-.stat-card {
-  background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 13px 15px;
-}
-.st-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.st-label { font-size: 12.5px; color: var(--muted); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.st-val { font-size: 17px; font-weight: 700; color: var(--text); }
-.st-bar { height: 6px; border-radius: 4px; background: var(--elev); margin: 9px 0 7px; overflow: hidden; }
-.st-fill { height: 100%; border-radius: 4px; transition: width 0.25s; }
-.st-fill.normal { background: linear-gradient(90deg, #1f6feb, #58a6ff); }
-.st-fill.warn { background: var(--yellow); }
-.st-fill.danger { background: var(--red); }
-.st-sub { font-size: 11.5px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-
 .tabs {
-  display: flex; align-items: center; gap: 6px; border-bottom: 1px solid var(--border); margin-bottom: 14px; flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
 }
 .tab-btn {
-  display: inline-flex; align-items: center; gap: 6px; padding: 9px 14px;
-  background: transparent; border: none; border-bottom: 2px solid transparent;
-  color: var(--muted); font-size: 13.5px; font-weight: 600; cursor: pointer; font-family: inherit;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 13px;
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  color: var(--muted);
+  font-size: 12.8px;
+  font-weight: 600;
+  cursor: pointer;
+  font-family: inherit;
+  transition: color 0.14s, border-color 0.14s;
 }
-.tab-btn:hover { color: var(--text); }
-.tab-btn.active { color: var(--blue); border-bottom-color: var(--blue); }
+.tab-btn:hover {
+  color: var(--text);
+}
+.tab-btn.active {
+  color: var(--text);
+  border-bottom-color: var(--cyan);
+}
 .tab-cnt {
-  padding: 1px 7px; border-radius: 10px; font-size: 11px;
-  background: var(--elev); color: var(--muted);
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  background: var(--elev);
+  color: var(--muted);
 }
-.tab-btn.active .tab-cnt { background: rgba(88, 166, 255, 0.16); color: var(--blue); }
+.tab-btn.active .tab-cnt {
+  background: var(--cyan-dim);
+  color: var(--cyan);
+}
 
-/* NOTE: 外层 .main 是纵向 flex 且自带 overflow-y: auto，此处必须按内容自然撑开（不能 flex:1 + min-height:0），否则会锁死高度导致监控列表无法滚动 */
-.tab-pane { display: flex; flex-direction: column; gap: 10px; flex: none; padding-bottom: 16px; }
+/* NOTE: 外层 .main 为纵向滚动容器，此处自然撑开避免锁死滚动 */
+.tab-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  flex: none;
+  padding-bottom: 14px;
+}
 .sec-head {
-  display: flex; align-items: center; justify-content: space-between;
-  font-size: 13px; font-weight: 600; color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.8px;
+  font-weight: 700;
+  color: var(--muted);
+}
+.sec-cnt {
+  font-size: 11px;
+  color: var(--faint);
 }
 
-.svc-list { display: flex; flex-direction: column; gap: 9px; }
+.svc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
 .svc-card {
-  display: flex; align-items: center; gap: 14px; padding: 12px 15px;
-  background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  transition: border-color 0.15s;
 }
-.svc-left { flex: 1; min-width: 0; }
-.svc-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.svc-name { font-size: 14px; font-weight: 700; color: var(--text); }
+.svc-card:hover {
+  border-color: var(--border-light);
+}
+.svc-left {
+  flex: 1;
+  min-width: 0;
+}
+.svc-title-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.svc-name {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+}
 .svc-meta {
-  display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
-  font-size: 11.5px; color: var(--faint); margin-top: 6px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--faint);
+  margin-top: 4px;
 }
-.svc-ops { display: flex; align-items: center; gap: 6px; flex: none; flex-wrap: wrap; }
-.dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+.metric-hl {
+  color: var(--cyan);
+}
+.svc-ops {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  flex-wrap: wrap;
+}
 
-.filter-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
-.cat-pills { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.cat-pills {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
 .pill {
-  display: inline-flex; align-items: center; gap: 5px; padding: 5px 11px;
-  border-radius: 16px; border: 1px solid var(--border-light); background: var(--panel);
-  color: var(--muted); font-size: 12px; font-weight: 600; cursor: pointer; font-family: inherit;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  font-family: inherit;
+  transition: border-color 0.14s, color 0.14s, background 0.14s;
 }
-.pill:hover { border-color: var(--blue); color: var(--text); }
-.pill.active { background: rgba(31, 111, 235, 0.16); border-color: var(--blue); color: var(--blue); }
-.pill span { font-size: 11px; opacity: 0.8; }
+.pill:hover {
+  border-color: var(--border-light);
+  color: var(--text);
+}
+.pill.active {
+  background: var(--cyan-dim);
+  border-color: var(--border-accent);
+  color: var(--cyan);
+}
+.pill span {
+  font-size: 10.5px;
+  opacity: 0.78;
+}
 
-.filter-right { display: flex; align-items: center; gap: 10px; }
-.sm-input { width: 220px; padding: 6px 10px; font-size: 12.5px; }
-.chk-inline { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); cursor: pointer; white-space: nowrap; }
-.chk-inline input { width: 14px; height: 14px; accent-color: var(--blue); }
+.filter-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.sm-input {
+  width: 210px;
+  padding: 5px 10px;
+  font-size: 12px;
+}
+.chk-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.chk-inline input {
+  width: 13px;
+  height: 13px;
+  accent-color: var(--cyan);
+}
 
 .tbl-wrap {
-  background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow-x: auto;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  overflow-x: auto;
 }
-.mon-table { width: 100%; border-collapse: collapse; font-size: 12.8px; }
+.mon-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.2px;
+}
 .mon-table th {
-  text-align: left; padding: 10px 12px; font-size: 11.5px; font-weight: 600;
-  color: var(--faint); background: var(--elev); border-bottom: 1px solid var(--border);
+  text-align: left;
+  padding: 8px 12px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--faint);
+  background: var(--elev);
+  border-bottom: 1px solid var(--border);
 }
-.mon-table td { padding: 10px 12px; border-bottom: 1px solid var(--border); vertical-align: middle; }
-.mon-table tr:last-child td { border-bottom: none; }
-.proc-row { cursor: pointer; transition: background 0.1s; }
-.proc-row:hover { background: var(--hover); }
-.proc-row.sys { opacity: 0.72; }
-.p-title-cell { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
-.p-main-name { font-weight: 600; color: var(--text); }
+.mon-table td {
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+.mon-table tr:last-child td {
+  border-bottom: none;
+}
+.proc-row {
+  cursor: pointer;
+  transition: background 0.12s;
+}
+.proc-row:hover {
+  background: var(--hover);
+}
+.proc-row.sys {
+  opacity: 0.65;
+}
+.p-title-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.p-main-name {
+  font-weight: 600;
+  color: var(--text);
+}
 .unit-badge {
-  font-size: 11px; padding: 1px 6px; border-radius: 4px;
-  background: var(--elev); border: 1px solid var(--border-light); color: var(--muted);
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--elev);
+  border: 1px solid var(--border);
+  color: var(--muted);
 }
-.port-cell { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.port-cell {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
 .port-pill {
-  font-size: 11.5px; padding: 1px 6px; border-radius: 5px;
-  background: rgba(88, 166, 255, 0.14); color: var(--blue); font-weight: 600;
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--cyan-dim);
+  color: var(--cyan);
+  font-weight: 600;
 }
-.sub-txt { font-size: 11px; color: var(--faint); margin-top: 2px; }
-.muted { color: var(--muted); }
-.ops-cell { text-align: right; white-space: nowrap; }
-.ops-cell .btn { margin-left: 5px; }
+.cpu-hot {
+  color: var(--yellow);
+  font-weight: 700;
+}
+.sub-txt {
+  font-size: 10.5px;
+  color: var(--faint);
+  margin-top: 2px;
+}
+.muted {
+  color: var(--muted);
+}
+.ops-cell {
+  text-align: right;
+  white-space: nowrap;
+}
+.ops-cell .btn {
+  margin-left: 4px;
+}
 
-.detail-row td { background: var(--term); padding: 10px 14px; }
-.detail-box { font-size: 12px; color: #c9d1d9; line-height: 1.7; user-select: text; word-break: break-all; }
-.detail-box .dk { color: var(--blue); font-weight: 600; }
+.detail-row td {
+  background: var(--term);
+  padding: 9px 14px;
+}
+.detail-box {
+  font-size: 11.5px;
+  color: #cbd5e1;
+  line-height: 1.65;
+  user-select: text;
+  word-break: break-all;
+}
+.detail-box .dk {
+  color: var(--cyan);
+  font-weight: 700;
+  margin-right: 6px;
+}
 
 .panel-empty {
-  padding: 24px; text-align: center; color: var(--faint); font-size: 13px;
-  background: var(--panel); border: 1px dashed var(--border); border-radius: 10px;
+  padding: 18px;
+  text-align: center;
+  color: var(--faint);
+  font-size: 12.2px;
+  background: var(--panel);
+  border: 1px dashed var(--border);
+  border-radius: 9px;
 }
 </style>

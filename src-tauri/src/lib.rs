@@ -3,6 +3,7 @@
 pub mod bt;
 pub mod builder;
 pub mod commands;
+pub mod detect;
 pub mod mcp;
 pub mod model;
 pub mod monitor;

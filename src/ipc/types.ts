@@ -74,6 +74,11 @@ export interface DeployOptions {
   package_override?: string | null;
 }
 
+export interface PackageOptions {
+  skip_build?: boolean;
+  package_name?: string | null;
+}
+
 export interface FileDropEvent {
   kind: "over" | "drop" | "leave";
   paths: string[];
@@ -100,18 +105,49 @@ export interface TestResult {
   message: string;
 }
 
+export interface DetectBuildOption {
+  label: string;
+  build_command: string;
+  artifact_path: string;
+  suggested_name: string | null;
+  detail: string | null;
+}
+
+export interface EnvCheckItem {
+  name: string;
+  status: "ok" | "warn" | "missing";
+  message: string;
+}
+
 export interface DetectResult {
   type: "frontend" | "java" | null;
   build_command: string | null;
   artifact_path: string | null;
   name: string | null;
+  suggested_source_type: "source" | "package";
+  framework: string | null;
+  os_name: string;
+  build_options: DetectBuildOption[];
+  pre_build_command: string | null;
+  needs_install: boolean;
+  env_checks: EnvCheckItem[];
+  warnings: string[];
+  summary: string | null;
 }
 
 export type DeployEvent =
   | { type: "step"; project_id: number; step: string; status: "running" | "done" | "failed"; detail: string | null }
   | { type: "log"; project_id: number; line: string; level: "info" | "stdout" | "stderr" | "error" | "ok" }
   | { type: "progress"; project_id: number; uploaded: number; total: number; speed_bps: number }
-  | { type: "finished"; project_id: number; ok: boolean; cancelled: boolean; message: string; duration_ms: number };
+  | {
+      type: "finished";
+      project_id: number;
+      ok: boolean;
+      cancelled: boolean;
+      message: string;
+      duration_ms: number;
+      output_path?: string | null;
+    };
 
 export interface DeployProfile {
   project_id: number;
@@ -128,12 +164,49 @@ export interface DeployProfile {
   log_path: string;
 }
 
+export interface SuggestProfileRequest {
+  server_id: number;
+  project_name: string;
+  type: ProjectType;
+  deploy_mode: "extract" | "file" | "";
+  source_type: ProjectSourceType;
+}
+
+export interface RemoteDeployCandidate {
+  label: string;
+  source: string;
+  score: number;
+  remote_dir: string;
+  site_dir: string;
+  jar_name: string;
+  restart_command: string;
+  log_path: string;
+  detail: string;
+}
+
+export interface SuggestedProfileResult {
+  remote_dir: string;
+  site_dir: string;
+  jar_name: string;
+  restart_command: string;
+  health_check_url: string;
+  backup_keep: number;
+  is_prod: boolean;
+  strip_root: boolean;
+  log_path: string;
+  probed_remote: boolean;
+  matched_existing: boolean;
+  summary: string;
+  notes: string[];
+  candidates: RemoteDeployCandidate[];
+}
+
 export interface HistoryRecord {
   id: number;
   project_id: number;
   server_id: number;
   env_name: string;
-  kind: "deploy" | "rollback";
+  kind: "deploy" | "rollback" | "package";
   status: "success" | "failed" | "cancelled";
   started_at: string;
   duration_ms: number;

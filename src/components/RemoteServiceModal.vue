@@ -7,6 +7,14 @@ import type {
   RemoteServiceMatchType,
   ServiceCategory,
 } from "@/ipc/types";
+import UiDialog from "@/components/ui/UiDialog.vue";
+import UiSelect, { type SelectOption } from "@/components/ui/UiSelect.vue";
+
+const matchTypeOptions: SelectOption[] = [
+  { label: "Systemd 服务名", value: "systemd" },
+  { label: "进程命令行关键字", value: "keyword" },
+  { label: "监听端口号", value: "port" },
+];
 
 export interface RemoteServicePrefill {
   name?: string;
@@ -98,27 +106,29 @@ async function save() {
 </script>
 
 <template>
-  <div class="overlay">
-    <div class="modal" style="width: 580px">
-      <div class="m-title">{{ service ? "编辑固定服务" : "添加固定常用服务" }}</div>
-      <div class="form-grid">
+  <UiDialog :title="service ? '编辑固定服务' : '添加固定常用服务'" width="580px" @close="emit('close')">
+    <div class="form-grid">
         <div class="field">
           <label>服务名称 <span class="req">*</span></label>
           <input v-model="form.name" class="input" placeholder="如：Nacos / order-service / Nginx" />
         </div>
         <div class="field">
           <label>服务分类</label>
-          <select v-model="form.category" class="input">
-            <option v-for="c in categories" :key="c.value" :value="c.value">{{ c.label }}</option>
-          </select>
+          <UiSelect
+            :model-value="form.category"
+            :options="categories"
+            width="100%"
+            @update:model-value="(v) => { if (typeof v === 'string') form.category = v as ServiceCategory; }"
+          />
         </div>
         <div class="field">
           <label>状态匹配方式</label>
-          <select v-model="form.match_type" class="input">
-            <option value="systemd">Systemd 服务名</option>
-            <option value="keyword">进程命令行关键字</option>
-            <option value="port">监听端口号</option>
-          </select>
+          <UiSelect
+            :model-value="form.match_type"
+            :options="matchTypeOptions"
+            width="100%"
+            @update:model-value="(v) => { if (typeof v === 'string') form.match_type = v as RemoteServiceMatchType; }"
+          />
         </div>
         <div class="field">
           <label>匹配值 <span class="req">*</span></label>
@@ -164,11 +174,10 @@ async function save() {
           <input v-model="form.log_path" class="input mono" placeholder="如：/opt/order-service/logs/app.log 或 journalctl:order-service" />
         </div>
       </div>
-      <div v-if="error" class="m-error">{{ error }}</div>
-      <div class="m-actions">
-        <button class="btn ghost" @click="emit('close')">取消</button>
-        <button class="btn primary" :disabled="saving" @click="save">{{ saving ? "保存中…" : "保存" }}</button>
-      </div>
-    </div>
-  </div>
+      <div v-if="error" style="margin-top: 12px; padding: 8px 12px; border-radius: 7px; font-size: 12px; background: var(--red-dim); color: var(--red)">{{ error }}</div>
+    <template #footer>
+      <button class="btn ghost sm" @click="emit('close')">取消</button>
+      <button class="btn primary sm" :disabled="saving" @click="save">{{ saving ? "保存中…" : "保存" }}</button>
+    </template>
+  </UiDialog>
 </template>
