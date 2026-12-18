@@ -4,6 +4,16 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.3.2] - 2026-12-18
+
+### 优化
+
+- **全新正规标准矢量桌面图标**：
+  - 重新绘制无水印纯矢量「冰蓝标准云梭」图标，采用连续曲率超椭圆（Squircle）轮廓、内描边高光与精确负空间切割，显著提升深浅桌面及 16px–32px 任务栏/托盘小尺寸下的锐利度与辨识度
+  - 按跨平台规范重新生成全套 Tauri 桌面图标（Windows 多分辨率 `icon.ico`、macOS Apple HIG 安全边距版 `icon.icns` 及全尺寸 PNG），并同步更新应用标题栏与关于页图标
+- **本地无签名打包命令**：
+  - 新增 `npm run tauri:build:local` 脚本与 `src-tauri/tauri.local.conf.json` 覆盖配置，本地调试打包无需配置自动更新私钥即可完成
+
 ## [0.3.1] - 2026-12-18
 
 ### 新增
