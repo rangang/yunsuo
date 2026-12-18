@@ -578,6 +578,16 @@ pub fn list_local_states(state: State<AppState>) -> Vec<LocalServiceState> {
 }
 
 #[tauri::command]
+pub async fn get_local_memory_usage(
+    state: State<'_, AppState>,
+) -> Result<std::collections::HashMap<i64, u64>, String> {
+    let runner = state.runner.clone();
+    tokio::task::spawn_blocking(move || runner.sample_memory_mb())
+        .await
+        .map_err(|e| format!("内存采样失败: {e}"))
+}
+
+#[tauri::command]
 pub fn get_local_logs(state: State<AppState>, service_id: i64) -> Vec<LocalLogLine> {
     state.runner.get_logs(service_id)
 }

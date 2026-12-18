@@ -1,5 +1,5 @@
 import { defineStore } from "pinia";
-import { computed, ref } from "vue";
+import { computed, markRaw, ref } from "vue";
 import { api, onLocalRunEvent } from "@/ipc";
 import type {
   LocalLogLine,
@@ -8,7 +8,7 @@ import type {
   LocalServiceState,
 } from "@/ipc/types";
 
-const MAX_FRONT_LOGS = 5000;
+const MAX_FRONT_LOGS = 2000;
 
 export function defaultState(serviceId: number): LocalServiceState {
   return {
@@ -28,7 +28,9 @@ export const useLocalRunStore = defineStore("localRun", () => {
   const services = ref<LocalService[]>([]);
   const states = ref<Record<number, LocalServiceState>>({});
   const logs = ref<Record<number, LocalLogLine[]>>({});
-  /** 每个服务的日志版本号：即使达到 5000 行上限被裁切，新日志仍会递增版本号以触发自动滚底 */
+  /** 每个运行中服务的实时物理内存占用（MB） */
+  const memoryMap = ref<Record<number, number>>({});
+  /** 每个服务的日志版本号：即使达到 2000 行上限被裁切，新日志仍会递增版本号以触发自动滚底 */
   const logVersions = ref<Record<number, number>>({});
   const selectedId = ref<number | null>(null);
   const initialized = ref(false);
@@ -52,6 +54,9 @@ export const useLocalRunStore = defineStore("localRun", () => {
   const errorCount = computed(
     () => Object.values(states.value).filter((s) => s.status === "error").length,
   );
+  const totalMemoryMb = computed(() =>
+    Object.values(memoryMap.value).reduce((sum, mb) => sum + mb, 0),
+  );
 
   function getState(id: number): LocalServiceState {
     return states.value[id] ?? defaultState(id);
@@ -64,9 +69,13 @@ export const useLocalRunStore = defineStore("localRun", () => {
   function handleEvent(e: LocalRunEvent) {
     if (e.type === "state") {
       states.value[e.state.service_id] = e.state;
+      if (e.state.status === "stopped" || e.state.status === "error") {
+        delete memoryMap.value[e.state.service_id];
+      }
     } else if (e.type === "log") {
       const list = logs.value[e.service_id] ?? (logs.value[e.service_id] = []);
-      list.push(e.line);
+      // NOTE: 日志行只读不可变，使用 markRaw 避免 Vue 为上万行日志创建响应式 Proxy 占用 V8 内存
+      list.push(markRaw(e.line));
       if (list.length > MAX_FRONT_LOGS) {
         list.splice(0, list.length - MAX_FRONT_LOGS);
       }
@@ -74,7 +83,7 @@ export const useLocalRunStore = defineStore("localRun", () => {
     } else if (e.type === "log_batch") {
       if (e.lines.length === 0) return;
       const list = logs.value[e.service_id] ?? (logs.value[e.service_id] = []);
-      list.push(...e.lines);
+      list.push(...e.lines.map((l) => markRaw(l)));
       if (list.length > MAX_FRONT_LOGS) {
         list.splice(0, list.length - MAX_FRONT_LOGS);
       }
@@ -118,9 +127,21 @@ export const useLocalRunStore = defineStore("localRun", () => {
     if (!logs.value[serviceId] || logs.value[serviceId].length === 0) {
       const buffered = await api.getLocalLogs(serviceId);
       if (buffered.length > 0) {
-        logs.value[serviceId] = buffered;
+        logs.value[serviceId] = buffered.map((l) => markRaw(l));
         bumpLogVersion(serviceId);
       }
+    }
+  }
+
+  async function refreshMemoryUsage() {
+    if (activeCount.value === 0) {
+      memoryMap.value = {};
+      return;
+    }
+    try {
+      memoryMap.value = await api.getLocalMemoryUsage();
+    } catch {
+      // 采样失败不影响主流程
     }
   }
 
@@ -168,6 +189,8 @@ export const useLocalRunStore = defineStore("localRun", () => {
     services,
     states,
     logs,
+    memoryMap,
+    totalMemoryMb,
     logVersions,
     selectedId,
     initialized,
@@ -178,6 +201,7 @@ export const useLocalRunStore = defineStore("localRun", () => {
     getState,
     ensureInit,
     refresh,
+    refreshMemoryUsage,
     selectService,
     startService,
     stopService,

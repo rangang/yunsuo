@@ -36,11 +36,14 @@ const svcFilter = ref("");
 const logSearch = ref("");
 const levelFilter = ref<"all" | "warn" | "error">("all");
 const autoScroll = ref(true);
+const showAllLogs = ref(false);
+const DEFAULT_RENDER_LINES = 400;
 const collapsedGroups = ref<Record<string, boolean>>({});
 const termRef = ref<HTMLElement | null>(null);
 const copyHint = ref("");
 const nowMs = ref(Date.now());
 let timer: ReturnType<typeof setInterval> | null = null;
+let memTimer: ReturnType<typeof setInterval> | null = null;
 let scrollRaf = 0;
 let lastScrollTop = 0;
 let programmaticScroll = false;
@@ -51,6 +54,7 @@ const showScanModal = ref(false);
 
 onMounted(async () => {
   await store.ensureInit();
+  await store.refreshMemoryUsage();
   scheduleScrollToBottom();
   timer = setInterval(() => {
     // 仅在有运行中服务时刷新耗时显示，空闲状态零重渲染开销
@@ -58,10 +62,17 @@ onMounted(async () => {
       nowMs.value = Date.now();
     }
   }, 1000);
+  // 每 5 秒采样一次活跃服务物理内存（空闲时零系统调用）
+  memTimer = setInterval(() => {
+    if (store.activeCount > 0) {
+      store.refreshMemoryUsage();
+    }
+  }, 5000);
 });
 
 onUnmounted(() => {
   if (timer) clearInterval(timer);
+  if (memTimer) clearInterval(memTimer);
   if (scrollRaf) cancelAnimationFrame(scrollRaf);
 });
 
@@ -90,6 +101,17 @@ const filteredLogs = computed(() => {
     if (kw && !line.text.toLowerCase().includes(kw)) return false;
     return true;
   });
+});
+
+/** 默认仅渲染最新 400 行 DOM 节点，显著降低 WebView2 渲染内存（搜索/过滤/手动展开时全量展示） */
+const hiddenLogCount = computed(() => {
+  if (showAllLogs.value || logSearch.value.trim() || levelFilter.value !== "all") return 0;
+  return Math.max(0, filteredLogs.value.length - DEFAULT_RENDER_LINES);
+});
+
+const visibleLogs = computed(() => {
+  const hidden = hiddenLogCount.value;
+  return hidden > 0 ? filteredLogs.value.slice(hidden) : filteredLogs.value;
 });
 
 interface ServiceGroup {
@@ -155,11 +177,12 @@ function scheduleScrollToBottom() {
   });
 }
 
-// 切换服务时恢复自动滚底并滚动到该服务最新日志位置
+// 切换服务时恢复自动滚底、折叠旧日志并滚动到该服务最新日志位置
 watch(
   () => store.selectedId,
   () => {
     autoScroll.value = true;
+    showAllLogs.value = false;
     lastScrollTop = 0;
     nextTick(() => scheduleScrollToBottom());
   },
@@ -196,6 +219,12 @@ function onTermScroll() {
 
 function toggleGroup(name: string) {
   collapsedGroups.value[name] = !collapsedGroups.value[name];
+}
+
+function formatMemMb(mb: number | undefined): string {
+  if (!mb || mb <= 0) return "";
+  if (mb >= 1024) return `${(mb / 1024).toFixed(2)} GB`;
+  return `${mb} MB`;
 }
 
 function formatDuration(startedAt: number | null): string {
@@ -393,6 +422,7 @@ async function copyErrorForAi() {
         <span><i class="st-dot running"></i>运行中 <b>{{ store.runningCount }}</b></span>
         <span v-if="store.startingCount > 0"><i class="st-dot starting"></i>启动中 <b style="color: var(--blue)">{{ store.startingCount }}</b></span>
         <span v-if="store.errorCount > 0"><i class="st-dot error"></i>异常 <b style="color: var(--red)">{{ store.errorCount }}</b></span>
+        <span v-if="store.totalMemoryMb > 0">总内存 <b class="mono" style="color: var(--cyan)">{{ formatMemMb(store.totalMemoryMb) }}</b></span>
         <span>共 {{ store.services.length }} 个服务</span>
       </div>
       <div class="top-actions">
@@ -489,6 +519,10 @@ async function copyErrorForAi() {
                       <span v-if="svc.spring_profile">{{ svc.spring_profile }}</span>
                       <span v-if="svc.spring_profile">·</span>
                       <span>运行 {{ formatDuration(store.getState(svc.id).started_at) }}</span>
+                      <template v-if="store.memoryMap[svc.id]">
+                        <span>·</span>
+                        <span class="mono" style="color: var(--cyan)">{{ formatMemMb(store.memoryMap[svc.id]) }}</span>
+                      </template>
                     </template>
                     <template v-else-if="store.getState(svc.id).status === 'building' || store.getState(svc.id).status === 'starting'">
                       <span style="color: var(--blue)">{{ store.getState(svc.id).message || "启动中..." }}</span>
@@ -581,6 +615,10 @@ async function copyErrorForAi() {
               </span>
               <span v-if="activePort > 0 && selectedState.pid" class="m-sep"></span>
               <span v-if="selectedState.pid" class="mi">PID <b class="mono">{{ selectedState.pid }}</b></span>
+              <template v-if="store.memoryMap[selectedService.id]">
+                <span class="m-sep"></span>
+                <span class="mi">内存 <b class="mono" style="color: var(--cyan)">{{ formatMemMb(store.memoryMap[selectedService.id]) }}</b></span>
+              </template>
               <template v-if="selectedService.spring_profile">
                 <span class="m-sep"></span>
                 <span class="mi">Profile <b class="mono">{{ selectedService.spring_profile }}</b></span>
@@ -652,8 +690,13 @@ async function copyErrorForAi() {
               <div v-if="filteredLogs.length === 0" class="term-empty">
                 {{ rawLogs.length === 0 ? "就绪 · 启动服务后实时输出日志" : "无匹配日志" }}
               </div>
+              <div v-if="hiddenLogCount > 0" class="ln-more-wrap">
+                <button type="button" class="ln-more-btn" @click="showAllLogs = true">
+                  已折叠更早的 {{ hiddenLogCount }} 行以节省内存 · 点击展开全部 {{ filteredLogs.length }} 行
+                </button>
+              </div>
               <div
-                v-for="(line, idx) in filteredLogs"
+                v-for="(line, idx) in visibleLogs"
                 :key="idx"
                 class="ln"
                 :class="`lv-${line.level}`"
@@ -664,7 +707,7 @@ async function copyErrorForAi() {
             </div>
 
             <div class="term-foot">
-              <span>已缓冲 {{ rawLogs.length }} / 5,000 行</span>
+              <span>已缓冲 {{ rawLogs.length }} / 2,000 行</span>
               <span v-if="logSearch || levelFilter !== 'all'">当前显示 {{ filteredLogs.length }} 行</span>
               <span style="margin-left: auto" :style="{ color: isRunningLike(selectedService.id) ? 'var(--green)' : 'var(--faint)' }">
                 {{ isRunningLike(selectedService.id) ? "● 进程存活 · 退出云梭时将自动回收" : "○ 服务未运行" }}
@@ -918,6 +961,13 @@ async function copyErrorForAi() {
   white-space: pre-wrap; word-break: break-all; padding: 0 4px; border-radius: 3px;
 }
 .ln-ts { color: #6e7681; margin-right: 8px; user-select: none; }
+.ln-more-wrap { display: flex; justify-content: center; padding: 6px 0 10px; }
+.ln-more-btn {
+  padding: 4px 12px; border-radius: 6px; font-size: 11.5px; cursor: pointer;
+  background: var(--elev); border: 1px solid var(--border-light); color: var(--muted);
+  font-family: inherit;
+}
+.ln-more-btn:hover { border-color: var(--blue); color: var(--blue); }
 .ln.lv-info .ln-text { color: var(--cyan); }
 .ln.lv-ok .ln-text { color: var(--green); font-weight: 600; }
 .ln.lv-warn { background: var(--yellow-dim); }

@@ -12,6 +12,8 @@
     "core:window:allow-is-maximized",
     "dialog:default",
     "notification:default",
-    "autostart:default"
+    "autostart:default",
+    "updater:default",
+    "process:default"
   ]
 }

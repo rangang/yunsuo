@@ -29,9 +29,16 @@ const error = ref("");
 const batch = reactive({
   groupName: "",
   springProfile: "dev",
-  jvmArgs: "-Xmx512m -Xms256m",
+  jvmArgs: "-Xms64m -Xmx384m",
   autoBuildCmd: true,
 });
+
+const JVM_PRESETS = [
+  { label: "极致 192M (懒加载)", value: "-Xms32m -Xmx192m -Dspring.main.lazy-initialization=true" },
+  { label: "极省 256M", value: "-Xms64m -Xmx256m" },
+  { label: "推荐 384M", value: "-Xms64m -Xmx384m" },
+  { label: "充裕 512M", value: "-Xms128m -Xmx512m" },
+];
 
 const selectedRows = computed(() => rows.value.filter((r) => r.selected));
 
@@ -189,7 +196,19 @@ async function importSelected() {
           </div>
           <div class="field">
             <label>JVM 内存参数</label>
-            <input v-model="batch.jvmArgs" class="input mono" placeholder="-Xmx512m -Xms256m" />
+            <input v-model="batch.jvmArgs" class="input mono" placeholder="-Xms64m -Xmx384m" />
+            <div class="preset-row">
+              <button
+                v-for="p in JVM_PRESETS"
+                :key="p.value"
+                type="button"
+                class="preset-chip"
+                :class="{ active: batch.jvmArgs.trim() === p.value }"
+                @click="batch.jvmArgs = p.value"
+              >
+                {{ p.label }}
+              </button>
+            </div>
           </div>
         </div>
         <div style="margin-top: 12px">
@@ -251,4 +270,12 @@ async function importSelected() {
   display: flex; align-items: center; gap: 8px; margin-top: 12px;
   font-size: 12px; color: var(--muted); cursor: pointer;
 }
+.preset-row { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+.preset-chip {
+  padding: 2px 7px; border-radius: 5px; font-size: 11px; cursor: pointer;
+  background: var(--elev); border: 1px solid var(--border-light); color: var(--muted);
+  font-family: inherit;
+}
+.preset-chip:hover { border-color: var(--blue); color: var(--text); }
+.preset-chip.active { background: var(--cyan-dim); border-color: var(--border-accent); color: var(--blue); }
 </style>

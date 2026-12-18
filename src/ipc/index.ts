@@ -705,6 +705,13 @@ const mockApi = {
   async kill_local_port(): Promise<number> {
     return 1;
   },
+  async get_local_memory_usage(): Promise<Record<number, number>> {
+    const out: Record<number, number> = {};
+    for (const [id, st] of mockLocalStates.entries()) {
+      if (st.status === "running") out[id] = 138 + (id % 5) * 14;
+    }
+    return out;
+  },
   async open_local_url({ url }: { url: string }): Promise<void> {
     window.open(url, "_blank");
   },
@@ -1036,6 +1043,7 @@ export const api = {
   scanMavenModules: (rootDir: string) =>
     call<ScannedMavenModule[]>("scan_maven_modules", { rootDir }),
   listLocalStates: () => call<LocalServiceState[]>("list_local_states"),
+  getLocalMemoryUsage: () => call<Record<number, number>>("get_local_memory_usage"),
   getLocalLogs: (serviceId: number) => call<LocalLogLine[]>("get_local_logs", { serviceId }),
   clearLocalLogs: (serviceId: number) => call<void>("clear_local_logs", { serviceId }),
   startLocalService: (id: number, withBuild: boolean, cleanTarget = false) =>

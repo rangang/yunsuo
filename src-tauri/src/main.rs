@@ -18,6 +18,8 @@ fn main() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
         ))
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
@@ -25,10 +27,12 @@ fn main() {
             std::fs::create_dir_all(&log_dir)?;
             let conn = rusqlite::Connection::open(dir.join("data.db"))?;
             store::init(&conn)?;
+            let runner = Arc::new(runner::ServiceManager::new());
+            runner.start_auto_memory_trim_loop();
             app.manage(commands::AppState {
                 db: Arc::new(Mutex::new(conn)),
                 deploy: Arc::new(Mutex::new(None)),
-                runner: Arc::new(runner::ServiceManager::new()),
+                runner,
                 ssh_pool: Arc::new(monitor::SshPool::new()),
                 remote_logs: Arc::new(remote_log::RemoteLogManager::new()),
                 log_dir,
@@ -87,6 +91,10 @@ fn main() {
                 if !force_quit && to_tray {
                     api.prevent_close();
                     let _ = window.hide();
+                    // 隐藏到托盘后主动整理云梭与 WebView2 进程树物理内存
+                    tauri::async_runtime::spawn_blocking(|| {
+                        let _ = runner::trim_app_process_tree();
+                    });
                 } else {
                     app.state::<commands::AppState>().runner.stop_all(None);
                 }
@@ -126,6 +134,7 @@ fn main() {
             commands::delete_local_service,
             commands::scan_maven_modules,
             commands::list_local_states,
+            commands::get_local_memory_usage,
             commands::get_local_logs,
             commands::clear_local_logs,
             commands::start_local_service,

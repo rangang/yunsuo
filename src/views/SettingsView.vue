@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { onMounted, ref, type Component } from "vue";
-import { Bell, Info, Rocket, Shield, SlidersHorizontal } from "lucide-vue-next";
+import { Bell, Info, RefreshCw, Rocket, Shield, SlidersHorizontal } from "lucide-vue-next";
 import { api, autostart, isTauri } from "@/ipc";
 import { useDialogs } from "@/stores/dialogs";
+import { useUpdaterStore } from "@/stores/updater";
 import { applyTheme } from "@/theme";
 import { credStore, osName } from "@/platform";
 import logoUrl from "@/assets/logo.png";
@@ -38,6 +39,7 @@ const timeoutOptions: SelectOption[] = [
 ];
 
 const dialogs = useDialogs();
+const updater = useUpdaterStore();
 const section = ref("general");
 const navs: { id: string; name: string; icon: Component }[] = [
   { id: "general", name: "通用", icon: SlidersHorizontal },
@@ -49,6 +51,7 @@ const navs: { id: string; name: string; icon: Component }[] = [
 
 const theme = ref("dark");
 const autoStart = ref(false);
+const autoCheckUpdate = ref(true);
 const closeToTray = ref(true);
 const backupKeep = ref(3);
 const autoHealth = ref(true);
@@ -87,6 +90,15 @@ async function changeCloseToTray(v: string) {
   await set("close_to_tray", v);
 }
 
+async function changeAutoCheckUpdate(nextVal: boolean) {
+  autoCheckUpdate.value = nextVal;
+  await set("auto_check_update", nextVal ? "1" : "0");
+}
+
+async function manualCheckUpdate() {
+  await updater.checkForUpdates(false);
+}
+
 async function cleanLogs() {
   const ok = await dialogs.confirm("清理 90 天前的部署日志文件？\n历史记录会保留，仅删除过期日志文件。", { title: "清理日志" });
   if (!ok) return;
@@ -103,6 +115,7 @@ const hours = Array.from({ length: 24 }, (_, i) => i);
 
 onMounted(async () => {
   theme.value = await api.getSetting("theme", "dark");
+  autoCheckUpdate.value = (await api.getSetting("auto_check_update", "1")) === "1";
   closeToTray.value = (await api.getSetting("close_to_tray", "1")) === "1";
   backupKeep.value = Number(await api.getSetting("default_backup_keep", "3")) || 3;
   autoHealth.value = (await api.getSetting("auto_health_check", "1")) === "1";
@@ -159,6 +172,10 @@ onMounted(async () => {
           <div class="set-row">
             <div><div class="r-label">开机自启动</div><div class="r-desc">登录 {{ osName }} 后自动运行</div></div>
             <div class="r-ctrl"><UiSwitch :model-value="autoStart" @update:model-value="changeAutostart" /></div>
+          </div>
+          <div class="set-row">
+            <div><div class="r-label">启动时自动检查更新</div><div class="r-desc">优先通过国内加速节点检测新版本，失败自动切换 GitHub</div></div>
+            <div class="r-ctrl"><UiSwitch :model-value="autoCheckUpdate" @update:model-value="changeAutoCheckUpdate" /></div>
           </div>
           <div class="set-row">
             <div><div class="r-label">关闭主窗口时</div><div class="r-desc">部署进行中始终最小化到托盘继续执行</div></div>
@@ -271,9 +288,34 @@ onMounted(async () => {
           <div class="a-mark">
             <img :src="logoUrl" alt="云梭" />
           </div>
-          <div style="font-size: 17px; font-weight: 700">云梭 <span class="mono" style="color: var(--cyan); font-weight: 600; font-size: 12px">v0.3.0</span></div>
+          <div style="font-size: 17px; font-weight: 700">云梭 <span class="mono" style="color: var(--cyan); font-weight: 600; font-size: 12px">v{{ updater.currentVersion }}</span></div>
           <div style="font-size: 12.5px; color: var(--muted); margin-top: 6px">一键打包部署 · 让发版像穿梭一样快</div>
           <div style="font-size: 12px; color: var(--faint); margin-top: 10px">Tauri 2 · Rust · Vue 3　|　{{ isTauri ? "桌面应用" : "浏览器调试模式" }}</div>
+
+          <div class="about-update">
+            <button
+              v-if="updater.hasUpdate"
+              class="btn primary sm"
+              @click="updater.openModal()"
+            >
+              发现新版本 v{{ updater.updateInfo?.version }}，立即更新
+            </button>
+            <button
+              v-else
+              class="btn ghost sm"
+              :disabled="updater.isBusy"
+              @click="manualCheckUpdate"
+            >
+              <RefreshCw :size="13" :class="{ 'about-spin': updater.status === 'checking' }" />
+              {{ updater.status === "checking" ? "正在检查更新…" : "检查更新" }}
+            </button>
+            <div v-if="updater.status === 'latest'" class="about-update-tip ok">
+              当前已是最新版本{{ updater.lastCheckedAt ? `（${updater.lastCheckedAt} 已检查）` : "" }}
+            </div>
+            <div v-else-if="updater.status === 'error' && updater.errorMessage" class="about-update-tip err">
+              {{ updater.errorMessage }}
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -303,4 +345,24 @@ onMounted(async () => {
   overflow: hidden;
 }
 .about-box .a-mark img { width: 100%; height: 100%; display: block; }
+.about-update {
+  margin-top: 22px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+.about-update-tip {
+  font-size: 12px;
+  max-width: 420px;
+  line-height: 1.5;
+  word-break: break-word;
+}
+.about-update-tip.ok { color: var(--green); }
+.about-update-tip.err { color: var(--red); }
+.about-spin { animation: aboutSpin 1s linear infinite; }
+@keyframes aboutSpin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
 </style>

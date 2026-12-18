@@ -18,7 +18,7 @@ const form = reactive({
   build_command: props.service?.build_command ?? "",
   run_command: props.service?.run_command ?? "",
   spring_profile: props.service?.spring_profile ?? "dev",
-  jvm_args: props.service?.jvm_args ?? "-Xmx512m",
+  jvm_args: props.service?.jvm_args ?? "-Xms64m -Xmx384m",
   env_vars: props.service?.env_vars ?? "",
   port: props.service?.port ? String(props.service.port) : "",
   jdwp_port: props.service?.jdwp_port ? String(props.service.jdwp_port) : "",
@@ -28,6 +28,13 @@ const form = reactive({
 const saving = ref(false);
 const error = ref("");
 
+const JVM_PRESETS = [
+  { label: "极致 192M (懒加载)", value: "-Xms32m -Xmx192m -Dspring.main.lazy-initialization=true" },
+  { label: "极省 256M", value: "-Xms64m -Xmx256m" },
+  { label: "推荐 384M", value: "-Xms64m -Xmx384m" },
+  { label: "充裕 512M", value: "-Xms128m -Xmx512m" },
+];
+
 /** 实时预览最终拼接的启动命令，逻辑与后端 runner::compose_run_command 保持一致 */
 const commandPreview = computed(() => {
   const custom = form.run_command.trim();
@@ -35,15 +42,70 @@ const commandPreview = computed(() => {
   const profile = form.spring_profile.trim();
   const jdwp = parseInt(form.jdwp_port, 10) || 0;
   let jvm = form.jvm_args.trim();
-  if ((form.run_mode === "maven" || form.run_mode === "jar") && !jvm.includes("file.encoding")) {
-    jvm = `${jvm ? jvm + " " : ""}-Dfile.encoding=UTF-8`;
+  if (form.run_mode === "maven" || form.run_mode === "jar") {
+    if (!jvm.includes("file.encoding")) {
+      jvm = `${jvm ? jvm + " " : ""}-Dfile.encoding=UTF-8`;
+    }
+    if (!jvm.includes("ActiveProcessorCount")) {
+      jvm = `${jvm ? jvm + " " : ""}-XX:ActiveProcessorCount=2`;
+    }
+    if (!jvm.includes("TieredStopAtLevel") && !jvm.includes("TieredCompilation")) {
+      jvm = `${jvm ? jvm + " " : ""}-XX:TieredStopAtLevel=1`;
+    }
+    if (!jvm.includes("CICompilerCount")) {
+      jvm = `${jvm ? jvm + " " : ""}-XX:CICompilerCount=2`;
+    }
+    if (!jvm.includes("ReservedCodeCacheSize")) {
+      jvm = `${jvm ? jvm + " " : ""}-XX:ReservedCodeCacheSize=32m`;
+    }
+    const hasCustomGc = ["UseSerialGC", "UseG1GC", "UseZGC", "UseParallelGC", "UseShenandoahGC", "UseConcMarkSweepGC"].some((f) => jvm.includes(f));
+    if (!hasCustomGc) {
+      jvm = `${jvm ? jvm + " " : ""}-XX:+UseSerialGC`;
+    }
+    if (!jvm.includes("NewRatio")) {
+      jvm = `${jvm ? jvm + " " : ""}-XX:NewRatio=4`;
+    }
+    if (!jvm.includes("MinHeapFreeRatio")) {
+      jvm = `${jvm ? jvm + " " : ""}-XX:MinHeapFreeRatio=10`;
+    }
+    if (!jvm.includes("MaxHeapFreeRatio")) {
+      jvm = `${jvm ? jvm + " " : ""}-XX:MaxHeapFreeRatio=30`;
+    }
+    if (!jvm.includes("-Xss") && !jvm.includes("ThreadStackSize")) {
+      jvm = `${jvm ? jvm + " " : ""}-Xss384k`;
+    }
+    if (!jvm.includes("io.netty.allocator.numHeapArenas")) {
+      jvm = `${jvm ? jvm + " " : ""}-Dio.netty.allocator.numHeapArenas=1`;
+    }
+    if (!jvm.includes("io.netty.allocator.numDirectArenas")) {
+      jvm = `${jvm ? jvm + " " : ""}-Dio.netty.allocator.numDirectArenas=1`;
+    }
+    if (!jvm.includes("io.netty.allocator.maxOrder")) {
+      jvm = `${jvm ? jvm + " " : ""}-Dio.netty.allocator.maxOrder=7`;
+    }
+    if (!jvm.includes("io.netty.allocator.useCacheForAllThreads")) {
+      jvm = `${jvm ? jvm + " " : ""}-Dio.netty.allocator.useCacheForAllThreads=false`;
+    }
+    if (!jvm.includes("spring.jmx.enabled")) {
+      jvm = `${jvm ? jvm + " " : ""}-Dspring.jmx.enabled=false`;
+    }
+    if (!jvm.includes("server.tomcat.threads.max")) {
+      jvm = `${jvm ? jvm + " " : ""}-Dserver.tomcat.threads.max=20`;
+    }
+    if (!jvm.includes("server.tomcat.threads.min-spare")) {
+      jvm = `${jvm ? jvm + " " : ""}-Dserver.tomcat.threads.min-spare=2`;
+    }
   }
   if (jdwp > 0 && !jvm.includes("jdwp")) {
     jvm = `${jvm ? jvm + " " : ""}-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=*:${jdwp}`;
   }
 
   if (form.run_mode === "maven") {
-    let cmd = custom || (mod ? `mvn spring-boot:run -pl ${mod}` : "mvn spring-boot:run");
+    if (!custom) {
+      const profileArg = profile ? ` --spring.profiles.active=${profile}` : "";
+      return `java ${jvm} @target/.yunsuo-run.argfile <MainClass>${profileArg}（单 JVM 省内存直启，JDK 9+ 自动生效）`;
+    }
+    let cmd = custom;
     if (profile && !cmd.includes("spring-boot.run.profiles")) {
       cmd += ` -Dspring-boot.run.profiles=${profile}`;
     }
@@ -163,7 +225,7 @@ async function remove() {
       <div class="mode-tabs">
         <button type="button" class="mode-tab" :class="{ active: form.run_mode === 'maven' }" @click="setMode('maven')">
           <b>Maven 快启（推荐）</b>
-          <span>spring-boot:run 增量快启</span>
+          <span>单 JVM 直启 · 省内存</span>
         </button>
         <button type="button" class="mode-tab" :class="{ active: form.run_mode === 'jar' }" @click="setMode('jar')">
           <b>打包运行 JAR</b>
@@ -229,7 +291,19 @@ async function remove() {
         <template v-if="form.run_mode !== 'custom'">
           <div class="field">
             <label>JVM 参数</label>
-            <input v-model="form.jvm_args" class="input mono" placeholder="-Xmx512m -Xms256m" />
+            <input v-model="form.jvm_args" class="input mono" placeholder="-Xms64m -Xmx384m" />
+            <div class="preset-row">
+              <button
+                v-for="p in JVM_PRESETS"
+                :key="p.value"
+                type="button"
+                class="preset-chip"
+                :class="{ active: form.jvm_args.trim() === p.value }"
+                @click="form.jvm_args = p.value"
+              >
+                {{ p.label }}
+              </button>
+            </div>
           </div>
           <div class="field">
             <label>组内启动顺序（数字越小越先启动）</label>
@@ -294,4 +368,12 @@ async function remove() {
   padding: 9px 12px; font-family: var(--mono); font-size: 11.8px; color: var(--blue);
   line-height: 1.55; word-break: break-all; user-select: text;
 }
+.preset-row { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+.preset-chip {
+  padding: 2px 7px; border-radius: 5px; font-size: 11px; cursor: pointer;
+  background: var(--elev); border: 1px solid var(--border-light); color: var(--muted);
+  font-family: inherit;
+}
+.preset-chip:hover { border-color: var(--blue); color: var(--text); }
+.preset-chip.active { background: var(--cyan-dim); border-color: var(--border-accent); color: var(--blue); }
 </style>

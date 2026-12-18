@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { useAppStore } from "@/stores/app";
 import { useLocalRunStore } from "@/stores/localRun";
+import { useUpdaterStore } from "@/stores/updater";
 
 const store = useAppStore();
 const localRun = useLocalRunStore();
+const updater = useUpdaterStore();
 </script>
 
 <template>
@@ -34,7 +36,15 @@ const localRun = useLocalRunStore();
       <span v-if="localRun.activeCount > 0" class="sb-item ok mono">
         ● {{ localRun.activeCount }} 本地运行
       </span>
-      <span class="sb-item mono">v0.3.0</span>
+      <button
+        v-if="updater.hasUpdate"
+        class="sb-update mono"
+        title="点击查看新版本并更新"
+        @click="updater.openModal()"
+      >
+        ↑ v{{ updater.updateInfo?.version }}
+      </button>
+      <span class="sb-item mono">v{{ updater.currentVersion }}</span>
     </div>
   </footer>
 </template>
@@ -72,5 +82,24 @@ const localRun = useLocalRunStore();
   width: 1px;
   height: 10px;
   background: var(--border-light);
+}
+.sb-update {
+  border: 1px solid var(--border-accent);
+  background: var(--cyan-dim);
+  color: var(--cyan);
+  border-radius: 999px;
+  padding: 0 7px;
+  height: 17px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.sb-update:hover {
+  background: var(--cyan);
+  color: var(--chrome);
 }
 </style>
