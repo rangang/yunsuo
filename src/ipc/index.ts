@@ -449,11 +449,32 @@ const mockApi = {
   async list_environments(): Promise<string[]> {
     return ["default", "生产"];
   },
+  async list_profiles_by_project({ projectId }: { projectId: number }): Promise<DeployProfile[]> {
+    return [
+      {
+        project_id: projectId,
+        server_id: 1,
+        env_name: "default",
+        remote_dir: "/var/www/myapp",
+        site_dir: "current",
+        jar_name: "app.jar",
+        restart_command: "sudo systemctl reload nginx",
+        health_check_url: "https://myapp.example.com",
+        backup_keep: 3,
+        is_prod: true,
+        strip_root: true,
+        log_path: "/var/log/nginx/error.log",
+      },
+    ];
+  },
   async get_setting({ key }: { key: string }): Promise<string> {
     return key === "maven_path" ? "" : "1";
   },
   async set_setting(): Promise<void> {},
   async save_text_file(): Promise<void> {},
+  async read_text_file(): Promise<string> {
+    throw new Error("浏览器调试模式请通过文件选择器读取");
+  },
   async open_log_dir(): Promise<void> {},
   async reveal_path(): Promise<void> {},
   async cleanup_old_logs(): Promise<number> {
@@ -1013,9 +1034,12 @@ export const api = {
   saveProfile: (input: DeployProfile) => call<DeployProfile>("save_profile", { input }),
   listEnvironments: (projectId: number, serverId: number) =>
     call<string[]>("list_environments", { projectId, serverId }),
+  listProfilesByProject: (projectId: number) =>
+    call<DeployProfile[]>("list_profiles_by_project", { projectId }),
   getSetting: (key: string, defaultVal = "1") => call<string>("get_setting", { key, default: defaultVal }),
   setSetting: (key: string, value: string) => call<void>("set_setting", { key, value }),
   saveTextFile: (path: string, content: string) => call<void>("save_text_file", { path, content }),
+  readTextFile: (path: string) => call<string>("read_text_file", { path }),
   openLogDir: () => call<void>("open_log_dir"),
   revealPath: (path: string) => call<void>("reveal_path", { path }),
   cleanupOldLogs: (days: number) => call<number>("cleanup_old_logs", { days }),
@@ -1118,6 +1142,57 @@ export async function exportTextFile(defaultName: string, content: string): Prom
   a.click();
   URL.revokeObjectURL(a.href);
   return true;
+}
+
+/** 导出 JSON 配置文件：Tauri 用系统保存对话框，浏览器降级为下载 */
+export async function exportJsonFile(defaultName: string, content: string): Promise<boolean> {
+  if (isTauri) {
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    const path = await save({
+      defaultPath: defaultName,
+      filters: [{ name: "云梭配置 (JSON)", extensions: ["json"] }],
+    });
+    if (!path) return false;
+    await api.saveTextFile(path, content);
+    return true;
+  }
+  const blob = new Blob([content], { type: "application/json;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = defaultName;
+  a.click();
+  URL.revokeObjectURL(a.href);
+  return true;
+}
+
+/** 选择并读取 JSON 配置文件内容：Tauri 用系统文件对话框 + Rust 读取，浏览器降级为 file input */
+export async function pickJsonFileContent(): Promise<{ name: string; content: string } | null> {
+  if (isTauri) {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const selected = await open({
+      directory: false,
+      multiple: false,
+      filters: [{ name: "云梭配置 (JSON)", extensions: ["json"] }],
+    });
+    if (typeof selected !== "string") return null;
+    const content = await api.readTextFile(selected);
+    const name = selected.split(/[\\/]/).filter(Boolean).pop() ?? "config.json";
+    return { name, content };
+  }
+  return new Promise((resolve) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".json,application/json";
+    input.onchange = async () => {
+      const file = input.files?.[0];
+      if (!file) {
+        resolve(null);
+        return;
+      }
+      resolve({ name: file.name, content: await file.text() });
+    };
+    input.click();
+  });
 }
 
 /** 订阅部署事件（Tauri event / 浏览器 mock 事件总线） */

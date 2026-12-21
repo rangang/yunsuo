@@ -251,6 +251,12 @@ pub fn list_environments(state: State<AppState>, project_id: i64, server_id: i64
 }
 
 #[tauri::command]
+pub fn list_profiles_by_project(state: State<AppState>, project_id: i64) -> Result<Vec<DeployProfile>, String> {
+    let db = state.db.lock().unwrap();
+    store::list_profiles_by_project(&db, project_id)
+}
+
+#[tauri::command]
 pub fn get_setting(state: State<AppState>, key: String, default: Option<String>) -> Result<String, String> {
     let db = state.db.lock().unwrap();
     Ok(store::get_setting(&db, &key, &default.unwrap_or_else(|| "1".into())))
@@ -265,6 +271,19 @@ pub fn set_setting(state: State<AppState>, key: String, value: String) -> Result
 #[tauri::command]
 pub fn save_text_file(path: String, content: String) -> Result<(), String> {
     std::fs::write(&path, content).map_err(|e| format!("写入文件失败: {e}"))
+}
+
+#[tauri::command]
+pub fn read_text_file(path: String) -> Result<String, String> {
+    const MAX_BYTES: u64 = 5 * 1024 * 1024;
+    let meta = std::fs::metadata(&path).map_err(|e| format!("读取文件信息失败: {e}"))?;
+    if !meta.is_file() {
+        return Err("所选路径不是有效文件".into());
+    }
+    if meta.len() > MAX_BYTES {
+        return Err("配置文件体积超过 5 MB 上限，无法读取".into());
+    }
+    std::fs::read_to_string(&path).map_err(|e| format!("读取文件失败: {e}"))
 }
 
 #[tauri::command]

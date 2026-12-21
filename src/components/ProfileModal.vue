@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from "vue";
+import { Share2, Upload } from "lucide-vue-next";
 import { api } from "@/ipc";
 import { useAppStore } from "@/stores/app";
 import {
@@ -8,9 +9,12 @@ import {
   type Project,
   type SuggestedProfileResult,
 } from "@/ipc/types";
+import type { SharedDeployProfile } from "@/utils/configShare";
 import UiDialog from "@/components/ui/UiDialog.vue";
 import UiSwitch from "@/components/ui/UiSwitch.vue";
 import UiSelect, { type SelectOption } from "@/components/ui/UiSelect.vue";
+import ConfigShareModal from "@/components/ConfigShareModal.vue";
+import ConfigImportModal from "@/components/ConfigImportModal.vue";
 
 const props = defineProps<{ project: Project; serverId: number; envName: string; profile: DeployProfile | null }>();
 const emit = defineEmits<{ (e: "close"): void; (e: "saved", p: DeployProfile): void }>();
@@ -49,7 +53,36 @@ const form = reactive({
 });
 const saving = ref(false);
 const probing = ref(false);
+const showShare = ref(false);
+const showImport = ref(false);
 const suggestInfo = ref<SuggestedProfileResult | null>(null);
+
+const draftProfile = computed<DeployProfile>(() => ({
+  project_id: props.project.id,
+  server_id: props.serverId,
+  env_name: props.envName,
+  remote_dir: form.remote_dir.trim(),
+  site_dir: form.site_dir.trim() || "current",
+  jar_name: form.jar_name.trim(),
+  restart_command: form.restart_command.trim(),
+  health_check_url: form.health_check_url.trim(),
+  backup_keep: Number(form.backup_keep) || 3,
+  is_prod: form.is_prod,
+  strip_root: form.strip_root,
+  log_path: form.log_path.trim(),
+}));
+
+function applyImportedProfile(p: SharedDeployProfile) {
+  form.remote_dir = p.remote_dir;
+  form.site_dir = p.site_dir || "current";
+  form.jar_name = p.jar_name;
+  form.restart_command = p.restart_command;
+  form.health_check_url = p.health_check_url;
+  form.backup_keep = Number(p.backup_keep) || 3;
+  form.is_prod = p.is_prod;
+  form.strip_root = p.strip_root;
+  form.log_path = p.log_path;
+}
 const selectedCandidateIdx = ref<number>(0);
 const error = ref("");
 
@@ -275,10 +308,40 @@ async function save() {
 
       <div v-if="error" style="margin-top: 12px; padding: 8px 12px; border-radius: 7px; font-size: 12px; background: var(--red-dim); color: var(--red)">{{ error }}</div>
     <template #footer>
+      <div style="display: flex; align-items: center; gap: 8px; margin-right: auto">
+        <button type="button" class="btn ghost sm" @click="showImport = true">
+          <Upload :size="14" :stroke-width="2" />
+          导入
+        </button>
+        <button
+          type="button"
+          class="btn ghost sm"
+          :disabled="!form.remote_dir.trim()"
+          @click="showShare = true"
+        >
+          <Share2 :size="14" :stroke-width="2" />
+          分享
+        </button>
+      </div>
       <button class="btn ghost sm" @click="emit('close')">取消</button>
       <button class="btn primary sm" :disabled="saving" @click="save">{{ saving ? "保存中…" : "保存配置" }}</button>
     </template>
   </UiDialog>
+  <ConfigShareModal
+    v-if="showShare"
+    mode="profile"
+    :project="project"
+    :profile="draftProfile"
+    :servers="store.servers"
+    @close="showShare = false"
+  />
+  <ConfigImportModal
+    v-if="showImport"
+    mode="profile"
+    :servers="store.servers"
+    @close="showImport = false"
+    @imported-profile="applyImportedProfile"
+  />
 </template>
 
 <style scoped>

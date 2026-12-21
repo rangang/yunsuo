@@ -15,11 +15,13 @@ import {
   RotateCw,
   Search,
   Settings2,
+  Share2,
   Sparkles,
   Square,
   Terminal,
   Trash2,
   Unplug,
+  Upload,
   X,
 } from "lucide-vue-next";
 import { api } from "@/ipc";
@@ -28,6 +30,8 @@ import { useLocalRunStore } from "@/stores/localRun";
 import { useDialogs } from "@/stores/dialogs";
 import LocalServiceModal from "@/components/LocalServiceModal.vue";
 import ScanMavenModal from "@/components/ScanMavenModal.vue";
+import ConfigShareModal from "@/components/ConfigShareModal.vue";
+import ConfigImportModal from "@/components/ConfigImportModal.vue";
 
 const store = useLocalRunStore();
 const dialogs = useDialogs();
@@ -51,6 +55,29 @@ let programmaticScroll = false;
 const showServiceModal = ref(false);
 const editingService = ref<LocalService | null>(null);
 const showScanModal = ref(false);
+const showShareModal = ref(false);
+const shareInitialServiceId = ref<number | null>(null);
+const shareInitialGroupName = ref<string | undefined>(undefined);
+const showImportModal = ref(false);
+
+function openShareAll() {
+  shareInitialServiceId.value = null;
+  shareInitialGroupName.value = undefined;
+  showShareModal.value = true;
+}
+
+function openShareService(svc: LocalService) {
+  shareInitialServiceId.value = svc.id;
+  shareInitialGroupName.value = svc.group_name;
+  showShareModal.value = true;
+}
+
+async function onLocalImported(saved: LocalService[]) {
+  await store.refresh();
+  if (saved.length > 0) {
+    store.selectService(saved[0].id);
+  }
+}
 
 onMounted(async () => {
   await store.ensureInit();
@@ -426,6 +453,14 @@ async function copyErrorForAi() {
         <span>共 {{ store.services.length }} 个服务</span>
       </div>
       <div class="top-actions">
+        <button class="btn ghost sm" @click="showImportModal = true">
+          <Upload :size="15" :stroke-width="2" />
+          导入
+        </button>
+        <button class="btn ghost sm" :disabled="store.services.length === 0" @click="openShareAll">
+          <Share2 :size="15" :stroke-width="2" />
+          分享
+        </button>
         <button class="btn ghost sm" @click="showScanModal = true">
           <FolderSearch :size="15" :stroke-width="2" />
           扫描 Maven 多模块
@@ -598,6 +633,10 @@ async function copyErrorForAi() {
                     停止
                   </button>
                 </template>
+                <button class="btn ghost sm" @click="openShareService(selectedService)" title="分享当前服务配置">
+                  <Share2 :size="15" :stroke-width="2" />
+                  分享
+                </button>
                 <button class="btn ghost sm" @click="openEditModal(selectedService)">
                   <Settings2 :size="15" :stroke-width="2" />
                   配置
@@ -734,6 +773,21 @@ async function copyErrorForAi() {
       v-if="showScanModal"
       @close="showScanModal = false"
       @imported="store.refresh()"
+    />
+    <ConfigShareModal
+      v-if="showShareModal"
+      mode="local"
+      :local-services="store.services"
+      :initial-service-id="shareInitialServiceId"
+      :initial-group-name="shareInitialGroupName"
+      @close="showShareModal = false"
+    />
+    <ConfigImportModal
+      v-if="showImportModal"
+      mode="local"
+      :existing-local-services="store.services"
+      @close="showImportModal = false"
+      @imported-local="onLocalImported"
     />
   </div>
 </template>

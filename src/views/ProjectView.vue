@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
-import { Copy, FolderOpen, MoreHorizontal, Package, Pencil, Play, Plus, RotateCcw, ScrollText, Server as ServerIcon, Settings2, Sparkles, Square, Trash2 } from "lucide-vue-next";
+import { Copy, FolderOpen, MoreHorizontal, Package, Pencil, Play, Plus, RotateCcw, ScrollText, Server as ServerIcon, Settings2, Share2, Sparkles, Square, Trash2, Upload } from "lucide-vue-next";
 import {
   DropdownMenuContent,
   DropdownMenuItem,
@@ -26,6 +26,8 @@ import ProfileModal from "@/components/ProfileModal.vue";
 import ConfirmDeployModal from "@/components/ConfirmDeployModal.vue";
 import PackageExportModal from "@/components/PackageExportModal.vue";
 import RemoteLogDrawer from "@/components/RemoteLogDrawer.vue";
+import ConfigShareModal from "@/components/ConfigShareModal.vue";
+import ConfigImportModal from "@/components/ConfigImportModal.vue";
 import BorderBeam from "@/components/ui/BorderBeam.vue";
 import UiSelect, { type SelectOption } from "@/components/ui/UiSelect.vue";
 
@@ -46,6 +48,8 @@ const showProfile = ref(false);
 const showConfirm = ref(false);
 const showPackageModal = ref(false);
 const showRemoteLog = ref(false);
+const showShare = ref(false);
+const showImport = ref(false);
 
 /* ---------- 成品包 / 跳过构建状态（随组件按项目 ID 隔离挂载，绝不跨项目串联） ---------- */
 const packageOverride = ref<string | null>(null);
@@ -441,6 +445,14 @@ async function onProjectCloned(created?: Project) {
   }
 }
 
+async function onProjectImported(created: Project, importedServerId: number | null, envName: string) {
+  if (importedServerId !== null) {
+    store.setProjectTarget(created.id, importedServerId, envName || "default");
+  }
+  await store.refresh();
+  store.openProject(created.id);
+}
+
 onMounted(async () => {
   await deployStore.ensureInit();
   await initTarget();
@@ -456,7 +468,9 @@ onMounted(async () => {
       showProfile.value ||
       showConfirm.value ||
       showPackageModal.value ||
-      showRemoteLog.value;
+      showRemoteLog.value ||
+      showShare.value ||
+      showImport.value;
     if (blocked) {
       dragOver.value = false;
       return;
@@ -493,11 +507,24 @@ onUnmounted(() => {
     <div class="empty-state">
       <div class="e-title">暂无部署项目</div>
       <div class="e-desc">添加前端、Java 或成品包项目后，即可一键构建、上传与原子发布</div>
-      <button class="btn primary" @click="emit('add-project')">
-        <Plus :size="16" :stroke-width="2.2" />
-        添加项目
-      </button>
+      <div style="display: flex; gap: 10px">
+        <button class="btn ghost" @click="showImport = true">
+          <Upload :size="15" :stroke-width="2" />
+          导入配置
+        </button>
+        <button class="btn primary" @click="emit('add-project')">
+          <Plus :size="16" :stroke-width="2.2" />
+          添加项目
+        </button>
+      </div>
     </div>
+    <ConfigImportModal
+      v-if="showImport"
+      mode="project"
+      :servers="store.servers"
+      @close="showImport = false"
+      @imported-project="onProjectImported"
+    />
   </div>
 
   <div class="main deploy-main" style="position: relative" v-else-if="project">
@@ -581,6 +608,14 @@ onUnmounted(() => {
               <DropdownMenuItem class="deploy-more-item" :disabled="running" @select="cloning = true">
                 <Copy :size="15" :stroke-width="1.9" />
                 <span>克隆项目</span>
+              </DropdownMenuItem>
+              <DropdownMenuItem class="deploy-more-item" :disabled="running" @select="showShare = true">
+                <Share2 :size="15" :stroke-width="1.9" />
+                <span>分享配置</span>
+              </DropdownMenuItem>
+              <DropdownMenuItem class="deploy-more-item" :disabled="running" @select="showImport = true">
+                <Upload :size="15" :stroke-width="1.9" />
+                <span>导入配置</span>
               </DropdownMenuItem>
               <DropdownMenuSeparator class="deploy-more-sep" />
               <DropdownMenuItem class="deploy-more-item danger" :disabled="running" @select="remove">
@@ -736,6 +771,20 @@ onUnmounted(() => {
       :project="project"
       @close="showPackageModal = false"
       @confirm="doStartPackage"
+    />
+    <ConfigShareModal
+      v-if="showShare && project"
+      mode="project"
+      :project="project"
+      :servers="store.servers"
+      @close="showShare = false"
+    />
+    <ConfigImportModal
+      v-if="showImport"
+      mode="project"
+      :servers="store.servers"
+      @close="showImport = false"
+      @imported-project="onProjectImported"
     />
     <RemoteLogDrawer
       v-if="showRemoteLog && currentServer"
