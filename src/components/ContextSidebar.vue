@@ -248,22 +248,43 @@ function serverDotClass(id: number): string {
 }
 
 .ctx-item {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 9px;
   padding: 7px 10px;
   border-radius: 7px;
+  border: 1px solid transparent;
   color: var(--muted);
   cursor: pointer;
-  transition: background 0.14s, color 0.14s;
+  transition: background 0.14s var(--ease), border-color 0.14s var(--ease), color 0.14s var(--ease);
 }
 .ctx-item:hover {
   background: var(--hover);
   color: var(--text);
 }
 .ctx-item.active {
-  background: var(--elev);
+  background: var(--cyan-dim);
+  border-color: var(--border-accent);
   color: var(--text);
+}
+.ctx-item.active:hover {
+  background: var(--cyan-dim);
+  border-color: var(--cyan);
+}
+.ctx-item.active::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: 7px;
+  bottom: 7px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--cyan);
+  box-shadow: 0 0 8px var(--cyan-glow);
+}
+.ctx-item.active .ctx-sub {
+  color: var(--muted);
 }
 
 .ctx-info {

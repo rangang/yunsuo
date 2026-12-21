@@ -191,6 +191,7 @@ const normalizedOptions = computed(() =>
   color: var(--text);
 }
 .ui-select-item[data-state="checked"] {
+  background: var(--cyan-dim);
   color: var(--text);
   font-weight: 600;
 }

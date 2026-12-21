@@ -5,6 +5,8 @@ node_modules/
 dist/
 src-tauri/target/
 yunsuo-cli/target/
+website/docs/.vitepress/dist/
+website/docs/.vitepress/cache/
 
 # Tauri generated
 src-tauri/gen/schemas/

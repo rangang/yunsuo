@@ -854,11 +854,31 @@ async function copyErrorForAi() {
 .icon-btn.red { color: var(--red); background: var(--red-dim); border-color: rgba(244, 63, 94, 0.22); }
 
 .svc-item {
+  position: relative;
   display: flex; align-items: center; gap: 10px; padding: 8px 10px;
   border-radius: 8px; margin-bottom: 3px; border: 1px solid transparent; cursor: pointer;
+  transition: background 0.14s var(--ease), border-color 0.14s var(--ease);
 }
 .svc-item:hover { background: var(--hover); }
-.svc-item.active { background: var(--elev); border-color: var(--border-light); }
+.svc-item.active {
+  background: var(--cyan-dim);
+  border-color: var(--border-accent);
+}
+.svc-item.active:hover {
+  background: var(--cyan-dim);
+  border-color: var(--cyan);
+}
+.svc-item.active::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--cyan);
+  box-shadow: 0 0 8px var(--cyan-glow);
+}
 
 .svc-type-icon {
   position: relative;
@@ -911,7 +931,9 @@ async function copyErrorForAi() {
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .svc-item.stopped .svc-name { color: var(--muted); font-weight: 500; }
+.svc-item.active .svc-name { color: var(--text); font-weight: 600; }
 .svc-sub { font-size: 11px; color: var(--faint); margin-top: 2px; display: flex; align-items: center; gap: 6px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.svc-item.active .svc-sub { color: var(--muted); }
 .svc-port {
   font-family: var(--mono); font-size: 11px; padding: 1px 5px; border-radius: 4px;
   background: var(--elev); color: var(--blue); border: 1px solid var(--border); flex: none;

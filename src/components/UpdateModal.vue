@@ -2,6 +2,7 @@
 import { computed } from "vue";
 import { ArrowRight, Download, RefreshCw, Sparkles } from "lucide-vue-next";
 import UiDialog from "@/components/ui/UiDialog.vue";
+import ReleaseNotesView from "@/components/ReleaseNotesView.vue";
 import { formatBytes, useUpdaterStore } from "@/stores/updater";
 
 const updater = useUpdaterStore();
@@ -23,7 +24,7 @@ const canClose = computed(
   <UiDialog
     v-if="updater.modalOpen && updater.updateInfo"
     :open="updater.modalOpen"
-    width="500px"
+    width="560px"
     :closable="canClose"
     @close="updater.closeModal()"
   >
@@ -47,7 +48,7 @@ const canClose = computed(
     <div class="upd-body">
       <div class="upd-notes-label">更新内容</div>
       <div class="upd-notes">
-        {{ updater.updateInfo.body?.trim() || "包含功能优化与问题修复，建议升级到最新版本。" }}
+        <ReleaseNotesView :content="updater.updateInfo.body" />
       </div>
 
       <div v-if="updater.status === 'downloading' || updater.status === 'installing'" class="upd-progress-box">
@@ -158,17 +159,12 @@ const canClose = computed(
   color: var(--muted);
 }
 .upd-notes {
-  max-height: 220px;
+  max-height: 320px;
   overflow-y: auto;
-  padding: 12px 14px;
-  border-radius: 8px;
+  padding: 14px 16px;
+  border-radius: 10px;
   background: var(--elev);
   border: 1px solid var(--border);
-  font-size: 12.5px;
-  line-height: 1.65;
-  color: var(--text);
-  white-space: pre-wrap;
-  word-break: break-word;
 }
 .upd-progress-box {
   display: flex;

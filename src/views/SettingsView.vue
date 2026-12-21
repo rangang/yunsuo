@@ -326,11 +326,33 @@ onMounted(async () => {
 .settings-wrap { display: flex; gap: 22px; flex: 1; min-height: 0; }
 .settings-nav { width: 168px; flex: none; display: flex; flex-direction: column; gap: 4px; }
 .sn-item {
+  position: relative;
   display: flex; align-items: center; gap: 10px; padding: 10px 14px;
-  border-radius: 8px; font-size: 13.5px; color: var(--muted); cursor: pointer;
+  border-radius: 8px; border: 1px solid transparent; font-size: 13.5px; color: var(--muted); cursor: pointer;
+  transition: background 0.14s var(--ease), border-color 0.14s var(--ease), color 0.14s var(--ease);
 }
-.sn-item:hover { background: var(--hover); }
-.sn-item.active { background: var(--elev); color: var(--text); font-weight: 600; }
+.sn-item:hover { background: var(--hover); color: var(--text); }
+.sn-item.active {
+  background: var(--cyan-dim);
+  border-color: var(--border-accent);
+  color: var(--text);
+  font-weight: 600;
+}
+.sn-item.active:hover {
+  background: var(--cyan-dim);
+  border-color: var(--cyan);
+}
+.sn-item.active::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--cyan);
+  box-shadow: 0 0 8px var(--cyan-glow);
+}
 .settings-body { flex: 1; max-width: 680px; }
 .set-card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 8px 20px; }
 .set-row { display: flex; align-items: center; gap: 16px; padding: 16px 0; border-bottom: 1px solid var(--border); }
