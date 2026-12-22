@@ -1,12 +1,29 @@
 <script setup lang="ts">
-import { onMounted, ref, type Component } from "vue";
-import { Bell, Info, RefreshCw, Rocket, Shield, SlidersHorizontal } from "lucide-vue-next";
+import { computed, onMounted, ref, type Component } from "vue";
+import {
+  Bell,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Download,
+  History,
+  Info,
+  RefreshCw,
+  Rocket,
+  RotateCw,
+  Shield,
+  SlidersHorizontal,
+  Sparkles,
+  XCircle,
+} from "lucide-vue-next";
 import { api, autostart, isTauri } from "@/ipc";
 import { useDialogs } from "@/stores/dialogs";
 import { useUpdaterStore } from "@/stores/updater";
 import { applyTheme } from "@/theme";
 import { credStore, osName } from "@/platform";
+import { CHANGELOG_ENTRIES, findChangelogByVersion } from "@/utils/changelog";
 import logoUrl from "@/assets/logo.png";
+import ReleaseNotesView from "@/components/ReleaseNotesView.vue";
 import UiSelect, { type SelectOption } from "@/components/ui/UiSelect.vue";
 import UiSwitch from "@/components/ui/UiSwitch.vue";
 
@@ -37,6 +54,16 @@ const timeoutOptions: SelectOption[] = [
   { label: "15 秒", value: "15" },
   { label: "30 秒", value: "30" },
 ];
+const desktopNotifyModeOptions: SelectOption[] = [
+  { label: "始终发送（推荐）", value: "always" },
+  { label: "仅后台 / 托盘时", value: "background" },
+  { label: "关闭系统通知", value: "off" },
+];
+const notifySoundModeOptions: SelectOption[] = [
+  { label: "系统默认提示音", value: "default" },
+  { label: "柔和提示音", value: "gentle" },
+  { label: "静音", value: "silent" },
+];
 
 const dialogs = useDialogs();
 const updater = useUpdaterStore();
@@ -46,8 +73,48 @@ const navs: { id: string; name: string; icon: Component }[] = [
   { id: "deploy", name: "部署默认值", icon: Rocket },
   { id: "notify", name: "通知", icon: Bell },
   { id: "security", name: "安全与数据", icon: Shield },
+  { id: "changelog", name: "更新日志", icon: History },
   { id: "about", name: "关于", icon: Info },
 ];
+
+/** 更新日志视图模式：current=当前版本，all=全部历史版本 */
+const changelogTab = ref<"current" | "all">("current");
+/** 全部历史版本模式下处于展开状态的版本号集合（默认展开最新 2 个版本） */
+const expandedVersions = ref<Set<string>>(
+  new Set(CHANGELOG_ENTRIES.slice(0, 2).map((item) => item.version))
+);
+
+const currentChangelog = computed(
+  () => findChangelogByVersion(updater.currentVersion) ?? CHANGELOG_ENTRIES[0] ?? null
+);
+
+const allExpanded = computed(
+  () =>
+    CHANGELOG_ENTRIES.length > 0 &&
+    CHANGELOG_ENTRIES.every((entry) => expandedVersions.value.has(entry.version))
+);
+
+function toggleVersionExpand(version: string) {
+  const next = new Set(expandedVersions.value);
+  if (next.has(version)) {
+    next.delete(version);
+  } else {
+    next.add(version);
+  }
+  expandedVersions.value = next;
+}
+
+function toggleExpandAllVersions() {
+  if (allExpanded.value) {
+    expandedVersions.value = new Set(CHANGELOG_ENTRIES.slice(0, 1).map((item) => item.version));
+  } else {
+    expandedVersions.value = new Set(CHANGELOG_ENTRIES.map((item) => item.version));
+  }
+}
+
+function isCurrentVersion(version: string): boolean {
+  return version === updater.currentVersion.trim().replace(/^v/i, "");
+}
 
 const theme = ref("dark");
 const autoStart = ref(false);
@@ -60,10 +127,43 @@ const sshTimeout = ref("10");
 const mavenPath = ref("");
 const notifySuccess = ref(true);
 const notifyFailure = ref(true);
+const notifyDesktopMode = ref("always");
+const notifySoundMode = ref("default");
+const notifyFlashTaskbar = ref(true);
 const quietStart = ref(0);
 const quietEnd = ref(0);
 const logMasking = ref(true);
 const cleaning = ref(false);
+const testingNotify = ref<"success" | "error" | null>(null);
+
+const isInQuietHours = computed(() => {
+  if (quietStart.value === quietEnd.value) return false;
+  const h = new Date().getHours();
+  return quietStart.value < quietEnd.value
+    ? h >= quietStart.value && h < quietEnd.value
+    : h >= quietStart.value || h < quietEnd.value;
+});
+
+const quietStatusText = computed(() => {
+  if (quietStart.value === quietEnd.value) return "已关闭";
+  const range = `${String(quietStart.value).padStart(2, "0")}:00 - ${String(quietEnd.value).padStart(2, "0")}:00`;
+  return isInQuietHours.value ? `${range} 生效中` : range;
+});
+
+async function sendTestNotify(kind: "success" | "error") {
+  if (!isTauri) {
+    await dialogs.alert("浏览器调试模式下无法弹出系统桌面通知，请在桌面端测试。", "提示");
+    return;
+  }
+  testingNotify.value = kind;
+  try {
+    await api.sendTestNotification(kind);
+  } catch (e) {
+    await dialogs.alert(String(e), "发送系统桌面通知失败");
+  } finally {
+    testingNotify.value = null;
+  }
+}
 
 async function set(key: string, value: string) {
   await api.setSetting(key, value);
@@ -124,6 +224,9 @@ onMounted(async () => {
   mavenPath.value = await api.getSetting("maven_path", "");
   notifySuccess.value = (await api.getSetting("notify_success", "1")) === "1";
   notifyFailure.value = (await api.getSetting("notify_failure", "1")) === "1";
+  notifyDesktopMode.value = await api.getSetting("notify_desktop_mode", "always");
+  notifySoundMode.value = await api.getSetting("notify_sound_mode", "default");
+  notifyFlashTaskbar.value = (await api.getSetting("notify_flash_taskbar", "1")) === "1";
   quietStart.value = Number(await api.getSetting("quiet_start", "0"));
   quietEnd.value = Number(await api.getSetting("quiet_end", "0"));
   logMasking.value = (await api.getSetting("log_masking", "1")) === "1";
@@ -174,7 +277,7 @@ onMounted(async () => {
             <div class="r-ctrl"><UiSwitch :model-value="autoStart" @update:model-value="changeAutostart" /></div>
           </div>
           <div class="set-row">
-            <div><div class="r-label">启动时自动检查更新</div><div class="r-desc">优先通过国内加速节点检测新版本，失败自动切换 GitHub</div></div>
+            <div><div class="r-label">启动时自动检查并静默下载更新</div><div class="r-desc">发现新版本后自动在后台静默下载，完成后在右上角提示重启更新</div></div>
             <div class="r-ctrl"><UiSwitch :model-value="autoCheckUpdate" @update:model-value="changeAutoCheckUpdate" /></div>
           </div>
           <div class="set-row">
@@ -234,31 +337,154 @@ onMounted(async () => {
         </div>
 
         <!-- 通知 -->
-        <div v-if="section === 'notify'" class="set-card">
-          <div class="set-row">
-            <div><div class="r-label">部署/回滚成功通知</div><div class="r-desc">任务完成时发送 {{ osName }} 桌面通知</div></div>
-            <div class="r-ctrl"><UiSwitch v-model="notifySuccess" @change="(v) => set('notify_success', v ? '1' : '0')" /></div>
+        <div v-if="section === 'notify'" class="notify-stack">
+          <div class="set-card">
+            <div class="set-row">
+              <div>
+                <div class="r-label">部署 / 打包 / 回滚成功通知</div>
+                <div class="r-desc">任务顺利完成时发送 {{ osName }} 系统桌面通知，支持点击直达项目或打开产物目录</div>
+              </div>
+              <div class="r-ctrl">
+                <UiSwitch v-model="notifySuccess" @change="(v) => set('notify_success', v ? '1' : '0')" />
+              </div>
+            </div>
+            <div class="set-row">
+              <div>
+                <div class="r-label">部署 / 打包 / 回滚失败通知</div>
+                <div class="r-desc">标明失败阶段与报错摘要并延长停留时间，点击可直接查看日志或回滚</div>
+              </div>
+              <div class="r-ctrl">
+                <UiSwitch v-model="notifyFailure" @change="(v) => set('notify_failure', v ? '1' : '0')" />
+              </div>
+            </div>
           </div>
-          <div class="set-row">
-            <div><div class="r-label">部署/回滚失败通知</div><div class="r-desc">失败时及时提醒，便于快速回滚</div></div>
-            <div class="r-ctrl"><UiSwitch v-model="notifyFailure" @change="(v) => set('notify_failure', v ? '1' : '0')" /></div>
+
+          <div class="set-card">
+            <div class="set-row">
+              <div>
+                <div class="r-label">系统通知触发时机</div>
+                <div class="r-desc">可选择始终发送，或仅在窗口最小化 / 隐藏到托盘时发送</div>
+              </div>
+              <div class="r-ctrl">
+                <UiSelect
+                  :model-value="notifyDesktopMode"
+                  :options="desktopNotifyModeOptions"
+                  width="176px"
+                  @update:model-value="
+                    (v) => {
+                      if (typeof v === 'string') {
+                        notifyDesktopMode = v;
+                        set('notify_desktop_mode', v);
+                      }
+                    }
+                  "
+                />
+              </div>
+            </div>
+
+            <div class="set-row">
+              <div>
+                <div class="r-label">系统通知提示音</div>
+                <div class="r-desc">使用 {{ osName }} 原生通知音效（失败通知默认采用更醒目的提醒音）</div>
+              </div>
+              <div class="r-ctrl">
+                <UiSelect
+                  :model-value="notifySoundMode"
+                  :options="notifySoundModeOptions"
+                  width="160px"
+                  @update:model-value="
+                    (v) => {
+                      if (typeof v === 'string') {
+                        notifySoundMode = v;
+                        set('notify_sound_mode', v);
+                      }
+                    }
+                  "
+                />
+              </div>
+            </div>
+
+            <div class="set-row">
+              <div>
+                <div class="r-label">后台任务栏高亮提醒</div>
+                <div class="r-desc">窗口未聚焦时闪烁任务栏图标，避免系统勿扰模式漏看结果</div>
+              </div>
+              <div class="r-ctrl">
+                <UiSwitch
+                  v-model="notifyFlashTaskbar"
+                  @change="(v) => set('notify_flash_taskbar', v ? '1' : '0')"
+                />
+              </div>
+            </div>
+
+            <div class="set-row">
+              <div>
+                <div class="r-label">
+                  通知免打扰时段
+                  <span class="notify-quiet-pill" :class="{ active: isInQuietHours }">
+                    {{ quietStatusText }}
+                  </span>
+                </div>
+                <div class="r-desc">起止相同 = 关闭；时段内仅记录部署历史，不弹系统通知</div>
+              </div>
+              <div class="r-ctrl" style="display: flex; gap: 6px; align-items: center">
+                <UiSelect
+                  :model-value="quietStart"
+                  :options="hourOptions"
+                  width="92px"
+                  @update:model-value="
+                    (v) => {
+                      if (typeof v === 'number') {
+                        quietStart = v;
+                        set('quiet_start', String(v));
+                      }
+                    }
+                  "
+                />
+                <span style="color: var(--faint)">至</span>
+                <UiSelect
+                  :model-value="quietEnd"
+                  :options="hourOptions"
+                  width="92px"
+                  @update:model-value="
+                    (v) => {
+                      if (typeof v === 'number') {
+                        quietEnd = v;
+                        set('quiet_end', String(v));
+                      }
+                    }
+                  "
+                />
+              </div>
+            </div>
           </div>
-          <div class="set-row">
-            <div><div class="r-label">通知免打扰时段</div><div class="r-desc">起止相同 = 关闭；时段内仅记录不弹通知</div></div>
-            <div class="r-ctrl" style="display: flex; gap: 6px; align-items: center">
-              <UiSelect
-                :model-value="quietStart"
-                :options="hourOptions"
-                width="92px"
-                @update:model-value="(v) => { if (typeof v === 'number') { quietStart = v; set('quiet_start', String(v)); } }"
-              />
-              <span style="color: var(--faint)">至</span>
-              <UiSelect
-                :model-value="quietEnd"
-                :options="hourOptions"
-                width="92px"
-                @update:model-value="(v) => { if (typeof v === 'number') { quietEnd = v; set('quiet_end', String(v)); } }"
-              />
+
+          <div class="set-card">
+            <div class="set-row">
+              <div>
+                <div class="r-label">系统桌面通知测试</div>
+                <div class="r-desc">立即发送一条真实系统通知，验证图标、排版、提示音与按钮交互</div>
+              </div>
+              <div class="r-ctrl notify-test-btns">
+                <button
+                  type="button"
+                  class="btn ghost sm"
+                  :disabled="testingNotify !== null"
+                  @click="sendTestNotify('success')"
+                >
+                  <CheckCircle2 :size="13" :stroke-width="2" style="color: var(--green)" />
+                  测试成功通知
+                </button>
+                <button
+                  type="button"
+                  class="btn ghost sm"
+                  :disabled="testingNotify !== null"
+                  @click="sendTestNotify('error')"
+                >
+                  <XCircle :size="13" :stroke-width="2" style="color: var(--red)" />
+                  测试失败通知
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -283,6 +509,113 @@ onMounted(async () => {
           </div>
         </div>
 
+        <!-- 更新日志 -->
+        <div v-if="section === 'changelog'" class="cl-wrap">
+          <div class="cl-toolbar">
+            <div class="cl-tabs">
+              <button
+                type="button"
+                class="cl-tab"
+                :class="{ active: changelogTab === 'current' }"
+                @click="changelogTab = 'current'"
+              >
+                当前版本 <span class="mono cl-tab-ver">v{{ updater.currentVersion }}</span>
+              </button>
+              <button
+                type="button"
+                class="cl-tab"
+                :class="{ active: changelogTab === 'all' }"
+                @click="changelogTab = 'all'"
+              >
+                全部历史版本 <span class="mono cl-tab-cnt">{{ CHANGELOG_ENTRIES.length }}</span>
+              </button>
+            </div>
+            <button
+              v-if="changelogTab === 'all' && CHANGELOG_ENTRIES.length > 1"
+              type="button"
+              class="btn ghost sm"
+              @click="toggleExpandAllVersions"
+            >
+              {{ allExpanded ? "仅保留最新展开" : "全部展开" }}
+            </button>
+          </div>
+
+          <!-- 若检测到待更新的新版本，顶部展示快捷卡片 -->
+          <div v-if="updater.hasUpdate && updater.updateInfo" class="cl-card cl-card-new">
+            <div class="cl-card-head">
+              <div class="cl-head-left">
+                <Sparkles :size="15" class="cl-new-icon" />
+                <span class="cl-ver mono">v{{ updater.updateInfo.version }}</span>
+                <span class="cl-pill" :class="updater.isReadyToInstall ? 'green' : 'cyan'">
+                  {{
+                    updater.isReadyToInstall
+                      ? "已下载就绪"
+                      : updater.status === "downloading"
+                        ? `后台下载中 ${updater.totalBytes > 0 ? `${updater.progress}%` : ""}`
+                        : "发现新版本"
+                  }}
+                </span>
+              </div>
+              <button
+                type="button"
+                class="btn primary sm"
+                @click="updater.openModal()"
+              >
+                <RotateCw v-if="updater.isReadyToInstall" :size="13" />
+                <Download v-else :size="13" />
+                {{ updater.isReadyToInstall ? "立即重启更新" : "查看更新详情" }}
+              </button>
+            </div>
+            <div class="cl-card-body">
+              <ReleaseNotesView :content="updater.updateInfo.body" />
+            </div>
+          </div>
+
+          <!-- 当前版本视图 -->
+          <template v-if="changelogTab === 'current'">
+            <div v-if="currentChangelog" class="cl-card">
+              <div class="cl-card-head">
+                <div class="cl-head-left">
+                  <span class="cl-ver mono">v{{ currentChangelog.version }}</span>
+                  <span class="cl-pill cyan">当前版本</span>
+                  <span v-if="currentChangelog.date" class="cl-date mono">{{ currentChangelog.date }}</span>
+                </div>
+              </div>
+              <div class="cl-card-body">
+                <ReleaseNotesView :content="currentChangelog.body" />
+              </div>
+            </div>
+            <div v-else class="set-card cl-empty">暂无当前版本的更新记录</div>
+          </template>
+
+          <!-- 全部历史版本视图 -->
+          <template v-else>
+            <div
+              v-for="entry in CHANGELOG_ENTRIES"
+              :key="entry.version"
+              class="cl-card"
+              :class="{ 'is-collapsed': !expandedVersions.has(entry.version) }"
+            >
+              <button
+                type="button"
+                class="cl-card-head cl-head-toggle"
+                @click="toggleVersionExpand(entry.version)"
+              >
+                <div class="cl-head-left">
+                  <ChevronDown v-if="expandedVersions.has(entry.version)" :size="15" class="cl-chevron" />
+                  <ChevronRight v-else :size="15" class="cl-chevron" />
+                  <span class="cl-ver mono">v{{ entry.version }}</span>
+                  <span v-if="isCurrentVersion(entry.version)" class="cl-pill cyan">当前版本</span>
+                </div>
+                <span v-if="entry.date" class="cl-date mono">{{ entry.date }}</span>
+              </button>
+              <div v-if="expandedVersions.has(entry.version)" class="cl-card-body">
+                <ReleaseNotesView :content="entry.body" />
+              </div>
+            </div>
+          </template>
+        </div>
+
         <!-- 关于 -->
         <div v-if="section === 'about'" class="set-card about-box">
           <div class="a-mark">
@@ -293,23 +626,52 @@ onMounted(async () => {
           <div style="font-size: 12px; color: var(--faint); margin-top: 10px">Tauri 2 · Rust · Vue 3　|　{{ isTauri ? "桌面应用" : "浏览器调试模式" }}</div>
 
           <div class="about-update">
-            <button
-              v-if="updater.hasUpdate"
-              class="btn primary sm"
-              @click="updater.openModal()"
-            >
-              发现新版本 v{{ updater.updateInfo?.version }}，立即更新
-            </button>
-            <button
-              v-else
-              class="btn ghost sm"
-              :disabled="updater.isBusy"
-              @click="manualCheckUpdate"
-            >
-              <RefreshCw :size="13" :class="{ 'about-spin': updater.status === 'checking' }" />
-              {{ updater.status === "checking" ? "正在检查更新…" : "检查更新" }}
-            </button>
-            <div v-if="updater.status === 'latest'" class="about-update-tip ok">
+            <div class="about-actions">
+              <button
+                v-if="updater.isReadyToInstall"
+                class="btn primary sm"
+                @click="updater.openModal()"
+              >
+                <RotateCw :size="13" />
+                重启以更新至 v{{ updater.updateInfo?.version }}
+              </button>
+              <button
+                v-else-if="updater.status === 'downloading' && updater.updateInfo"
+                class="btn ghost sm"
+                @click="updater.openModal()"
+              >
+                <Download :size="13" />
+                正在后台下载 v{{ updater.updateInfo.version }}{{ updater.totalBytes > 0 ? ` (${updater.progress}%)` : "…" }}
+              </button>
+              <button
+                v-else-if="updater.hasUpdate"
+                class="btn primary sm"
+                @click="updater.openModal()"
+              >
+                <Download :size="13" />
+                发现新版本 v{{ updater.updateInfo?.version }}，立即更新
+              </button>
+              <button
+                v-else
+                class="btn ghost sm"
+                :disabled="updater.isBusy"
+                @click="manualCheckUpdate"
+              >
+                <RefreshCw :size="13" :class="{ 'about-spin': updater.status === 'checking' }" />
+                {{ updater.status === "checking" ? "正在检查更新…" : "检查更新" }}
+              </button>
+              <button
+                class="btn ghost sm"
+                @click="section = 'changelog'"
+              >
+                <History :size="13" />
+                查看更新日志
+              </button>
+            </div>
+            <div v-if="updater.isReadyToInstall" class="about-update-tip ok">
+              新版本 v{{ updater.updateInfo?.version }} 已静默下载完成，可随时重启更新
+            </div>
+            <div v-else-if="updater.status === 'latest'" class="about-update-tip ok">
               当前已是最新版本{{ updater.lastCheckedAt ? `（${updater.lastCheckedAt} 已检查）` : "" }}
             </div>
             <div v-else-if="updater.status === 'error' && updater.errorMessage" class="about-update-tip err">
@@ -323,8 +685,8 @@ onMounted(async () => {
 </template>
 
 <style scoped>
-.settings-wrap { display: flex; gap: 22px; flex: 1; min-height: 0; }
-.settings-nav { width: 168px; flex: none; display: flex; flex-direction: column; gap: 4px; }
+.settings-wrap { display: flex; gap: 22px; flex: 1; min-height: 0; align-items: flex-start; }
+.settings-nav { width: 168px; flex: none; display: flex; flex-direction: column; gap: 4px; position: sticky; top: 0; }
 .sn-item {
   position: relative;
   display: flex; align-items: center; gap: 10px; padding: 10px 14px;
@@ -353,7 +715,7 @@ onMounted(async () => {
   background: var(--cyan);
   box-shadow: 0 0 8px var(--cyan-glow);
 }
-.settings-body { flex: 1; max-width: 680px; }
+.settings-body { flex: 1; max-width: 740px; padding-bottom: 24px; }
 .set-card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 8px 20px; }
 .set-row { display: flex; align-items: center; gap: 16px; padding: 16px 0; border-bottom: 1px solid var(--border); }
 .set-row:last-child { border-bottom: none; }
@@ -374,6 +736,13 @@ onMounted(async () => {
   align-items: center;
   gap: 8px;
 }
+.about-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
 .about-update-tip {
   font-size: 12px;
   max-width: 420px;
@@ -386,5 +755,185 @@ onMounted(async () => {
 @keyframes aboutSpin {
   from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
+}
+
+/* ===== 更新日志面板 ===== */
+.cl-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.cl-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.cl-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+}
+.cl-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background 0.14s var(--ease), color 0.14s var(--ease), border-color 0.14s var(--ease);
+}
+.cl-tab:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+.cl-tab.active {
+  color: var(--text);
+  font-weight: 600;
+  background: var(--cyan-dim);
+  border-color: var(--border-accent);
+}
+.cl-tab-ver {
+  font-size: 11.5px;
+  color: var(--cyan);
+}
+.cl-tab-cnt {
+  font-size: 11px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--elev);
+  color: var(--muted);
+}
+.cl-card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow: hidden;
+}
+.cl-card-new {
+  border-color: var(--border-accent);
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.08);
+}
+.cl-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 18px;
+  border-bottom: 1px solid var(--border);
+  background: var(--elev);
+}
+.cl-card.is-collapsed .cl-card-head {
+  border-bottom: none;
+}
+.cl-head-toggle {
+  width: 100%;
+  border: none;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background 0.14s var(--ease);
+}
+.cl-head-toggle:hover {
+  background: var(--hover);
+}
+.cl-head-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.cl-chevron {
+  color: var(--muted);
+  flex: none;
+}
+.cl-new-icon {
+  color: var(--cyan);
+  flex: none;
+}
+.cl-ver {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+}
+.cl-date {
+  font-size: 12px;
+  color: var(--faint);
+  flex: none;
+}
+.cl-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+  border: 1px solid transparent;
+}
+.cl-pill.cyan {
+  color: var(--cyan);
+  background: var(--cyan-dim);
+  border-color: var(--border-accent);
+}
+.cl-pill.green {
+  color: var(--green);
+  background: var(--green-dim);
+  border-color: rgba(16, 185, 129, 0.28);
+}
+.cl-card-body {
+  padding: 16px 18px;
+}
+.cl-empty {
+  padding: 28px 20px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.notify-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.notify-sound-ctrl {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.notify-test-btns {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.notify-quiet-pill {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 8px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
+  background: var(--elev);
+  border: 1px solid var(--border);
+  vertical-align: middle;
+}
+.notify-quiet-pill.active {
+  color: var(--violet);
+  background: var(--violet-dim);
+  border-color: var(--violet-border);
 }
 </style>

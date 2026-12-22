@@ -163,11 +163,12 @@ async function save() {
         </div>
         <div class="field full">
           <label>重启命令（可选）</label>
-          <input
+          <textarea
             v-model="form.restart_command"
             class="input mono"
+            rows="3"
             placeholder="留空时：systemd 自动走 systemctl restart；否则依次执行停止+启动"
-          />
+          ></textarea>
         </div>
         <div class="field full">
           <label>日志路径（可选 · 预留给远程日志查看）</label>

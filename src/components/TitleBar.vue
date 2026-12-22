@@ -1,25 +1,23 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Copy, Minus, Moon, PanelLeft, Square, Sun, X } from "lucide-vue-next";
+import { Copy, Download, Minus, Moon, PanelLeft, RotateCw, Square, Sun, X } from "lucide-vue-next";
 import { api, isTauri } from "@/ipc";
-import { applyTheme } from "@/theme";
+import { applyThemeWithTransition } from "@/theme";
 import { useAppStore } from "@/stores/app";
 import { useDeployStore } from "@/stores/deploy";
 import { useLocalRunStore } from "@/stores/localRun";
+import { useUpdaterStore } from "@/stores/updater";
 import logoUrl from "@/assets/logo.png";
 
 const store = useAppStore();
 const deployStore = useDeployStore();
 const localRun = useLocalRunStore();
+const updater = useUpdaterStore();
 
 const isMaximized = ref(false);
 const isDark = ref(true);
 let unlistenResize: (() => void) | null = null;
-
-const hasContextPane = computed(
-  () => store.view.kind === "monitor" || store.view.kind === "project"
-);
 
 const currentBreadcrumb = computed(() => {
   const v = store.view;
@@ -48,10 +46,12 @@ function syncThemeFlag() {
   isDark.value = document.documentElement.dataset.theme !== "light";
 }
 
-async function toggleTheme() {
+async function toggleTheme(e: MouseEvent) {
   const next = isDark.value ? "light" : "dark";
-  applyTheme(next);
-  syncThemeFlag();
+  applyThemeWithTransition(next, e, async () => {
+    syncThemeFlag();
+    await nextTick();
+  });
   try {
     await api.setSetting("theme", next);
   } catch {
@@ -94,7 +94,7 @@ function onDragMouseDown(e: MouseEvent) {
 }
 
 function onGlobalKeydown(e: KeyboardEvent) {
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b" && hasContextPane.value) {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") {
     e.preventDefault();
     store.toggleSidebar();
   }
@@ -140,6 +140,30 @@ onUnmounted(() => {
 
     <div class="tb-right">
       <button
+        v-if="updater.isReadyToInstall"
+        type="button"
+        class="tb-status update-ready"
+        :title="`新版本 v${updater.updateInfo?.version} 已下载完成，点击查看更新内容并重启更新`"
+        @click="updater.openModal()"
+      >
+        <RotateCw :size="12" :stroke-width="2.2" />
+        <span>重启更新</span>
+        <span class="mono tb-upd-ver">v{{ updater.updateInfo?.version }}</span>
+      </button>
+
+      <button
+        v-else-if="updater.status === 'downloading' && updater.updateInfo"
+        type="button"
+        class="tb-status update-downloading"
+        :title="`正在后台静默下载 v${updater.updateInfo.version}，点击查看详情`"
+        @click="updater.openModal()"
+      >
+        <Download :size="12" :stroke-width="2.1" />
+        <span>下载更新</span>
+        <span v-if="updater.totalBytes > 0" class="mono">{{ updater.progress }}%</span>
+      </button>
+
+      <button
         v-if="runningProject"
         type="button"
         class="tb-status deploying"
@@ -163,12 +187,11 @@ onUnmounted(() => {
       </button>
 
       <button
-        v-if="hasContextPane"
         type="button"
         class="tb-tool-btn"
         :class="{ active: !store.sidebarCollapsed }"
-        title="折叠 / 展开侧栏 (Ctrl+B)"
-        aria-label="折叠或展开侧栏"
+        :title="store.sidebarCollapsed ? '展开左侧菜单 (Ctrl+B)' : '折叠左侧菜单 (Ctrl+B)'"
+        :aria-label="store.sidebarCollapsed ? '展开左侧菜单' : '折叠左侧菜单'"
         @click="store.toggleSidebar()"
       >
         <PanelLeft :size="17" :stroke-width="1.9" />
@@ -176,7 +199,7 @@ onUnmounted(() => {
 
       <button
         type="button"
-        class="tb-tool-btn"
+        class="tb-tool-btn theme-btn"
         :title="isDark ? '切换浅色外观' : '切换深色外观'"
         :aria-label="isDark ? '切换浅色外观' : '切换深色外观'"
         @click="toggleTheme"
@@ -301,6 +324,31 @@ onUnmounted(() => {
 .tb-status.running {
   color: var(--green);
   background: var(--green-dim);
+}
+.tb-status.update-ready {
+  color: var(--cyan);
+  background: var(--cyan-dim);
+  border: 1px solid var(--border-accent);
+  box-shadow: 0 0 10px rgba(56, 189, 248, 0.16);
+}
+.tb-status.update-ready:hover {
+  opacity: 1;
+  border-color: var(--cyan);
+  background: rgba(56, 189, 248, 0.2);
+}
+.tb-status.update-downloading {
+  color: var(--muted);
+  background: var(--elev);
+  border: 1px solid var(--border);
+}
+.tb-status.update-downloading:hover {
+  opacity: 1;
+  color: var(--text);
+  border-color: var(--border-light);
+}
+.tb-upd-ver {
+  opacity: 0.85;
+  font-size: 10.5px;
 }
 
 .tb-tool-btn {

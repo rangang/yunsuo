@@ -995,13 +995,14 @@ async function save() {
                 <label>远程目标文件名</label>
                 <input v-model="deployForm.jar_name" class="input mono" placeholder="留空沿用原名" />
               </div>
-              <div class="field">
+              <div class="field full">
                 <label>重启命令（可选）</label>
-                <input
+                <textarea
                   v-model="deployForm.restart_command"
                   class="input mono"
+                  rows="3"
                   placeholder="留空则仅替换文件"
-                />
+                ></textarea>
               </div>
               <div class="field full">
                 <label>运行日志路径（可选）</label>

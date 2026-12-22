@@ -72,6 +72,54 @@
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+/* ===== 主题切换 View Transition 圆形展开/收起动画 ===== */
+html.theme-transitioning,
+html.theme-transitioning *,
+html.theme-transitioning *::before,
+html.theme-transitioning *::after {
+  transition: none !important;
+}
+
+@keyframes theme-circle-expand {
+  from {
+    clip-path: circle(0px at var(--theme-x, 50%) var(--theme-y, 0px));
+  }
+  to {
+    clip-path: circle(var(--theme-r, 150vmax) at var(--theme-x, 50%) var(--theme-y, 0px));
+  }
+}
+
+@keyframes theme-circle-shrink {
+  from {
+    clip-path: circle(var(--theme-r, 150vmax) at var(--theme-x, 50%) var(--theme-y, 0px));
+  }
+  to {
+    clip-path: circle(0px at var(--theme-x, 50%) var(--theme-y, 0px));
+  }
+}
+
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+::view-transition-old(root) {
+  z-index: 1;
+}
+::view-transition-new(root) {
+  z-index: 9999;
+}
+html.theme-transition-expand::view-transition-new(root) {
+  animation: theme-circle-expand 680ms cubic-bezier(0.4, 0, 0.2, 1) both;
+}
+html.theme-transition-shrink::view-transition-old(root) {
+  z-index: 9999;
+  animation: theme-circle-shrink 680ms cubic-bezier(0.4, 0, 0.2, 1) both;
+}
+html.theme-transition-shrink::view-transition-new(root) {
+  z-index: 1;
+}
+
 [data-theme="light"] {
   --chrome: #f3f4f6;
   --bg: #ffffff;
@@ -446,16 +494,26 @@ select.input {
   transition: border-color 0.14s var(--ease), box-shadow 0.14s var(--ease);
 }
 input.input:focus,
-select.input:focus {
+select.input:focus,
+textarea.input:focus {
   border-color: var(--cyan);
   box-shadow: 0 0 0 2px var(--cyan-dim);
 }
-input.input.mono {
+input.input.mono,
+textarea.input.mono {
   font-family: var(--mono);
   font-size: 12px;
 }
-input.input::placeholder {
+input.input::placeholder,
+textarea.input::placeholder {
   color: var(--faint);
+}
+textarea.input {
+  display: block;
+  resize: vertical;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-all;
 }
 .input-wrap {
   display: flex;
@@ -724,6 +782,7 @@ select.input {
 .term-body {
   padding: 10px 14px;
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   color: #cbd5e1;
   white-space: pre-wrap;

@@ -34,8 +34,8 @@ function buildOption(): echarts.EChartsCoreOption {
   const list =
     props.samples.length === 0
       ? [
-          { ts: "--", cpu: props.cpuCurrent ?? 0, mem: props.memCurrent },
-          { ts: "--", cpu: props.cpuCurrent ?? 0, mem: props.memCurrent },
+          { ts: "--", cpu: props.cpuCurrent, mem: props.memCurrent },
+          { ts: "--", cpu: props.cpuCurrent, mem: props.memCurrent },
         ]
       : props.samples.length === 1
         ? [props.samples[0], props.samples[0]]
@@ -93,10 +93,10 @@ function buildOption(): echarts.EChartsCoreOption {
         const time = items[0].axisValue ?? "";
         const rows = items
           .map(
-            (it: { marker: string; seriesName: string; value: number }) =>
+            (it: { marker: string; seriesName: string; value: number | null }) =>
               `<div style="display:flex;align-items:center;justify-content:space-between;gap:14px;margin-top:3px;">
                 <span style="opacity:0.78;">${it.marker}${it.seriesName}</span>
-                <b>${Number(it.value).toFixed(1)}%</b>
+                <b>${it.value !== null && Number.isFinite(Number(it.value)) ? `${Number(it.value).toFixed(1)}%` : "--"}</b>
               </div>`
           )
           .join("");
@@ -167,7 +167,7 @@ function buildOption(): echarts.EChartsCoreOption {
         showSymbol: false,
         symbol: "circle",
         symbolSize: 6,
-        data: list.map((s) => Number((s.cpu ?? 0).toFixed(1))),
+        data: list.map((s) => (s.cpu !== null ? Number(s.cpu.toFixed(1)) : null)),
         lineStyle: {
           width: 2.2,
           color: cpuColor,
@@ -230,7 +230,7 @@ onUnmounted(() => {
 
     <div class="scope-head">
       <div class="scope-legend">
-        <span class="scope-title">REALTIME TELEMETRY</span>
+        <span class="scope-title">实时监控曲线</span>
         <span class="leg-item">
           <i class="leg-line cpu"></i>
           CPU
@@ -240,13 +240,13 @@ onUnmounted(() => {
         </span>
         <span class="leg-item">
           <i class="leg-line mem"></i>
-          MEM
+          内存
           <b class="mono leg-val">{{ memCurrent.toFixed(1) }}%</b>
         </span>
       </div>
 
       <div class="scope-meta mono">
-        {{ live ? `LIVE · ${intervalSec}S` : "MANUAL" }} · {{ samples.length }} PTS
+        {{ live ? `实时 · ${intervalSec}秒` : "手动" }} · {{ samples.length }} 个采样点
       </div>
     </div>
 

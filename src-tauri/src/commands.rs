@@ -1,13 +1,13 @@
 use crate::model::{
-    DeployOptions, DeployProfile, DetectResult, DiscoveredLogSource, HistoryRecord,
+    DeployOptions, DeployProfile, DetectResult, DiscoveredLogSource, HistoryPage, HistoryRecord,
     LocalLogLine, LocalService, LocalServiceInput, LocalServiceState, LogDiscoverRequest,
     LogSource, PackageInspectResult, PackageOptions, ProfileInput, Project, ProjectInput,
     RemoteLogSnapshot, RemoteService, RemoteServiceInput, ScannedMavenModule, Server,
-    ServerActionRequest, ServerActionResult, ServerInput, ServerSnapshot, SuggestProfileRequest,
-    SuggestedProfileResult, TestResult,
+    ServerActionRequest, ServerActionResult, ServerInput, ServerNodeMetrics, ServerSnapshot,
+    SuggestProfileRequest, SuggestedProfileResult, TestResult,
 };
 use crate::pipeline::DeployControl;
-use crate::{bt, builder, monitor, package, remote_log, runner, ssh, store, vault};
+use crate::{bt, builder, monitor, package, remote_log, remote_term, runner, ssh, store, vault};
 use rusqlite::Connection;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +21,7 @@ pub struct AppState {
     pub runner: Arc<runner::ServiceManager>,
     pub ssh_pool: Arc<monitor::SshPool>,
     pub remote_logs: Arc<remote_log::RemoteLogManager>,
+    pub remote_terms: Arc<remote_term::RemoteTermManager>,
     pub log_dir: PathBuf,
 }
 
@@ -56,12 +57,14 @@ pub async fn save_server(state: State<'_, AppState>, input: ServerInput) -> Resu
         Ok((id, server)) => {
             state.ssh_pool.invalidate(id).await;
             state.remote_logs.stop_by_server(id);
+            state.remote_terms.stop_by_server(id);
             Ok(server)
         }
         Err(e) => {
             if let Some(id) = existing_id {
                 state.ssh_pool.invalidate(id).await;
                 state.remote_logs.stop_by_server(id);
+                state.remote_terms.stop_by_server(id);
             }
             Err(e)
         }
@@ -77,7 +80,27 @@ pub async fn delete_server(state: State<'_, AppState>, id: i64) -> Result<(), St
     }
     state.ssh_pool.invalidate(id).await;
     state.remote_logs.stop_by_server(id);
+    state.remote_terms.stop_by_server(id);
     Ok(())
+}
+
+#[tauri::command]
+pub fn toggle_server_pin(
+    state: State<AppState>,
+    id: i64,
+    pinned: bool,
+) -> Result<Server, String> {
+    let db = state.db.lock().unwrap();
+    store::toggle_server_pin(&db, id, pinned)
+}
+
+#[tauri::command]
+pub fn reorder_servers(
+    state: State<AppState>,
+    ordered_ids: Vec<i64>,
+) -> Result<(), String> {
+    let db = state.db.lock().unwrap();
+    store::reorder_servers(&db, &ordered_ids)
 }
 
 #[tauri::command]
@@ -287,6 +310,51 @@ pub fn set_setting(state: State<AppState>, key: String, value: String) -> Result
     store::set_setting(&db, &key, &value)
 }
 
+/// 发送一条测试桌面通知，帮助用户验证系统通知权限、图标、提示音与交互按钮效果
+#[tauri::command]
+pub fn send_test_notification(
+    state: State<AppState>,
+    app: AppHandle,
+    kind: Option<String>,
+) -> Result<(), String> {
+    let sound_mode = state
+        .db
+        .lock()
+        .map(|db| store::get_setting(&db, "notify_sound_mode", "default"))
+        .unwrap_or_else(|_| "default".into());
+    let is_error = kind.as_deref() == Some("error");
+    let payload = if is_error {
+        crate::notify::DesktopNotifyPayload {
+            project_id: None,
+            project_name: "order-service".into(),
+            kind: "deploy".into(),
+            env_name: "prod".into(),
+            ok: false,
+            failed_step: Some("verify".into()),
+            message: "HTTP 502 Bad Gateway，点击通知可快速回到云梭查看日志或回滚".into(),
+            duration_ms: 18_400,
+            output_path: None,
+            sound_mode,
+            is_test: true,
+        }
+    } else {
+        crate::notify::DesktopNotifyPayload {
+            project_id: None,
+            project_name: "my-vue-app".into(),
+            kind: "deploy".into(),
+            env_name: "prod".into(),
+            ok: true,
+            failed_step: None,
+            message: "产物已发布并完成健康检查，系统桌面通知工作正常".into(),
+            duration_ms: 12_300,
+            output_path: None,
+            sound_mode,
+            is_test: true,
+        }
+    };
+    crate::notify::send_desktop_notification(&app, payload)
+}
+
 #[tauri::command]
 pub fn save_text_file(path: String, content: String) -> Result<(), String> {
     std::fs::write(&path, content).map_err(|e| format!("写入文件失败: {e}"))
@@ -395,6 +463,25 @@ pub fn list_history(state: State<AppState>, project_id: Option<i64>) -> Result<V
 }
 
 #[tauri::command]
+pub fn list_history_page(
+    state: State<AppState>,
+    project_id: Option<i64>,
+    page: u32,
+    page_size: u32,
+) -> Result<HistoryPage, String> {
+    let db = state.db.lock().unwrap();
+    store::list_records_page(&db, project_id, page, page_size)
+}
+
+#[tauri::command]
+pub fn list_project_deploy_statuses(
+    state: State<AppState>,
+) -> Result<std::collections::HashMap<i64, String>, String> {
+    let db = state.db.lock().unwrap();
+    store::list_latest_deploy_statuses(&db)
+}
+
+#[tauri::command]
 pub fn get_history_log(state: State<AppState>, id: i64) -> Result<String, String> {
     let record = {
         let db = state.db.lock().unwrap();
@@ -427,6 +514,7 @@ fn acquire_control(state: &State<AppState>) -> Result<DeployControl, String> {
     }
     let c = DeployControl {
         cancel: Arc::new(AtomicBool::new(false)),
+        cancel_locked: Arc::new(AtomicBool::new(false)),
         child_pid: Arc::new(Mutex::new(None)),
     };
     *active = Some(c.clone());
@@ -542,7 +630,7 @@ pub async fn rollback(
     tokio::spawn(async move {
         crate::pipeline::run_rollback(
             app, db, log_dir, project, server, secret, profile,
-            backup_ts, control.cancel,
+            backup_ts, control.cancel, control.cancel_locked,
         ).await;
         *slot.lock().unwrap() = None;
     });
@@ -554,7 +642,10 @@ pub fn cancel_deploy(state: State<AppState>) -> Result<(), String> {
     let active = state.deploy.lock().unwrap();
     match active.as_ref() {
         Some(c) => {
-            c.cancel.store(true, Ordering::Relaxed);
+            if c.cancel_locked.load(Ordering::SeqCst) {
+                return Err("回滚正在远端恢复备份与重启服务，为防止线上状态损坏，当前阶段不可取消".into());
+            }
+            c.cancel.store(true, Ordering::SeqCst);
             if let Some(pid) = *c.child_pid.lock().unwrap() {
                 builder::kill_tree(pid);
             }
@@ -603,6 +694,25 @@ pub fn delete_local_service(
     state.runner.stop_service(&app, id);
     let db = state.db.lock().unwrap();
     store::delete_local_service(&db, id)
+}
+
+#[tauri::command]
+pub fn toggle_local_service_pin(
+    state: State<AppState>,
+    id: i64,
+    pinned: bool,
+) -> Result<LocalService, String> {
+    let db = state.db.lock().unwrap();
+    store::toggle_local_service_pin(&db, id, pinned)
+}
+
+#[tauri::command]
+pub fn reorder_local_services(
+    state: State<AppState>,
+    ordered_ids: Vec<i64>,
+) -> Result<(), String> {
+    let db = state.db.lock().unwrap();
+    store::reorder_local_services(&db, &ordered_ids)
 }
 
 #[tauri::command]
@@ -689,10 +799,15 @@ pub fn open_local_url(url: String) -> Result<(), String> {
         return Err("仅支持打开 http/https 链接".into());
     }
     #[cfg(windows)]
-    std::process::Command::new("cmd")
-        .args(["/C", "start", "", url])
-        .spawn()
-        .map_err(|e| e.to_string())?;
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
     #[cfg(target_os = "macos")]
     std::process::Command::new("open")
         .arg(url)
@@ -747,6 +862,172 @@ pub fn delete_remote_service(state: State<AppState>, id: i64) -> Result<(), Stri
 }
 
 #[tauri::command]
+pub async fn probe_server_node(
+    state: State<'_, AppState>,
+    server_id: i64,
+) -> Result<ServerNodeMetrics, String> {
+    let (server, secret) = {
+        let db = state.db.lock().unwrap();
+        let server = store::get_server(&db, server_id)?;
+        let secret = vault::get_secret(server_id)?;
+        (server, secret)
+    };
+
+    if server.server_type == "bt" {
+        let sampled_at = chrono::Local::now().format("%H:%M:%S").to_string();
+        let url = match server.panel_url.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(u) => u,
+            None => {
+                return Ok(ServerNodeMetrics {
+                    server_id,
+                    online: false,
+                    latency_ms: 0,
+                    sampled_at,
+                    hostname: String::new(),
+                    os_name: String::new(),
+                    cpu_cores: None,
+                    cpu_percent: None,
+                    mem_total_mb: None,
+                    mem_used_mb: None,
+                    mem_percent: None,
+                    disk_percent: None,
+                    disk_avail_gb: None,
+                    load_1m: None,
+                    uptime_secs: None,
+                    error: Some("未配置宝塔面板地址".into()),
+                });
+            }
+        };
+        let sk = match secret.as_deref().filter(|s| !s.is_empty()) {
+            Some(k) => k,
+            None => {
+                return Ok(ServerNodeMetrics {
+                    server_id,
+                    online: false,
+                    latency_ms: 0,
+                    sampled_at,
+                    hostname: String::new(),
+                    os_name: String::new(),
+                    cpu_cores: None,
+                    cpu_percent: None,
+                    mem_total_mb: None,
+                    mem_used_mb: None,
+                    mem_percent: None,
+                    disk_percent: None,
+                    disk_avail_gb: None,
+                    load_1m: None,
+                    uptime_secs: None,
+                    error: Some("未保存宝塔 API 密钥".into()),
+                });
+            }
+        };
+        let client = match bt::BtClient::new(url, sk, server.tls_insecure) {
+            Ok(c) => c,
+            Err(e) => {
+                return Ok(ServerNodeMetrics {
+                    server_id,
+                    online: false,
+                    latency_ms: 0,
+                    sampled_at,
+                    hostname: String::new(),
+                    os_name: String::new(),
+                    cpu_cores: None,
+                    cpu_percent: None,
+                    mem_total_mb: None,
+                    mem_used_mb: None,
+                    mem_percent: None,
+                    disk_percent: None,
+                    disk_avail_gb: None,
+                    load_1m: None,
+                    uptime_secs: None,
+                    error: Some(e),
+                });
+            }
+        };
+        return Ok(client.probe_node_metrics(server_id).await);
+    }
+
+    let start = Instant::now();
+    let script = monitor::build_node_probe_script();
+    let exec_res = state
+        .ssh_pool
+        .exec(&server, secret.as_deref(), &script, 12, true)
+        .await;
+    let latency_ms = start.elapsed().as_millis() as u64;
+    let sampled_at = chrono::Local::now().format("%H:%M:%S").to_string();
+
+    match exec_res {
+        Ok((code, output)) => {
+            if !output.contains("===YS_SYS===") {
+                let snippet: String = output.trim().chars().take(160).collect();
+                let msg = if snippet.is_empty() {
+                    format!("节点探测失败（退出码 {code}）")
+                } else {
+                    format!("节点探测失败（退出码 {code}）: {snippet}")
+                };
+                return Ok(ServerNodeMetrics {
+                    server_id,
+                    online: false,
+                    latency_ms,
+                    sampled_at,
+                    hostname: String::new(),
+                    os_name: String::new(),
+                    cpu_cores: None,
+                    cpu_percent: None,
+                    mem_total_mb: None,
+                    mem_used_mb: None,
+                    mem_percent: None,
+                    disk_percent: None,
+                    disk_avail_gb: None,
+                    load_1m: None,
+                    uptime_secs: None,
+                    error: Some(msg),
+                });
+            }
+            match monitor::parse_node_probe(server_id, &output, sampled_at.clone(), latency_ms) {
+                Ok(metrics) => Ok(metrics),
+                Err(e) => Ok(ServerNodeMetrics {
+                    server_id,
+                    online: false,
+                    latency_ms,
+                    sampled_at,
+                    hostname: String::new(),
+                    os_name: String::new(),
+                    cpu_cores: None,
+                    cpu_percent: None,
+                    mem_total_mb: None,
+                    mem_used_mb: None,
+                    mem_percent: None,
+                    disk_percent: None,
+                    disk_avail_gb: None,
+                    load_1m: None,
+                    uptime_secs: None,
+                    error: Some(e),
+                }),
+            }
+        }
+        Err(e) => Ok(ServerNodeMetrics {
+            server_id,
+            online: false,
+            latency_ms,
+            sampled_at,
+            hostname: String::new(),
+            os_name: String::new(),
+            cpu_cores: None,
+            cpu_percent: None,
+            mem_total_mb: None,
+            mem_used_mb: None,
+            mem_percent: None,
+            disk_percent: None,
+            disk_avail_gb: None,
+            load_1m: None,
+            uptime_secs: None,
+            error: Some(e),
+        }),
+    }
+}
+
+#[tauri::command]
 pub async fn get_server_snapshot(
     state: State<'_, AppState>,
     server_id: i64,
@@ -778,7 +1059,7 @@ pub async fn get_server_snapshot(
     )
     .await?;
     let latency_ms = start.elapsed().as_millis() as u64;
-    if code != 0 && !output.contains("===YS_SYS===") {
+    if !output.contains("===YS_SYS===") {
         let snippet: String = output.trim().chars().take(240).collect();
         return Err(format!("服务器采集失败（退出码 {code}）: {snippet}"));
     }
@@ -954,6 +1235,89 @@ pub async fn start_remote_log_stream(
 #[tauri::command]
 pub fn stop_remote_log_stream(state: State<AppState>, stream_id: String) {
     state.remote_logs.stop_stream(&stream_id);
+}
+
+/* ==================== 内置交互式 SSH 终端与宝塔控制台 ==================== */
+
+#[tauri::command]
+pub async fn start_remote_term(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    server_id: i64,
+    cols: u32,
+    rows: u32,
+    initial_dir: Option<String>,
+) -> Result<String, String> {
+    let (server, secret) = {
+        let db = state.db.lock().unwrap();
+        (
+            store::get_server(&db, server_id)?,
+            vault::get_secret(server_id)?,
+        )
+    };
+    state
+        .remote_terms
+        .start_session(app, server, secret, cols, rows, initial_dir)
+        .await
+}
+
+#[tauri::command]
+pub fn write_remote_term(
+    state: State<AppState>,
+    session_id: String,
+    data: String,
+) -> Result<(), String> {
+    state.remote_terms.write_input(&session_id, &data)
+}
+
+#[tauri::command]
+pub fn resize_remote_term(
+    state: State<AppState>,
+    session_id: String,
+    cols: u32,
+    rows: u32,
+) -> Result<(), String> {
+    state.remote_terms.resize(&session_id, cols, rows)
+}
+
+#[tauri::command]
+pub fn stop_remote_term(state: State<AppState>, session_id: String) {
+    state.remote_terms.stop_session(&session_id);
+}
+
+#[tauri::command]
+pub async fn exec_bt_term_command(
+    state: State<'_, AppState>,
+    server_id: i64,
+    cwd: String,
+    command: String,
+) -> Result<remote_term::BtTermExecResult, String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Ok(remote_term::BtTermExecResult {
+            exit_code: 0,
+            output: String::new(),
+            cwd,
+        });
+    }
+    let (server, secret) = {
+        let db = state.db.lock().unwrap();
+        (
+            store::get_server(&db, server_id)?,
+            vault::get_secret(server_id)?,
+        )
+    };
+    let script = remote_term::build_bt_term_script(&cwd, trimmed);
+    let (code, output) = monitor::exec_on_server(
+        &state.ssh_pool,
+        &server,
+        secret.as_deref(),
+        &script,
+        30,
+        false,
+    )
+    .await?;
+    Ok(remote_term::parse_bt_term_output(code, &output, &cwd))
 }
 
 #[cfg(test)]

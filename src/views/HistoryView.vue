@@ -2,20 +2,27 @@
 import { computed, onMounted, ref } from "vue";
 import { Clock, RefreshCw } from "lucide-vue-next";
 import { useAppStore } from "@/stores/app";
-import { useDeployStore } from "@/stores/deploy";
+import { normalizeHistoryLogLines, useDeployStore } from "@/stores/deploy";
 import { useDialogs } from "@/stores/dialogs";
 import { api, exportTextFile } from "@/ipc";
 import type { HistoryRecord } from "@/ipc/types";
 import UiSelect, { type SelectOption } from "@/components/ui/UiSelect.vue";
 import UiDialog from "@/components/ui/UiDialog.vue";
+import UiPagination from "@/components/ui/UiPagination.vue";
 
 const store = useAppStore();
 const deployStore = useDeployStore();
 const dialogs = useDialogs();
 const records = ref<HistoryRecord[]>([]);
 const filterProject = ref<number | null>(null);
+const page = ref(1);
+const pageSize = ref(20);
+const total = ref(0);
+const successCount = ref(0);
+const avgDurationMs = ref(0);
 const loading = ref(false);
 const logModal = ref<{ id: number; content: string } | null>(null);
+let requestSeq = 0;
 
 const projectName = (id: number) => store.projects.find((p) => p.id === id)?.name ?? `#${id}`;
 const serverName = (id: number) => (id === 0 ? "本地" : store.servers.find((s) => s.id === id)?.name ?? `#${id}`);
@@ -25,10 +32,12 @@ const projectFilterOptions = computed<SelectOption[]>(() => [
 ]);
 
 const stats = computed(() => {
-  const total = records.value.length;
-  const ok = records.value.filter((r) => r.status === "success").length;
-  const avg = total ? Math.round(records.value.reduce((a, r) => a + r.duration_ms, 0) / total) : 0;
-  return { total, rate: total ? Math.round((ok / total) * 100) : 0, avg };
+  const count = total.value;
+  return {
+    total: count,
+    rate: count ? Math.round((successCount.value / count) * 100) : 0,
+    avg: avgDurationMs.value,
+  };
 });
 
 function fmtDuration(ms: number): string {
@@ -42,17 +51,41 @@ const stepNames: Record<string, string> = {
 };
 
 async function load() {
+  const seq = ++requestSeq;
   loading.value = true;
   try {
-    records.value = await api.listHistory(filterProject.value);
+    const res = await api.listHistoryPage(filterProject.value, page.value, pageSize.value);
+    // 防止快速切换页码或筛选时旧请求结果覆盖新状态
+    if (seq !== requestSeq) return;
+    records.value = res.items;
+    total.value = res.total;
+    page.value = res.page;
+    pageSize.value = res.page_size;
+    successCount.value = res.success_count;
+    avgDurationMs.value = res.avg_duration_ms;
   } finally {
-    loading.value = false;
+    if (seq === requestSeq) {
+      loading.value = false;
+    }
   }
+}
+
+function onProjectFilterChange(v: string | number | null) {
+  filterProject.value = typeof v === "number" ? v : null;
+  page.value = 1;
+  load();
+}
+
+function onPageChange(payload: { page: number; pageSize: number }) {
+  page.value = payload.page;
+  pageSize.value = payload.pageSize;
+  load();
 }
 
 async function viewLog(r: HistoryRecord) {
   try {
-    const content = await api.getHistoryLog(r.id);
+    const rawContent = await api.getHistoryLog(r.id);
+    const content = normalizeHistoryLogLines(rawContent.split(/\r?\n/), r.started_at).join("\n");
     logModal.value = { id: r.id, content };
   } catch (e) {
     await dialogs.alert(String(e), "无法查看日志");
@@ -98,7 +131,7 @@ onMounted(load);
     <div class="page-head">
       <div style="display: flex; align-items: center; gap: 10px">
         <span class="page-title">部署历史</span>
-        <span v-if="records.length" class="tag gray mono">{{ stats.total }}</span>
+        <span v-if="total > 0" class="tag gray mono">{{ stats.total }}</span>
       </div>
       <div class="head-right">
         <UiSelect
@@ -106,7 +139,7 @@ onMounted(load);
           :options="projectFilterOptions"
           placeholder="全部项目"
           width="176px"
-          @update:model-value="(v) => { filterProject = typeof v === 'number' ? v : null; load(); }"
+          @update:model-value="onProjectFilterChange"
         />
         <button class="btn ghost sm" :disabled="loading" @click="load">
           <RefreshCw :size="15" :stroke-width="2" :class="{ 'animate-spin': loading }" />
@@ -115,14 +148,15 @@ onMounted(load);
       </div>
     </div>
 
-    <div class="stat-cards" v-if="records.length">
+    <div class="stat-cards" v-if="total > 0">
       <div class="stat-card"><div class="s-label">总次数</div><div class="s-num mono blue">{{ stats.total }}</div></div>
       <div class="stat-card"><div class="s-label">成功率</div><div class="s-num mono green">{{ stats.rate }}%</div></div>
       <div class="stat-card"><div class="s-label">平均耗时</div><div class="s-num mono">{{ fmtDuration(stats.avg) }}</div></div>
     </div>
 
-    <div v-if="records.length" class="card" style="padding: 6px 10px; flex: 1">
-      <table class="table">
+    <div v-if="total > 0" class="card history-card">
+      <div class="table-wrap">
+        <table class="table">
         <thead>
           <tr>
             <th style="width: 44px">#</th><th>时间</th><th>项目</th><th>环境</th><th>类型</th>
@@ -160,6 +194,14 @@ onMounted(load);
           </tr>
         </tbody>
       </table>
+      </div>
+      <UiPagination
+        :page="page"
+        :page-size="pageSize"
+        :total="total"
+        :disabled="loading"
+        @change="onPageChange"
+      />
     </div>
 
     <div v-else-if="!loading" class="empty-state">
@@ -194,6 +236,8 @@ onMounted(load);
 .stat-card .s-label { font-size: 12px; color: var(--faint); }
 .stat-card .s-num.green { color: var(--green); }
 .stat-card .s-num.blue { color: var(--blue); }
+.history-card { padding: 6px 10px; flex: 1; display: flex; flex-direction: column; min-height: 0; }
+.table-wrap { flex: 1; overflow-x: auto; }
 .table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .table th { text-align: left; padding: 10px 14px; color: var(--faint); font-weight: 600; font-size: 12px; border-bottom: 1px solid var(--border); letter-spacing: 0.5px; }
 .table td { padding: 12px 14px; border-bottom: 1px solid var(--border); color: var(--text); }

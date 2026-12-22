@@ -5,13 +5,16 @@ import type { LocalRunMode, LocalService, LocalServiceInput } from "@/ipc/types"
 import { useDialogs } from "@/stores/dialogs";
 import UiDialog from "@/components/ui/UiDialog.vue";
 
-const props = defineProps<{ service: LocalService | null }>();
+const props = defineProps<{
+  service: LocalService | null;
+  defaultGroupName?: string;
+}>();
 const emit = defineEmits<{ (e: "close"): void; (e: "saved"): void; (e: "deleted"): void }>();
 const dialogs = useDialogs();
 
 const form = reactive({
   name: props.service?.name ?? "",
-  group_name: props.service?.group_name ?? "",
+  group_name: props.service?.group_name ?? props.defaultGroupName ?? "",
   work_dir: props.service?.work_dir ?? "",
   module_path: props.service?.module_path ?? "",
   run_mode: (props.service?.run_mode ?? "maven") as LocalRunMode,

@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use deploypilot_lib::{commands, monitor, remote_log, runner, store};
+use deploypilot_lib::{commands, monitor, remote_log, remote_term, runner, store};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,6 +27,7 @@ fn main() {
             std::fs::create_dir_all(&log_dir)?;
             let conn = rusqlite::Connection::open(dir.join("data.db"))?;
             store::init(&conn)?;
+            deploypilot_lib::notify::init(app.handle());
             let runner = Arc::new(runner::ServiceManager::new());
             runner.start_auto_memory_trim_loop();
             app.manage(commands::AppState {
@@ -35,6 +36,7 @@ fn main() {
                 runner,
                 ssh_pool: Arc::new(monitor::SshPool::new()),
                 remote_logs: Arc::new(remote_log::RemoteLogManager::new()),
+                remote_terms: Arc::new(remote_term::RemoteTermManager::new()),
                 log_dir,
             });
             app.manage(QuitFlag(Arc::new(AtomicBool::new(false))));
@@ -104,6 +106,8 @@ fn main() {
             commands::list_servers,
             commands::save_server,
             commands::delete_server,
+            commands::toggle_server_pin,
+            commands::reorder_servers,
             commands::test_server,
             commands::test_server_draft,
             commands::list_projects,
@@ -121,6 +125,7 @@ fn main() {
             commands::list_profiles_by_project,
             commands::get_setting,
             commands::set_setting,
+            commands::send_test_notification,
             commands::save_text_file,
             commands::read_text_file,
             commands::open_log_dir,
@@ -131,11 +136,15 @@ fn main() {
             commands::cancel_deploy,
             commands::rollback,
             commands::list_history,
+            commands::list_history_page,
+            commands::list_project_deploy_statuses,
             commands::get_history_log,
             commands::list_local_services,
             commands::save_local_service,
             commands::batch_save_local_services,
             commands::delete_local_service,
+            commands::toggle_local_service_pin,
+            commands::reorder_local_services,
             commands::scan_maven_modules,
             commands::list_local_states,
             commands::get_local_memory_usage,
@@ -149,12 +158,18 @@ fn main() {
             commands::list_remote_services,
             commands::save_remote_service,
             commands::delete_remote_service,
+            commands::probe_server_node,
             commands::get_server_snapshot,
             commands::execute_server_action,
             commands::discover_remote_logs,
             commands::fetch_remote_log,
             commands::start_remote_log_stream,
             commands::stop_remote_log_stream,
+            commands::start_remote_term,
+            commands::write_remote_term,
+            commands::resize_remote_term,
+            commands::stop_remote_term,
+            commands::exec_bt_term_command,
         ])
         .build(tauri::generate_context!())
         .expect("error while building DeployPilot")
@@ -164,6 +179,7 @@ fn main() {
                 let state = app.state::<commands::AppState>();
                 state.runner.stop_all(None);
                 state.remote_logs.stop_all();
+                state.remote_terms.stop_all();
                 let pool = state.ssh_pool.clone();
                 tauri::async_runtime::spawn(async move {
                     pool.close_all().await;

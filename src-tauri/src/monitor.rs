@@ -1,8 +1,8 @@
 //! 服务器运行状态复合只读探针、智能进程分类与受控运维动作引擎。
 use crate::model::{
-    DeployProfile, DockerContainer, LinkedProjectStatus, Project, RemoteProcess, RemoteService,
-    RemoteServiceStatus, Server, ServerActionRequest, ServerSnapshot, SystemSummary,
-    SystemdService,
+    DeployProfile, DiskMount, DockerContainer, LinkedProjectStatus, PortBinding, Project,
+    RemoteProcess, RemoteService, RemoteServiceStatus, Server, ServerActionRequest,
+    ServerNodeMetrics, ServerSnapshot, SystemSummary, SystemdService, TcpSummary,
 };
 use crate::{bt, ssh};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -222,6 +222,19 @@ fn validate_docker_id(id: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+fn validate_safe_abs_dir(path: &str) -> Result<String, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || !trimmed.starts_with('/') {
+        return Err("目录路径必须是以 / 开头的绝对路径".into());
+    }
+    if trimmed.chars().any(|c| c.is_control())
+        || trimmed.split('/').any(|seg| seg == "..")
+    {
+        return Err("目录路径包含非法控制字符或路径穿越（..）".into());
+    }
+    Ok(trimmed.to_string())
+}
+
 /// 校验受控运维动作并生成安全的远端执行脚本，返回 `(操作摘要, shell 脚本)`
 pub fn build_action_script(
     action: &ServerActionRequest,
@@ -359,6 +372,55 @@ pub fn build_action_script(
             );
             Ok((format!("{op_label}容器 {safe_id}"), script))
         }
+        ServerActionRequest::ScanLargeDirs { path } => {
+            let safe_dir = validate_safe_abs_dir(path)?;
+            let q = sh_quote(&safe_dir);
+            let script = format!(
+                "{SUDO_PREFIX_SH}\
+                 echo \"[目录空间占用 Top 12 · {safe_dir}]\"\n\
+                 ($SUDO du -xh -d 2 {q} 2>/dev/null || du -xh -d 2 {q} 2>/dev/null || $SUDO du -sh {q}/* 2>/dev/null) | sort -hr | head -n 12\n\
+                 echo \"\"\n\
+                 echo \"[大文件 (>50MB) Top 10 · {safe_dir}]\"\n\
+                 FOUND=$($SUDO find {q} -xdev -type f -size +50M -exec ls -lh {{}} + 2>/dev/null | awk '{{print $5, $9}}' | sort -hr | head -n 10)\n\
+                 if [ -n \"$FOUND\" ]; then echo \"$FOUND\"; else echo \"未发现超过 50MB 的单文件\"; fi\n"
+            );
+            Ok((format!("扫描磁盘大目录 ({safe_dir})"), script))
+        }
+        ServerActionRequest::CleanDeployBackups { remote_dir, keep } => {
+            let safe_dir = validate_safe_abs_dir(remote_dir)?;
+            let normalized = safe_dir.trim_end_matches('/');
+            if normalized.is_empty()
+                || matches!(
+                    normalized,
+                    "/root" | "/home" | "/etc" | "/usr" | "/var" | "/opt" | "/www" | "/tmp"
+                )
+            {
+                return Err("目标部署目录不能为系统顶层目录".into());
+            }
+            let backups_dir = format!("{normalized}/backups");
+            let q_backups = sh_quote(&backups_dir);
+            let keep_plus_one = keep.saturating_add(1);
+            let script = format!(
+                "BDIR={q_backups}\n\
+                 if [ ! -d \"$BDIR\" ]; then\n\
+                   echo \"未发现备份目录 $BDIR，无需清理\"\n\
+                   exit 0\n\
+                 fi\n\
+                 BEFORE=$(du -sh \"$BDIR\" 2>/dev/null | awk '{{print $1}}')\n\
+                 OLD_LIST=$(ls -1t \"$BDIR\" 2>/dev/null | tail -n +{keep_plus_one})\n\
+                 if [ -z \"$OLD_LIST\" ]; then\n\
+                   echo \"当前备份数未超过保留上限（保留最新 {keep} 份，占用 ${{BEFORE:-0}}），无需清理\"\n\
+                   exit 0\n\
+                 fi\n\
+                 CNT=0\n\
+                 for item in $OLD_LIST; do\n\
+                   rm -rf \"$BDIR/$item\" && CNT=$((CNT+1))\n\
+                 done\n\
+                 AFTER=$(du -sh \"$BDIR\" 2>/dev/null | awk '{{print $1}}')\n\
+                 echo \"已清理 $CNT 份历史备份（保留最新 {keep} 份），备份目录占用: ${{BEFORE:-0}} -> ${{AFTER:-0}}\"\n"
+            );
+            Ok((format!("清理部署旧备份 ({backups_dir})"), script))
+        }
     }
 }
 
@@ -370,11 +432,12 @@ pub struct ParsedProbe {
     pub has_systemd: bool,
     pub docker_containers: Vec<DockerContainer>,
     pub has_docker: bool,
+    pub listening_ports: Vec<PortBinding>,
     pub total_listening_ports: usize,
 }
 
-/// 生成单次复合只读探针脚本（POSIX /bin/sh 兼容，零 jq/python 硬依赖）
-pub fn build_probe_script() -> String {
+/// 生成单次轻量节点探测脚本（仅采集真实系统资源，供侧边栏服务器节点列表快速采样）
+pub fn build_node_probe_script() -> String {
     r#"echo "===YS_SYS==="
 echo "HOSTNAME=$(hostname 2>/dev/null || uname -n 2>/dev/null || true)"
 OS_VAL=""
@@ -385,19 +448,169 @@ if [ -z "$OS_VAL" ]; then OS_VAL=$(uname -srm 2>/dev/null || true); fi
 echo "OS=$OS_VAL"
 echo "UPTIME=$(awk '{print $1}' /proc/uptime 2>/dev/null || true)"
 echo "LOAD=$(awk '{print $1, $2, $3}' /proc/loadavg 2>/dev/null || true)"
-echo "CORES=$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)"
+echo "CORES=$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null || true)"
 echo "CPU1=$(head -n 1 /proc/stat 2>/dev/null || true)"
-sleep 0.2 2>/dev/null && echo "CPU2=$(head -n 1 /proc/stat 2>/dev/null || true)" || true
+(sleep 0.2 2>/dev/null || sleep 1) && echo "CPU2=$(head -n 1 /proc/stat 2>/dev/null || true)" || true
 echo "MEM_TOTAL=$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null || true)"
 echo "MEM_AVAIL=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo 2>/dev/null || true)"
 echo "MEM_FALLBACK=$(awk '/^(MemFree|Buffers|Cached):/{s+=$2} END{print s+0}' /proc/meminfo 2>/dev/null || true)"
 echo "DISK=$(df -Pk / 2>/dev/null | tail -n 1 || true)"
+"#
+    .to_string()
+}
+
+/// 解析轻量节点探针输出，严格拒绝无标记的异常响应，缺失指标以 None 表示而非伪造默认值
+pub fn parse_node_probe(
+    server_id: i64,
+    raw: &str,
+    sampled_at: String,
+    latency_ms: u64,
+) -> Result<ServerNodeMetrics, String> {
+    let mut in_sys = false;
+    let mut kv: HashMap<&str, &str> = HashMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed == "===YS_SYS===" {
+            in_sys = true;
+            continue;
+        }
+        if !in_sys || trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("===YS_") {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            kv.insert(k.trim(), v.trim());
+        }
+    }
+    if !in_sys {
+        let snippet: String = raw.trim().chars().take(160).collect();
+        return Err(if snippet.is_empty() {
+            "服务器未返回有效系统探针数据".into()
+        } else {
+            format!("服务器返回非预期输出: {snippet}")
+        });
+    }
+
+    let hostname = kv.get("HOSTNAME").copied().unwrap_or("").to_string();
+    let os_name = kv.get("OS").copied().unwrap_or("").to_string();
+    let uptime_secs = kv
+        .get("UPTIME")
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<f64>().ok())
+        .map(|v| v.max(0.0) as u64);
+    let load_1m = kv
+        .get("LOAD")
+        .and_then(|s| s.split_whitespace().next())
+        .and_then(|p| p.parse::<f64>().ok());
+    let cpu_cores = kv
+        .get("CORES")
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&c| c > 0);
+    let cpu_percent = match (kv.get("CPU1"), kv.get("CPU2")) {
+        (Some(c1), Some(c2)) => compute_cpu_percent(c1, c2),
+        _ => None,
+    };
+
+    let mem_total_kb = kv
+        .get("MEM_TOTAL")
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&v| v > 0);
+    let (mem_total_mb, mem_used_mb, mem_percent) = match mem_total_kb {
+        Some(total_kb) => {
+            let avail_kb = kv
+                .get("MEM_AVAIL")
+                .filter(|s| !s.is_empty())
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| kv.get("MEM_FALLBACK").and_then(|s| s.parse::<u64>().ok()))
+                .unwrap_or(0)
+                .min(total_kb);
+            let used_kb = total_kb.saturating_sub(avail_kb);
+            (
+                Some(total_kb / 1024),
+                Some(used_kb / 1024),
+                Some(round1((used_kb as f64 / total_kb as f64) * 100.0)),
+            )
+        }
+        None => (None, None, None),
+    };
+
+    let (disk_percent, disk_avail_gb) = kv
+        .get("DISK")
+        .and_then(|line| {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() < 6 {
+                return None;
+            }
+            let avail_kb = parts[3].parse::<u64>().unwrap_or(0);
+            let (_, total_gb, _, pct) = parse_df_line(line);
+            if total_gb > 0.0 {
+                Some((Some(pct), Some(round1(avail_kb as f64 / 1_048_576.0))))
+            } else {
+                None
+            }
+        })
+        .unwrap_or((None, None));
+
+    Ok(ServerNodeMetrics {
+        server_id,
+        online: true,
+        latency_ms,
+        sampled_at,
+        hostname,
+        os_name,
+        cpu_cores,
+        cpu_percent,
+        mem_total_mb,
+        mem_used_mb,
+        mem_percent,
+        disk_percent,
+        disk_avail_gb,
+        load_1m,
+        uptime_secs,
+        error: None,
+    })
+}
+
+/// 生成单次复合只读探针脚本（POSIX /bin/sh 兼容，零 jq/python 硬依赖）
+pub fn build_probe_script() -> String {
+    r#"if [ "$(id -u)" -eq 0 ]; then SUDO=""; elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then SUDO="sudo -n"; else SUDO=""; fi
+echo "===YS_SYS==="
+echo "HOSTNAME=$(hostname 2>/dev/null || uname -n 2>/dev/null || true)"
+OS_VAL=""
+if [ -r /etc/os-release ]; then
+  OS_VAL=$(grep -m1 '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"')
+fi
+if [ -z "$OS_VAL" ]; then OS_VAL=$(uname -srm 2>/dev/null || true); fi
+echo "OS=$OS_VAL"
+UP1=$(awk '{print $1}' /proc/uptime 2>/dev/null || true)
+echo "UPTIME=$UP1"
+echo "LOAD=$(awk '{print $1, $2, $3}' /proc/loadavg 2>/dev/null || true)"
+echo "CORES=$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)"
+echo "CPU1=$(head -n 1 /proc/stat 2>/dev/null || true)"
+echo "NET1=$(awk 'NR>2 && $1 !~ /^lo:/ {rx+=$2; tx+=$10} END{printf "%.0f %.0f", rx+0, tx+0}' /proc/net/dev 2>/dev/null || true)"
+(sleep 0.2 2>/dev/null || sleep 1) && {
+  echo "CPU2=$(head -n 1 /proc/stat 2>/dev/null || true)"
+  echo "NET2=$(awk 'NR>2 && $1 !~ /^lo:/ {rx+=$2; tx+=$10} END{printf "%.0f %.0f", rx+0, tx+0}' /proc/net/dev 2>/dev/null || true)"
+  echo "UP2=$(awk '{print $1}' /proc/uptime 2>/dev/null || true)"
+} || true
+echo "MEM_TOTAL=$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null || true)"
+echo "MEM_AVAIL=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo 2>/dev/null || true)"
+echo "MEM_FALLBACK=$(awk '/^(MemFree|Buffers|Cached):/{s+=$2} END{print s+0}' /proc/meminfo 2>/dev/null || true)"
+echo "SWAP_TOTAL=$(awk '/^SwapTotal:/{print $2}' /proc/meminfo 2>/dev/null || true)"
+echo "SWAP_FREE=$(awk '/^SwapFree:/{print $2}' /proc/meminfo 2>/dev/null || true)"
+echo "TCP_STATES=$(awk 'FNR>1{c[$4]++} END{printf "%d %d %d %d", c["01"]+0, c["06"]+0, c["08"]+0, c["0A"]+0}' /proc/net/tcp /proc/net/tcp6 2>/dev/null || true)"
+echo "DISK=$(df -Pk / 2>/dev/null | tail -n 1 || true)"
+
+echo "===YS_DISKS==="
+df -PTk 2>/dev/null || df -Pk 2>/dev/null || true
 
 echo "===YS_PORTS==="
 if command -v ss >/dev/null 2>&1; then
-  ss -tlnp 2>/dev/null || ss -tln 2>/dev/null || true
+  $SUDO ss -tlnp 2>/dev/null || ss -tlnp 2>/dev/null || ss -tln 2>/dev/null || true
 elif command -v netstat >/dev/null 2>&1; then
-  netstat -tlnp 2>/dev/null || netstat -tln 2>/dev/null || true
+  $SUDO netstat -tlnp 2>/dev/null || netstat -tlnp 2>/dev/null || netstat -tln 2>/dev/null || true
 fi
 
 echo "===YS_PROCS==="
@@ -445,8 +658,8 @@ pub fn parse_probe(raw: &str) -> ParsedProbe {
     for line in raw.lines() {
         let trimmed = line.trim();
         match trimmed {
-            "===YS_SYS===" | "===YS_PORTS===" | "===YS_PROCS===" | "===YS_PROC_META==="
-            | "===YS_SYSTEMD===" | "===YS_DOCKER===" => {
+            "===YS_SYS===" | "===YS_DISKS===" | "===YS_PORTS===" | "===YS_PROCS==="
+            | "===YS_PROC_META===" | "===YS_SYSTEMD===" | "===YS_DOCKER===" => {
                 current = Some(trimmed);
             }
             _ => {
@@ -459,8 +672,27 @@ pub fn parse_probe(raw: &str) -> ParsedProbe {
         }
     }
 
-    let system = parse_sys(sections.get("===YS_SYS===").map(Vec::as_slice).unwrap_or(&[]));
-    let (pid_ports, total_listening_ports) =
+    let mut system = parse_sys(sections.get("===YS_SYS===").map(Vec::as_slice).unwrap_or(&[]));
+    let disks = parse_disks(
+        sections
+            .get("===YS_DISKS===")
+            .map(Vec::as_slice)
+            .unwrap_or(&[]),
+    );
+    if !disks.is_empty() {
+        system.disks = disks;
+    } else if system.disk_total_gb > 0.0 {
+        system.disks = vec![DiskMount {
+            filesystem: String::new(),
+            mount: system.disk_mount.clone(),
+            total_gb: system.disk_total_gb,
+            used_gb: system.disk_used_gb,
+            avail_gb: round1((system.disk_total_gb - system.disk_used_gb).max(0.0)),
+            percent: system.disk_percent,
+        }];
+    }
+
+    let (pid_ports, raw_port_entries, total_listening_ports) =
         parse_ports(sections.get("===YS_PORTS===").map(Vec::as_slice).unwrap_or(&[]));
     let proc_meta = parse_proc_meta(
         sections
@@ -473,6 +705,7 @@ pub fn parse_probe(raw: &str) -> ParsedProbe {
         &pid_ports,
         &proc_meta,
     );
+    let listening_ports = assemble_port_bindings(&raw_port_entries, &processes);
     let (has_systemd, systemd_services) = parse_systemd(
         sections
             .get("===YS_SYSTEMD===")
@@ -493,6 +726,7 @@ pub fn parse_probe(raw: &str) -> ParsedProbe {
         has_systemd,
         docker_containers,
         has_docker,
+        listening_ports,
         total_listening_ports,
     }
 }
@@ -537,6 +771,7 @@ pub fn assemble_snapshot(
         has_docker: probe.has_docker,
         remote_services: remote_service_statuses,
         linked_projects: linked_project_statuses,
+        listening_ports: probe.listening_ports,
         total_listening_ports: probe.total_listening_ports,
         active_business_procs,
     }
@@ -601,6 +836,45 @@ fn parse_sys(lines: &[&str]) -> SystemSummary {
         0.0
     };
 
+    let swap_total_kb = kv
+        .get("SWAP_TOTAL")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let swap_free_kb = kv
+        .get("SWAP_FREE")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(swap_total_kb);
+    let swap_used_kb = swap_total_kb.saturating_sub(swap_free_kb);
+    let swap_total_mb = swap_total_kb / 1024;
+    let swap_used_mb = swap_used_kb / 1024;
+    let swap_percent = if swap_total_kb > 0 {
+        round1((swap_used_kb as f64 / swap_total_kb as f64) * 100.0)
+    } else {
+        0.0
+    };
+
+    let (net_rx_kbps, net_tx_kbps) = compute_net_kbps(
+        kv.get("NET1").copied(),
+        kv.get("NET2").copied(),
+        kv.get("UPTIME").copied(),
+        kv.get("UP2").copied(),
+    );
+
+    let mut tcp = TcpSummary::default();
+    if let Some(ts) = kv.get("TCP_STATES") {
+        let nums: Vec<u32> = ts
+            .split_whitespace()
+            .filter_map(|p| p.parse::<u32>().ok())
+            .collect();
+        if nums.len() >= 4 {
+            tcp.established = nums[0];
+            tcp.time_wait = nums[1];
+            tcp.close_wait = nums[2];
+            tcp.listen = nums[3];
+        }
+    }
+
     let (disk_mount, disk_total_gb, disk_used_gb, disk_percent) = kv
         .get("DISK")
         .map(|s| parse_df_line(s))
@@ -616,11 +890,161 @@ fn parse_sys(lines: &[&str]) -> SystemSummary {
         mem_total_mb,
         mem_used_mb,
         mem_percent,
+        swap_total_mb,
+        swap_used_mb,
+        swap_percent,
+        net_rx_kbps,
+        net_tx_kbps,
+        tcp,
         disk_mount,
         disk_total_gb,
         disk_used_gb,
         disk_percent,
+        disks: Vec::new(),
     }
+}
+
+fn compute_net_kbps(
+    net1: Option<&str>,
+    net2: Option<&str>,
+    up1: Option<&str>,
+    up2: Option<&str>,
+) -> (Option<f64>, Option<f64>) {
+    let parse_pair = |s: &str| -> Option<(u64, u64)> {
+        let mut it = s.split_whitespace();
+        let rx = it.next()?.parse::<f64>().ok()? as u64;
+        let tx = it.next()?.parse::<f64>().ok()? as u64;
+        Some((rx, tx))
+    };
+    let (Some(n1), Some(n2)) = (net1.and_then(parse_pair), net2.and_then(parse_pair)) else {
+        return (None, None);
+    };
+    let dt = match (
+        up1.and_then(|s| s.parse::<f64>().ok()),
+        up2.and_then(|s| s.parse::<f64>().ok()),
+    ) {
+        (Some(t1), Some(t2)) if t2 > t1 + 0.02 => t2 - t1,
+        _ => 0.2,
+    };
+    let drx = n2.0.saturating_sub(n1.0) as f64;
+    let dtx = n2.1.saturating_sub(n1.1) as f64;
+    (
+        Some(round1(drx / 1024.0 / dt)),
+        Some(round1(dtx / 1024.0 / dt)),
+    )
+}
+
+fn parse_disks(lines: &[&str]) -> Vec<DiskMount> {
+    const IGNORED_FS: &[&str] = &[
+        "tmpfs",
+        "devtmpfs",
+        "overlay",
+        "squashfs",
+        "proc",
+        "sysfs",
+        "devpts",
+        "cgroup",
+        "cgroup2",
+        "pstore",
+        "efivarfs",
+        "bpf",
+        "autofs",
+        "mqueue",
+        "hugetlbfs",
+        "debugfs",
+        "tracefs",
+        "securityfs",
+        "configfs",
+        "fusectl",
+        "nsfs",
+        "ramfs",
+        "binfmt_misc",
+        "rpc_pipefs",
+        "iso9660",
+    ];
+    let mut raw_list: Vec<DiskMount> = Vec::new();
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("Filesystem") {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() < 6 {
+            continue;
+        }
+        let filesystem = parts[0];
+        // 判断是 df -PTk（7列：第2列为 fstype）还是 df -Pk（6列）
+        let (fs_type, idx_total) = if parts.len() >= 7 && parts[2].chars().all(|c| c.is_ascii_digit()) {
+            (parts[1].to_lowercase(), 2usize)
+        } else {
+            (String::new(), 1usize)
+        };
+        if parts.len() < idx_total + 5 {
+            continue;
+        }
+        if !fs_type.is_empty() && IGNORED_FS.contains(&fs_type.as_str()) {
+            continue;
+        }
+        let lower_dev = filesystem.to_lowercase();
+        if IGNORED_FS.contains(&lower_dev.as_str()) || lower_dev == "none" || lower_dev == "udev" {
+            continue;
+        }
+        let total_kb = parts[idx_total].parse::<u64>().unwrap_or(0);
+        if total_kb < 65_536 {
+            // 过滤小于 64MB 的微型伪分区
+            continue;
+        }
+        let used_kb = parts[idx_total + 1].parse::<u64>().unwrap_or(0);
+        let avail_kb = parts[idx_total + 2].parse::<u64>().unwrap_or(0);
+        let pct = parts[idx_total + 3]
+            .trim_end_matches('%')
+            .parse::<f64>()
+            .unwrap_or_else(|_| (used_kb as f64 / total_kb as f64) * 100.0);
+        let mount = parts[idx_total + 4..].join(" ");
+        if mount.starts_with("/snap/")
+            || mount.starts_with("/run/")
+            || mount.starts_with("/sys/")
+            || mount.starts_with("/proc/")
+            || mount == "/dev"
+            || mount.starts_with("/dev/")
+            || mount.contains("/docker/overlay2")
+            || mount.contains("/kubelet/pods")
+        {
+            continue;
+        }
+        raw_list.push(DiskMount {
+            filesystem: filesystem.to_string(),
+            mount,
+            total_gb: round1(total_kb as f64 / 1_048_576.0),
+            used_gb: round1(used_kb as f64 / 1_048_576.0),
+            avail_gb: round1(avail_kb as f64 / 1_048_576.0),
+            percent: round1(pct.clamp(0.0, 100.0)),
+        });
+    }
+
+    // 同一块块设备存在 bind mount 时保留路径最短的主挂载点
+    raw_list.sort_by(|a, b| a.mount.len().cmp(&b.mount.len()).then_with(|| a.mount.cmp(&b.mount)));
+    let mut seen_dev: HashSet<String> = HashSet::new();
+    let mut seen_mount: HashSet<String> = HashSet::new();
+    let mut deduped = Vec::new();
+    for d in raw_list {
+        if !seen_mount.insert(d.mount.clone()) {
+            continue;
+        }
+        if d.filesystem.starts_with("/dev/") && !seen_dev.insert(d.filesystem.clone()) {
+            continue;
+        }
+        deduped.push(d);
+    }
+
+    // 排序：根分区 `/` 第一，其余按容量或使用率排序方便排障
+    deduped.sort_by(|a, b| {
+        (a.mount != "/")
+            .cmp(&(b.mount != "/"))
+            .then_with(|| b.percent.partial_cmp(&a.percent).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| a.mount.cmp(&b.mount))
+    });
+    deduped
 }
 
 fn compute_cpu_percent(c1: &str, c2: &str) -> Option<f64> {
@@ -675,9 +1099,19 @@ fn parse_df_line(line: &str) -> (String, f64, f64, f64) {
     )
 }
 
-fn parse_ports(lines: &[&str]) -> (HashMap<u32, Vec<u16>>, usize) {
+#[derive(Debug, Clone)]
+struct RawPortEntry {
+    proto: String,
+    listen_addr: String,
+    port: u16,
+    pid: Option<u32>,
+    prog_hint: String,
+}
+
+fn parse_ports(lines: &[&str]) -> (HashMap<u32, Vec<u16>>, Vec<RawPortEntry>, usize) {
     let mut map: HashMap<u32, BTreeSet<u16>> = HashMap::new();
     let mut all_ports: HashSet<u16> = HashSet::new();
+    let mut entries: Vec<RawPortEntry> = Vec::new();
 
     for line in lines {
         let trimmed = line.trim();
@@ -695,26 +1129,58 @@ fn parse_ports(lines: &[&str]) -> (HashMap<u32, Vec<u16>>, usize) {
 
         // 区分 ss -tlnp 与 netstat -tlnp
         if cols[0] == "LISTEN" || cols[0] == "UNCONN" {
+            let proto = if cols[0] == "UNCONN" { "udp" } else { "tcp" };
             if let Some(port) = extract_port_from_addr(cols[3]) {
                 all_ports.insert(port);
-                for pid in extract_ss_pids(trimmed) {
-                    map.entry(pid).or_default().insert(port);
+                let pids = extract_ss_pids(trimmed);
+                let prog_hint = extract_ss_prog_name(trimmed).unwrap_or_default();
+                if pids.is_empty() {
+                    entries.push(RawPortEntry {
+                        proto: proto.into(),
+                        listen_addr: cols[3].to_string(),
+                        port,
+                        pid: None,
+                        prog_hint,
+                    });
+                } else {
+                    for pid in pids {
+                        map.entry(pid).or_default().insert(port);
+                        entries.push(RawPortEntry {
+                            proto: proto.into(),
+                            listen_addr: cols[3].to_string(),
+                            port,
+                            pid: Some(pid),
+                            prog_hint: prog_hint.clone(),
+                        });
+                    }
                 }
             }
         } else if cols[0].starts_with("tcp") || cols[0].starts_with("udp") {
+            let proto = if cols[0].starts_with("udp") { "udp" } else { "tcp" };
             if let Some(port) = extract_port_from_addr(cols[3]) {
                 all_ports.insert(port);
+                let mut found_pid: Option<u32> = None;
+                let mut found_prog = String::new();
                 // 兼容 netstat 第 7 列含空格的进程名（如 `101/nginx: master`）
                 for tok in cols.iter().skip(5) {
                     if let Some((pid_str, prog)) = tok.split_once('/') {
                         if !prog.is_empty() && pid_str.chars().all(|c| c.is_ascii_digit()) {
                             if let Ok(pid) = pid_str.parse::<u32>() {
                                 map.entry(pid).or_default().insert(port);
+                                found_pid = Some(pid);
+                                found_prog = prog.trim_end_matches(':').to_string();
                                 break;
                             }
                         }
                     }
                 }
+                entries.push(RawPortEntry {
+                    proto: proto.into(),
+                    listen_addr: cols[3].to_string(),
+                    port,
+                    pid: found_pid,
+                    prog_hint: found_prog,
+                });
             }
         }
     }
@@ -723,7 +1189,80 @@ fn parse_ports(lines: &[&str]) -> (HashMap<u32, Vec<u16>>, usize) {
         .into_iter()
         .map(|(pid, set)| (pid, set.into_iter().collect()))
         .collect();
-    (out, all_ports.len())
+    (out, entries, all_ports.len())
+}
+
+fn extract_ss_prog_name(line: &str) -> Option<String> {
+    let idx = line.find("users:((\"")?;
+    let after = &line[idx + 9..];
+    let end = after.find('"')?;
+    Some(after[..end].to_string())
+}
+
+fn assemble_port_bindings(
+    raw_entries: &[RawPortEntry],
+    processes: &[RemoteProcess],
+) -> Vec<PortBinding> {
+    let by_pid: HashMap<u32, &RemoteProcess> = processes.iter().map(|p| (p.pid, p)).collect();
+    // 对折叠进 Nginx master 的子进程，端口也能通过 port 反查到对应进程
+    let mut by_port: HashMap<u16, &RemoteProcess> = HashMap::new();
+    for p in processes {
+        for &pt in &p.ports {
+            by_port.entry(pt).or_insert(p);
+        }
+    }
+
+    let mut seen: HashSet<(u16, String, Option<u32>)> = HashSet::new();
+    let mut bindings = Vec::new();
+
+    for e in raw_entries {
+        let proc_match = e
+            .pid
+            .and_then(|pid| by_pid.get(&pid).copied())
+            .or_else(|| by_port.get(&e.port).copied());
+        let effective_pid = proc_match.map(|p| p.pid).or(e.pid);
+        let key = (e.port, e.proto.clone(), effective_pid);
+        if !seen.insert(key) {
+            continue;
+        }
+
+        if let Some(p) = proc_match {
+            bindings.push(PortBinding {
+                proto: e.proto.clone(),
+                listen_addr: e.listen_addr.clone(),
+                port: e.port,
+                pid: Some(p.pid),
+                process_name: p.display_name.clone(),
+                category: p.category.clone(),
+                user: p.user.clone(),
+                cwd: p.cwd.clone(),
+                args: p.args.clone(),
+                systemd_unit: p.systemd_unit.clone(),
+                protected: p.protected,
+            });
+        } else {
+            bindings.push(PortBinding {
+                proto: e.proto.clone(),
+                listen_addr: e.listen_addr.clone(),
+                port: e.port,
+                pid: e.pid,
+                process_name: if e.prog_hint.is_empty() {
+                    "未知进程（权限受限）".into()
+                } else {
+                    e.prog_hint.clone()
+                },
+                category: "other".into(),
+                user: "-".into(),
+                cwd: String::new(),
+                args: String::new(),
+                systemd_unit: None,
+                protected: e.port == 22,
+            });
+        }
+    }
+
+    bindings.sort_by(|a, b| a.port.cmp(&b.port).then_with(|| a.proto.cmp(&b.proto)));
+    bindings
 }
 
 fn extract_port_from_addr(addr: &str) -> Option<u16> {
@@ -1521,6 +2060,8 @@ mod tests {
             server_type: "ssh".into(),
             panel_url: None,
             tls_insecure: false,
+            pinned: false,
+            sort_order: 0,
         }
     }
 
@@ -2094,5 +2635,130 @@ tcp6       0      0 :::443                  :::*                    LISTEN      
         assert!(script.contains("--state=loaded"));
         assert!(!script.contains("head -n 300"));
         assert!(script.contains("sort -rn"));
+    }
+
+    #[test]
+    fn parse_node_probe_extracts_real_metrics_and_rejects_invalid_output() {
+        let raw = r#"
+===YS_SYS===
+HOSTNAME=prod-app-01
+OS=Ubuntu 24.04.1 LTS
+UPTIME=123456.78
+LOAD=0.42 0.35 0.28
+CORES=8
+CPU1=cpu  1000 0 200 8800 0 0 0 0
+CPU2=cpu  1100 0 250 9650 0 0 0 0
+MEM_TOTAL=16384000
+MEM_AVAIL=8192000
+MEM_FALLBACK=4096000
+DISK=/dev/vda1 104857600 41943040 62914560 40% /
+"#;
+        let m = parse_node_probe(7, raw, "15:30:00".into(), 48).unwrap();
+        assert_eq!(m.server_id, 7);
+        assert!(m.online);
+        assert_eq!(m.hostname, "prod-app-01");
+        assert_eq!(m.os_name, "Ubuntu 24.04.1 LTS");
+        assert_eq!(m.cpu_cores, Some(8));
+        assert_eq!(m.cpu_percent, Some(15.0));
+        assert_eq!(m.mem_total_mb, Some(16000));
+        assert_eq!(m.mem_used_mb, Some(8000));
+        assert_eq!(m.mem_percent, Some(50.0));
+        assert_eq!(m.disk_percent, Some(40.0));
+        assert_eq!(m.disk_avail_gb, Some(60.0));
+        assert_eq!(m.load_1m, Some(0.42));
+        assert_eq!(m.uptime_secs, Some(123456));
+        assert!(m.error.is_none());
+
+        // 缺少探针标记必须报错，不得静默返回假默认值
+        assert!(parse_node_probe(7, "permission denied", "15:30:01".into(), 12).is_err());
+
+        // 部分字段缺失时返回 None，不伪造 1 核或 0%
+        let partial = "===YS_SYS===\nHOSTNAME=minimal-box\n";
+        let p = parse_node_probe(8, partial, "15:30:02".into(), 20).unwrap();
+        assert_eq!(p.hostname, "minimal-box");
+        assert_eq!(p.cpu_cores, None);
+        assert_eq!(p.cpu_percent, None);
+        assert_eq!(p.mem_percent, None);
+        assert_eq!(p.disk_percent, None);
+    }
+
+    #[test]
+    fn parse_probe_extracts_multi_disks_net_io_tcp_states_and_port_bindings() {
+        let raw = r#"
+===YS_SYS===
+HOSTNAME=ops-node-01
+OS=Debian GNU/Linux 12
+UPTIME=1000.00
+UP2=1000.50
+LOAD=0.50 0.40 0.30
+CORES=4
+MEM_TOTAL=8192000
+MEM_AVAIL=4096000
+SWAP_TOTAL=2048000
+SWAP_FREE=1536000
+NET1=1024000 512000
+NET2=1536000 614400
+TCP_STATES=42 18 3 7
+DISK=/dev/vda1 52428800 20971520 31457280 40% /
+===YS_DISKS===
+Filesystem     Type     1024-blocks      Used Available Capacity Mounted on
+tmpfs          tmpfs        4096000         0   4096000       0% /dev/shm
+/dev/vda1      ext4        52428800  20971520  31457280      40% /
+/dev/vdb1      xfs        209715200 178257920  31457280      85% /data
+overlay        overlay    209715200 178257920  31457280      85% /var/lib/docker/overlay2/abc/merged
+===YS_PORTS===
+LISTEN 0 128 0.0.0.0:8080 0.0.0.0:* users:(("java",pid=302,fd=12))
+LISTEN 0 128 [::]:8080 [::]:* users:(("java",pid=302,fd=12))
+===YS_PROCS===
+  302     1 deploy    2.5 10.0  820000  3600 java            java -jar /data/app/order.jar
+===YS_PROC_META===
+302	/data/app	order.service
+===YS_SYSTEMD===
+===YS_DOCKER===
+"#;
+        let parsed = parse_probe(raw);
+        assert_eq!(parsed.system.disks.len(), 2);
+        assert_eq!(parsed.system.disks[0].mount, "/");
+        assert_eq!(parsed.system.disks[1].mount, "/data");
+        assert_eq!(parsed.system.disks[1].percent, 85.0);
+        assert_eq!(parsed.system.swap_total_mb, 2000);
+        assert_eq!(parsed.system.swap_used_mb, 500);
+        assert_eq!(parsed.system.net_rx_kbps, Some(1000.0));
+        assert_eq!(parsed.system.net_tx_kbps, Some(200.0));
+        assert_eq!(parsed.system.tcp.established, 42);
+        assert_eq!(parsed.system.tcp.time_wait, 18);
+        assert_eq!(parsed.system.tcp.close_wait, 3);
+        assert_eq!(parsed.listening_ports.len(), 1);
+        assert_eq!(parsed.listening_ports[0].port, 8080);
+        assert_eq!(parsed.listening_ports[0].process_name, "order.jar");
+        assert_eq!(parsed.listening_ports[0].cwd, "/data/app");
+
+        // 校验磁盘扫描与备份清理动作的安全防护
+        assert!(build_action_script(
+            &ServerActionRequest::ScanLargeDirs {
+                path: "/data/../etc".into()
+            },
+            None,
+            None
+        )
+        .is_err());
+        assert!(build_action_script(
+            &ServerActionRequest::CleanDeployBackups {
+                remote_dir: "/".into(),
+                keep: 2
+            },
+            None,
+            None
+        )
+        .is_err());
+        assert!(build_action_script(
+            &ServerActionRequest::CleanDeployBackups {
+                remote_dir: "/data/app".into(),
+                keep: 2
+            },
+            None,
+            None
+        )
+        .is_ok());
     }
 }

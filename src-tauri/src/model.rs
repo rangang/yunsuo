@@ -26,6 +26,8 @@ pub struct Server {
     pub server_type: String,
     pub panel_url: Option<String>,
     pub tls_insecure: bool,
+    pub pinned: bool,
+    pub sort_order: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -297,6 +299,17 @@ pub struct HistoryRecord {
     pub remote_dir: Option<String>,
 }
 
+/// 部署历史分页查询结果（包含筛选条件下的全量统计，避免统计卡片仅反映当前页）
+#[derive(Debug, Clone, Serialize)]
+pub struct HistoryPage {
+    pub items: Vec<HistoryRecord>,
+    pub total: i64,
+    pub page: u32,
+    pub page_size: u32,
+    pub success_count: i64,
+    pub avg_duration_ms: i64,
+}
+
 /// 本地运行服务配置（支持 Maven 多模块快启、JAR 运行与自定义命令）
 #[derive(Debug, Clone, Serialize)]
 pub struct LocalService {
@@ -313,6 +326,7 @@ pub struct LocalService {
     pub env_vars: String,
     pub port: u16,
     pub jdwp_port: u16,
+    pub pinned: bool,
     pub sort_order: i64,
     pub created_at: String,
 }
@@ -433,6 +447,42 @@ pub struct RemoteServiceInput {
     pub sort_order: i64,
 }
 
+/// 单个真实磁盘分区挂载点容量信息
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct DiskMount {
+    pub filesystem: String,
+    pub mount: String,
+    pub total_gb: f64,
+    pub used_gb: f64,
+    pub avail_gb: f64,
+    pub percent: f64,
+}
+
+/// TCP 连接状态统计（直接源自 /proc/net/tcp 与 /proc/net/tcp6）
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct TcpSummary {
+    pub established: u32,
+    pub time_wait: u32,
+    pub close_wait: u32,
+    pub listen: u32,
+}
+
+/// 监听端口与占用进程映射条目（供端口占用速查器使用）
+#[derive(Debug, Clone, Serialize)]
+pub struct PortBinding {
+    pub proto: String,
+    pub listen_addr: String,
+    pub port: u16,
+    pub pid: Option<u32>,
+    pub process_name: String,
+    pub category: String,
+    pub user: String,
+    pub cwd: String,
+    pub args: String,
+    pub systemd_unit: Option<String>,
+    pub protected: bool,
+}
+
 /// 服务器系统资源概览
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SystemSummary {
@@ -445,10 +495,38 @@ pub struct SystemSummary {
     pub mem_total_mb: u64,
     pub mem_used_mb: u64,
     pub mem_percent: f64,
+    pub swap_total_mb: u64,
+    pub swap_used_mb: u64,
+    pub swap_percent: f64,
+    pub net_rx_kbps: Option<f64>,
+    pub net_tx_kbps: Option<f64>,
+    pub tcp: TcpSummary,
     pub disk_mount: String,
     pub disk_total_gb: f64,
     pub disk_used_gb: f64,
     pub disk_percent: f64,
+    pub disks: Vec<DiskMount>,
+}
+
+/// 侧边栏「服务器节点」轻量探测返回的真实遥测摘要
+#[derive(Debug, Clone, Serialize)]
+pub struct ServerNodeMetrics {
+    pub server_id: i64,
+    pub online: bool,
+    pub latency_ms: u64,
+    pub sampled_at: String,
+    pub hostname: String,
+    pub os_name: String,
+    pub cpu_cores: Option<u32>,
+    pub cpu_percent: Option<f64>,
+    pub mem_total_mb: Option<u64>,
+    pub mem_used_mb: Option<u64>,
+    pub mem_percent: Option<f64>,
+    pub disk_percent: Option<f64>,
+    pub disk_avail_gb: Option<f64>,
+    pub load_1m: Option<f64>,
+    pub uptime_secs: Option<u64>,
+    pub error: Option<String>,
 }
 
 /// 服务器上发现的单个运行进程（Nginx worker 折叠至 master）
@@ -545,6 +623,7 @@ pub struct ServerSnapshot {
     pub has_docker: bool,
     pub remote_services: Vec<RemoteServiceStatus>,
     pub linked_projects: Vec<LinkedProjectStatus>,
+    pub listening_ports: Vec<PortBinding>,
     pub total_listening_ports: usize,
     pub active_business_procs: usize,
 }
@@ -559,6 +638,8 @@ pub enum ServerActionRequest {
     RemoteServiceOp { service_id: i64, op: String },
     ProjectRestart { project_id: i64, env_name: String },
     Docker { container_id: String, op: String },
+    ScanLargeDirs { path: String },
+    CleanDeployBackups { remote_dir: String, keep: u32 },
 }
 
 /// 服务器运维动作执行结果
@@ -637,6 +718,21 @@ pub enum RemoteLogEvent {
     },
     State {
         stream_id: String,
+        status: String,
+        message: Option<String>,
+    },
+}
+
+/// 内置交互式 SSH 终端推送事件（通过 Tauri event `remote-term-event` 推送）
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RemoteTermEvent {
+    Output {
+        session_id: String,
+        data: String,
+    },
+    State {
+        session_id: String,
         status: String,
         message: Option<String>,
     },

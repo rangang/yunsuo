@@ -11,6 +11,8 @@ export interface Server {
   server_type: "ssh" | "bt";
   panel_url: string | null;
   tls_insecure: boolean;
+  pinned: boolean;
+  sort_order: number;
 }
 
 export interface ServerInput {
@@ -144,8 +146,11 @@ export type DeployEvent =
   | {
       type: "finished";
       project_id: number;
+      kind?: "deploy" | "rollback" | "package";
+      env_name?: string;
       ok: boolean;
       cancelled: boolean;
+      failed_step?: string | null;
       message: string;
       duration_ms: number;
       output_path?: string | null;
@@ -220,6 +225,15 @@ export interface HistoryRecord {
   remote_dir: string | null;
 }
 
+export interface HistoryPage {
+  items: HistoryRecord[];
+  total: number;
+  page: number;
+  page_size: number;
+  success_count: number;
+  avg_duration_ms: number;
+}
+
 export type LocalRunMode = "maven" | "jar" | "custom";
 
 export interface LocalService {
@@ -236,6 +250,7 @@ export interface LocalService {
   env_vars: string;
   port: number;
   jdwp_port: number;
+  pinned: boolean;
   sort_order: number;
   created_at: string;
 }
@@ -341,6 +356,36 @@ export interface RemoteServiceInput {
   sort_order: number;
 }
 
+export interface DiskMount {
+  filesystem: string;
+  mount: string;
+  total_gb: number;
+  used_gb: number;
+  avail_gb: number;
+  percent: number;
+}
+
+export interface TcpSummary {
+  established: number;
+  time_wait: number;
+  close_wait: number;
+  listen: number;
+}
+
+export interface PortBinding {
+  proto: string;
+  listen_addr: string;
+  port: number;
+  pid: number | null;
+  process_name: string;
+  category: ServiceCategory;
+  user: string;
+  cwd: string;
+  args: string;
+  systemd_unit: string | null;
+  protected: boolean;
+}
+
 export interface SystemSummary {
   hostname: string;
   os_name: string;
@@ -351,10 +396,36 @@ export interface SystemSummary {
   mem_total_mb: number;
   mem_used_mb: number;
   mem_percent: number;
+  swap_total_mb: number;
+  swap_used_mb: number;
+  swap_percent: number;
+  net_rx_kbps: number | null;
+  net_tx_kbps: number | null;
+  tcp: TcpSummary;
   disk_mount: string;
   disk_total_gb: number;
   disk_used_gb: number;
   disk_percent: number;
+  disks: DiskMount[];
+}
+
+export interface ServerNodeMetrics {
+  server_id: number;
+  online: boolean;
+  latency_ms: number;
+  sampled_at: string;
+  hostname: string;
+  os_name: string;
+  cpu_cores: number | null;
+  cpu_percent: number | null;
+  mem_total_mb: number | null;
+  mem_used_mb: number | null;
+  mem_percent: number | null;
+  disk_percent: number | null;
+  disk_avail_gb: number | null;
+  load_1m: number | null;
+  uptime_secs: number | null;
+  error: string | null;
 }
 
 export interface RemoteProcess {
@@ -439,6 +510,7 @@ export interface ServerSnapshot {
   has_docker: boolean;
   remote_services: RemoteServiceStatus[];
   linked_projects: LinkedProjectStatus[];
+  listening_ports: PortBinding[];
   total_listening_ports: number;
   active_business_procs: number;
 }
@@ -449,7 +521,9 @@ export type ServerActionRequest =
   | { kind: "process_signal"; pid: number; signal: "term" | "kill" }
   | { kind: "remote_service_op"; service_id: number; op: "start" | "stop" | "restart" }
   | { kind: "project_restart"; project_id: number; env_name: string }
-  | { kind: "docker"; container_id: string; op: "start" | "stop" | "restart" };
+  | { kind: "docker"; container_id: string; op: "start" | "stop" | "restart" }
+  | { kind: "scan_large_dirs"; path: string }
+  | { kind: "clean_deploy_backups"; remote_dir: string; keep: number };
 
 export interface ServerActionResult {
   ok: boolean;
@@ -500,6 +574,18 @@ export interface RemoteLogSnapshot {
 export type RemoteLogEvent =
   | { type: "batch"; stream_id: string; lines: RemoteLogLine[] }
   | { type: "state"; stream_id: string; status: "connected" | "ended" | "error" | string; message: string | null };
+
+/* ==================== 内置交互式 SSH 终端与宝塔控制台 ==================== */
+
+export interface BtTermExecResult {
+  exit_code: number;
+  output: string;
+  cwd: string;
+}
+
+export type RemoteTermEvent =
+  | { type: "output"; session_id: string; data: string }
+  | { type: "state"; session_id: string; status: "connected" | "ended" | "error" | string; message: string | null };
 
 function isSafeLogPath(path: string): boolean {
   if (!path.startsWith("/") || path.length < 2 || path.length > 1024) return false;

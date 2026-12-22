@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { defineAsyncComponent, onMounted, ref } from "vue";
+import { defineAsyncComponent, onMounted, onUnmounted, ref } from "vue";
+import { onNotificationAction } from "@/ipc";
 import { useAppStore } from "@/stores/app";
 import { useDeployStore } from "@/stores/deploy";
 import { useLocalRunStore } from "@/stores/localRun";
@@ -7,16 +8,14 @@ import { useUpdaterStore } from "@/stores/updater";
 import TitleBar from "@/components/TitleBar.vue";
 import ActivityRail from "@/components/ActivityRail.vue";
 import ContextSidebar from "@/components/ContextSidebar.vue";
-import StatusBar from "@/components/StatusBar.vue";
 import ProjectView from "@/views/ProjectView.vue";
 import ProjectModal from "@/components/ProjectModal.vue";
 import AppDialogs from "@/components/AppDialogs.vue";
 import UpdateModal from "@/components/UpdateModal.vue";
 
-// NOTE: 懒加载次级页面（特别是含 ECharts 的 ServerMonitorView），避免首屏加载巨型图表库占用 WebView 内存
+// NOTE: 懒加载次级页面，避免首屏加载非常用视图占用 WebView 内存
 const LocalRunView = defineAsyncComponent(() => import("@/views/LocalRunView.vue"));
 const ServerMonitorView = defineAsyncComponent(() => import("@/views/ServerMonitorView.vue"));
-const ServersView = defineAsyncComponent(() => import("@/views/ServersView.vue"));
 const HistoryView = defineAsyncComponent(() => import("@/views/HistoryView.vue"));
 const SettingsView = defineAsyncComponent(() => import("@/views/SettingsView.vue"));
 
@@ -35,11 +34,26 @@ async function onProjectCreated(created?: Project) {
   }
 }
 
-onMounted(() => {
+let unlistenNotifyAction: (() => void) | null = null;
+
+onMounted(async () => {
   store.refresh();
   deployStore.ensureInit();
   localRun.ensureInit();
   updater.init();
+  unlistenNotifyAction = await onNotificationAction((ev) => {
+    if (ev.action === "open_project" && typeof ev.project_id === "number") {
+      deployStore.markSeen(ev.project_id);
+      store.openProject(ev.project_id);
+    }
+  });
+});
+
+onUnmounted(() => {
+  if (unlistenNotifyAction) {
+    unlistenNotifyAction();
+    unlistenNotifyAction = null;
+  }
 });
 </script>
 
@@ -55,12 +69,10 @@ onMounted(() => {
         @add-project="showProjectModal = true"
       />
       <LocalRunView v-else-if="store.view.kind === 'local-run'" />
-      <ServerMonitorView v-else-if="store.view.kind === 'monitor'" />
-      <ServersView v-else-if="store.view.kind === 'servers'" />
+      <ServerMonitorView v-else-if="store.view.kind === 'monitor' || store.view.kind === 'servers'" />
       <HistoryView v-else-if="store.view.kind === 'history'" />
       <SettingsView v-else />
     </div>
-    <StatusBar />
   </div>
   <ProjectModal v-if="showProjectModal" :project="null" @close="showProjectModal = false" @saved="onProjectCreated" />
   <UpdateModal />

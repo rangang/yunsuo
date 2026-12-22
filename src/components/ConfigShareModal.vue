@@ -255,7 +255,7 @@ async function exportFile() {
               <div class="pc-top">
                 <span class="tag blue sm">{{ p.env_name === "default" ? "默认环境" : p.env_name }}</span>
                 <span class="pc-srv">{{ serverNameById(p.server_id) }}</span>
-                <span v-if="p.is_prod" class="tag red sm">PROD</span>
+                <span v-if="p.is_prod" class="tag red sm">生产</span>
               </div>
               <div class="pc-dir mono">{{ p.remote_dir }}</div>
             </div>

@@ -1,12 +1,14 @@
 //! IPC 封装：Tauri 环境走 invoke；纯浏览器（npm run dev 调试 UI）走内存 mock。
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  BtTermExecResult,
   DeployEvent,
   DeployOptions,
   DeployProfile,
   DetectResult,
   DiscoveredLogSource,
   FileDropEvent,
+  HistoryPage,
   HistoryRecord,
   LocalLogLine,
   LocalRunEvent,
@@ -24,11 +26,13 @@ import type {
   RemoteProcess,
   RemoteService,
   RemoteServiceInput,
+  RemoteTermEvent,
   ScannedMavenModule,
   Server,
   ServerActionRequest,
   ServerActionResult,
   ServerInput,
+  ServerNodeMetrics,
   ServerSnapshot,
   SuggestProfileRequest,
   SuggestedProfileResult,
@@ -45,6 +49,8 @@ type LocalRunListener = (e: LocalRunEvent) => void;
 const mockLocalListeners = new Set<LocalRunListener>();
 type RemoteLogListener = (e: RemoteLogEvent) => void;
 const mockRemoteLogListeners = new Set<RemoteLogListener>();
+type RemoteTermListener = (e: RemoteTermEvent) => void;
+const mockRemoteTermListeners = new Set<RemoteTermListener>();
 const mockRemoteLogTimers = new Map<
   string,
   { init: ReturnType<typeof setTimeout>; tick: ReturnType<typeof setInterval> }
@@ -58,7 +64,7 @@ const mockLocalServices: LocalService[] = [
     work_dir: "D:\\projects\\my-cloud", module_path: "app-gateway",
     run_mode: "maven", build_command: "mvn install -pl app-gateway -am -DskipTests",
     run_command: "", spring_profile: "dev", jvm_args: "-Xmx512m -Xms256m",
-    env_vars: "", port: 8080, jdwp_port: 5005, sort_order: 1,
+    env_vars: "", port: 8080, jdwp_port: 5005, pinned: false, sort_order: 1,
     created_at: "2026-12-08 09:00:00",
   },
   {
@@ -66,14 +72,14 @@ const mockLocalServices: LocalService[] = [
     work_dir: "D:\\projects\\my-cloud", module_path: "app-auth",
     run_mode: "maven", build_command: "mvn install -pl app-auth -am -DskipTests",
     run_command: "", spring_profile: "dev", jvm_args: "-Xmx512m",
-    env_vars: "", port: 9200, jdwp_port: 0, sort_order: 2,
+    env_vars: "", port: 9200, jdwp_port: 0, pinned: false, sort_order: 2,
     created_at: "2026-12-08 09:01:00",
   },
   {
     id: 3, name: "my-admin-web", group_name: "前端联调",
     work_dir: "D:\\projects\\my-admin-web", module_path: "",
     run_mode: "custom", build_command: "", run_command: "npm run dev",
-    spring_profile: "", jvm_args: "", env_vars: "", port: 5173, jdwp_port: 0, sort_order: 1,
+    spring_profile: "", jvm_args: "", env_vars: "", port: 5173, jdwp_port: 0, pinned: false, sort_order: 1,
     created_at: "2026-12-08 09:02:00",
   },
 ];
@@ -107,18 +113,21 @@ const mockServers: Server[] = [
     auth_type: "key", key_path: "C:\\Users\\me\\.ssh\\id_ed25519",
     has_credential: true, created_at: "2026-11-18 10:00:00",
     server_type: "ssh", panel_url: null, tls_insecure: false,
+    pinned: false, sort_order: 0,
   },
   {
     id: 2, name: "测试服务器", host: "192.168.1.100", port: 22, username: "deploy",
     auth_type: "password", key_path: null,
     has_credential: true, created_at: "2026-11-18 10:05:00",
     server_type: "ssh", panel_url: null, tls_insecure: false,
+    pinned: false, sort_order: 1,
   },
   {
     id: 3, name: "宝塔面板（生产）", host: "47.98.12.34", port: 0, username: "",
     auth_type: "apikey", key_path: null,
     has_credential: true, created_at: "2026-11-18 10:08:00",
     server_type: "bt", panel_url: "https://47.98.12.34:8888", tls_insecure: true,
+    pinned: false, sort_order: 2,
   },
 ];
 const mockProjects: Project[] = [
@@ -149,7 +158,9 @@ const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const mockApi = {
   async list_servers(): Promise<Server[]> {
     await delay(80);
-    return [...mockServers];
+    return [...mockServers]
+      .sort((a, b) => Number(b.pinned) - Number(a.pinned) || a.sort_order - b.sort_order || a.id - b.id)
+      .map((s) => ({ ...s }));
   },
   async save_server({ input }: { input: ServerInput }): Promise<Server> {
     await delay(80);
@@ -160,6 +171,9 @@ const mockApi = {
       });
       return { ...s };
     }
+    const maxOrder = mockServers
+      .filter((x) => !x.pinned)
+      .reduce((acc, x) => Math.max(acc, x.sort_order), 0);
     const s: Server = {
       ...input,
       id: ++mockSeq,
@@ -168,6 +182,8 @@ const mockApi = {
       tls_insecure: input.tls_insecure ?? false,
       has_credential: !!input.secret,
       created_at: new Date().toISOString().slice(0, 19).replace("T", " "),
+      pinned: false,
+      sort_order: maxOrder + 1,
     };
     mockServers.push(s);
     return { ...s };
@@ -175,6 +191,21 @@ const mockApi = {
   async delete_server({ id }: { id: number }): Promise<void> {
     const i = mockServers.findIndex((x) => x.id === id);
     if (i >= 0) mockServers.splice(i, 1);
+  },
+  async toggle_server_pin({ id, pinned }: { id: number; pinned: boolean }): Promise<Server> {
+    const s = mockServers.find((x) => x.id === id);
+    if (!s) throw new Error(`服务器不存在 (id=${id})`);
+    const peers = mockServers.filter((x) => x.pinned === pinned && x.id !== id);
+    const minOrder = peers.length > 0 ? Math.min(...peers.map((x) => x.sort_order)) : 1;
+    s.pinned = pinned;
+    s.sort_order = peers.length > 0 ? minOrder - 1 : 0;
+    return { ...s };
+  },
+  async reorder_servers({ orderedIds }: { orderedIds: number[] }): Promise<void> {
+    orderedIds.forEach((id, idx) => {
+      const s = mockServers.find((x) => x.id === id);
+      if (s) s.sort_order = idx;
+    });
   },
   async test_server(): Promise<TestResult> {
     await delay(600);
@@ -497,10 +528,12 @@ const mockApi = {
       },
     ];
   },
-  async get_setting({ key }: { key: string }): Promise<string> {
-    return key === "maven_path" ? "" : "1";
+  async get_setting({ key, default: def }: { key: string; default?: string }): Promise<string> {
+    if (key === "maven_path") return "";
+    return def ?? "1";
   },
   async set_setting(): Promise<void> {},
+  async send_test_notification(): Promise<void> {},
   async save_text_file(): Promise<void> {},
   async read_text_file(): Promise<string> {
     throw new Error("浏览器调试模式请通过文件选择器读取");
@@ -510,30 +543,94 @@ const mockApi = {
   async cleanup_old_logs(): Promise<number> {
     return 0;
   },
-  async list_history(): Promise<HistoryRecord[]> {
-    return [
+  async list_history({ projectId }: { projectId?: number | null } = {}): Promise<HistoryRecord[]> {
+    const all: HistoryRecord[] = [
       {
-        id: 3, project_id: 1, server_id: 1, env_name: "生产", kind: "deploy", status: "success",
-        started_at: "2026-11-18 14:33:01", duration_ms: 133000, failed_step: null,
-        message: "部署成功（mock）", log_file: "deploy_mock.log", backup_ref: "20261118_143201",
+        id: 28, project_id: 1, server_id: 1, env_name: "生产", kind: "deploy", status: "success",
+        started_at: "2026-12-22 14:33:01", duration_ms: 133000, failed_step: null,
+        message: "部署成功（mock）", log_file: "deploy_mock.log", backup_ref: "20261222_143201",
         remote_dir: "/var/www/myapp",
       },
       {
-        id: 2, project_id: 2, server_id: 1, env_name: "default", kind: "deploy", status: "failed",
-        started_at: "2026-11-18 11:20:12", duration_ms: 101000, failed_step: "deploy",
-        message: "远程部署失败（退出码 1）", log_file: "deploy_mock2.log", backup_ref: "20261118_111712",
+        id: 27, project_id: 2, server_id: 1, env_name: "default", kind: "deploy", status: "failed",
+        started_at: "2026-12-22 11:20:12", duration_ms: 101000, failed_step: "deploy",
+        message: "远程部署失败（退出码 1）", log_file: "deploy_mock2.log", backup_ref: "20261222_111712",
         remote_dir: "/opt/order-service",
       },
       {
-        id: 1, project_id: 1, server_id: 1, env_name: "生产", kind: "rollback", status: "success",
-        started_at: "2026-11-17 18:05:44", duration_ms: 12000, failed_step: null,
+        id: 26, project_id: 1, server_id: 1, env_name: "生产", kind: "rollback", status: "success",
+        started_at: "2026-12-21 18:05:44", duration_ms: 12000, failed_step: null,
         message: "已回滚到最新备份（mock）", log_file: null, backup_ref: null,
         remote_dir: "/var/www/myapp",
       },
     ];
+    // 补充更多 mock 历史记录，方便在纯浏览器调试模式下验证分页切换
+    for (let id = 25; id >= 1; id--) {
+      const pid = (id % 3) + 1;
+      const isPkg = pid === 3 && id % 4 === 0;
+      const status: HistoryRecord["status"] =
+        id % 7 === 0 ? "failed" : id % 11 === 0 ? "cancelled" : "success";
+      const day = String(Math.max(1, 20 - Math.floor((25 - id) / 2))).padStart(2, "0");
+      const hour = String(9 + (id % 12)).padStart(2, "0");
+      const min = String((id * 7) % 60).padStart(2, "0");
+      all.push({
+        id,
+        project_id: pid,
+        server_id: isPkg ? 0 : pid === 2 ? 2 : 1,
+        env_name: isPkg ? "local" : pid === 1 ? "生产" : "default",
+        kind: isPkg ? "package" : id % 9 === 0 ? "rollback" : "deploy",
+        status,
+        started_at: `2026-12-${day} ${hour}:${min}:15`,
+        duration_ms: 18000 + (id % 9) * 14500,
+        failed_step: status === "failed" ? "deploy" : null,
+        message: status === "failed" ? "远程重启超时（mock）" : "操作完成（mock）",
+        log_file: `deploy_mock_${id}.log`,
+        backup_ref: status === "success" && !isPkg ? `202612${day}_${hour}${min}15` : null,
+        remote_dir: isPkg ? "D:\\exports\\gateway-pkg.jar" : pid === 1 ? "/var/www/myapp" : "/opt/order-service",
+      });
+    }
+    return projectId != null ? all.filter((r) => r.project_id === projectId) : all;
+  },
+  async list_history_page({
+    projectId,
+    page = 1,
+    pageSize = 20,
+  }: {
+    projectId?: number | null;
+    page?: number;
+    pageSize?: number;
+  }): Promise<HistoryPage> {
+    await delay(60);
+    const all = await mockApi.list_history({ projectId });
+    const safeSize = Math.min(100, Math.max(1, Math.floor(pageSize)));
+    const total = all.length;
+    const totalPages = Math.max(1, Math.ceil(total / safeSize));
+    const effectivePage = Math.min(Math.max(1, Math.floor(page)), totalPages);
+    const start = (effectivePage - 1) * safeSize;
+    const successCount = all.filter((r) => r.status === "success").length;
+    const avgDurationMs = total
+      ? Math.round(all.reduce((acc, r) => acc + r.duration_ms, 0) / total)
+      : 0;
+    return {
+      items: all.slice(start, start + safeSize),
+      total,
+      page: effectivePage,
+      page_size: safeSize,
+      success_count: successCount,
+      avg_duration_ms: avgDurationMs,
+    };
+  },
+  async list_project_deploy_statuses(): Promise<Record<number, string>> {
+    const records = await mockApi.list_history();
+    const map: Record<number, string> = {};
+    for (const r of records) {
+      if (r.kind === "package") continue;
+      if (!(r.project_id in map)) map[r.project_id] = r.status;
+    }
+    return map;
   },
   async get_history_log(): Promise<string> {
-    return "[14:32:01] ▶ 步骤 1/7 · 本地构建 npm run build\n[14:32:39] ✓ built in 38.2s\n[14:33:38] DEPLOY_OK — 部署成功（mock 日志）";
+    return "[2026-04-12 14:32:01] ▶ 步骤 1/7 · 本地构建 npm run build\n[2026-04-12 14:32:39] ✓ built in 38.2s\n[2026-04-12 14:33:38] DEPLOY_OK — 部署成功（mock 日志）";
   },
   async rollback({ projectId: project_id }: { projectId: number }): Promise<void> {
     const emit = (e: DeployEvent) => mockListeners.forEach((cb) => cb(e));
@@ -643,7 +740,15 @@ const mockApi = {
   async cancel_deploy(): Promise<void> {},
   async list_local_services(): Promise<LocalService[]> {
     await delay(60);
-    return [...mockLocalServices];
+    return [...mockLocalServices]
+      .sort(
+        (a, b) =>
+          Number(b.pinned) - Number(a.pinned) ||
+          a.group_name.localeCompare(b.group_name) ||
+          a.sort_order - b.sort_order ||
+          a.id - b.id,
+      )
+      .map((s) => ({ ...s }));
   },
   async save_local_service({ input }: { input: LocalServiceInput }): Promise<LocalService> {
     await delay(60);
@@ -652,9 +757,14 @@ const mockApi = {
       Object.assign(s, input);
       return { ...s };
     }
+    const maxOrder = mockLocalServices
+      .filter((x) => !x.pinned && x.group_name === input.group_name)
+      .reduce((acc, x) => Math.max(acc, x.sort_order), 0);
     const s: LocalService = {
       ...input,
       id: ++mockLocalSeq,
+      pinned: false,
+      sort_order: input.sort_order > 0 ? input.sort_order : maxOrder + 1,
       created_at: new Date().toISOString().slice(0, 19).replace("T", " "),
     };
     mockLocalServices.push(s);
@@ -672,6 +782,23 @@ const mockApi = {
     if (idx >= 0) mockLocalServices.splice(idx, 1);
     mockLocalStates.delete(id);
     mockLocalLogs.delete(id);
+  },
+  async toggle_local_service_pin({ id, pinned }: { id: number; pinned: boolean }): Promise<LocalService> {
+    const s = mockLocalServices.find((x) => x.id === id);
+    if (!s) throw new Error(`本地服务不存在 (id=${id})`);
+    const peers = mockLocalServices.filter((x) =>
+      pinned ? x.pinned && x.id !== id : !x.pinned && x.group_name === s.group_name && x.id !== id,
+    );
+    const minOrder = peers.length > 0 ? Math.min(...peers.map((x) => x.sort_order)) : 1;
+    s.pinned = pinned;
+    s.sort_order = peers.length > 0 ? minOrder - 1 : 0;
+    return { ...s };
+  },
+  async reorder_local_services({ orderedIds }: { orderedIds: number[] }): Promise<void> {
+    orderedIds.forEach((id, idx) => {
+      const s = mockLocalServices.find((x) => x.id === id);
+      if (s) s.sort_order = idx;
+    });
   },
   async scan_maven_modules(): Promise<ScannedMavenModule[]> {
     await delay(250);
@@ -789,6 +916,27 @@ const mockApi = {
     const idx = mockRemoteServices.findIndex((x) => x.id === id);
     if (idx >= 0) mockRemoteServices.splice(idx, 1);
   },
+  async probe_server_node({ serverId }: { serverId: number }): Promise<ServerNodeMetrics> {
+    await delay(140);
+    return {
+      server_id: serverId,
+      online: false,
+      latency_ms: 0,
+      sampled_at: new Date().toTimeString().slice(0, 8),
+      hostname: "",
+      os_name: "",
+      cpu_cores: null,
+      cpu_percent: null,
+      mem_total_mb: null,
+      mem_used_mb: null,
+      mem_percent: null,
+      disk_percent: null,
+      disk_avail_gb: null,
+      load_1m: null,
+      uptime_secs: null,
+      error: "当前为纯浏览器调试模式，无法直连真实服务器，请在云梭桌面端运行",
+    };
+  },
   async get_server_snapshot({ serverId }: { serverId: number }): Promise<ServerSnapshot> {
     await delay(180);
     const server = mockServers.find((s) => s.id === serverId) ?? mockServers[0];
@@ -882,10 +1030,19 @@ const mockApi = {
         mem_total_mb: 8192,
         mem_used_mb: 4410,
         mem_percent: 53.8,
+        swap_total_mb: 2048,
+        swap_used_mb: 128,
+        swap_percent: 6.3,
+        net_rx_kbps: 142.5,
+        net_tx_kbps: 68.2,
+        tcp: { established: 28, time_wait: 12, close_wait: 0, listen: 9 },
         disk_mount: "/",
         disk_total_gb: 100.0,
         disk_used_gb: 42.5,
         disk_percent: 42.5,
+        disks: [
+          { filesystem: "/dev/vda1", mount: "/", total_gb: 100.0, used_gb: 42.5, avail_gb: 57.5, percent: 42.5 },
+        ],
       },
       processes,
       systemd_services: [
@@ -917,6 +1074,21 @@ const mockApi = {
         },
       ],
       total_listening_ports: 9,
+      listening_ports: processes.flatMap((p) =>
+        p.ports.map((port) => ({
+          proto: "tcp",
+          listen_addr: `0.0.0.0:${port}`,
+          port,
+          pid: p.pid,
+          process_name: p.display_name,
+          category: p.category,
+          user: p.user,
+          cwd: p.cwd,
+          args: p.args,
+          systemd_unit: p.systemd_unit,
+          protected: p.protected,
+        }))
+      ),
       active_business_procs: processes.filter((p) => !p.is_system).length,
     };
   },
@@ -1035,6 +1207,15 @@ const mockApi = {
     }
     mockRemoteLogListeners.forEach((cb) => cb({ type: "state", stream_id: streamId, status: "ended", message: null }));
   },
+  async start_remote_term(): Promise<string> {
+    throw new Error("纯浏览器调试模式无法建立真实 SSH PTY 会话，请在云梭桌面端运行");
+  },
+  async write_remote_term(): Promise<void> {},
+  async resize_remote_term(): Promise<void> {},
+  async stop_remote_term(): Promise<void> {},
+  async exec_bt_term_command({ cwd }: { cwd: string; command: string }): Promise<BtTermExecResult> {
+    return { exit_code: 1, output: "纯浏览器调试模式无法执行远端命令，请在桌面端使用", cwd };
+  },
 };
 
 /* ---------- 统一出口 ---------- */
@@ -1048,6 +1229,10 @@ export const api = {
   listServers: () => call<Server[]>("list_servers"),
   saveServer: (input: ServerInput) => call<Server>("save_server", { input }),
   deleteServer: (id: number) => call<void>("delete_server", { id }),
+  toggleServerPin: (id: number, pinned: boolean) =>
+    call<Server>("toggle_server_pin", { id, pinned }),
+  reorderServers: (orderedIds: number[]) =>
+    call<void>("reorder_servers", { orderedIds }),
   testServer: (id: number) => call<TestResult>("test_server", { id }),
   testServerDraft: (input: ServerInput) => call<TestResult>("test_server_draft", { input }),
   listProjects: () => call<Project[]>("list_projects"),
@@ -1072,6 +1257,8 @@ export const api = {
     call<DeployProfile[]>("list_profiles_by_project", { projectId }),
   getSetting: (key: string, defaultVal = "1") => call<string>("get_setting", { key, default: defaultVal }),
   setSetting: (key: string, value: string) => call<void>("set_setting", { key, value }),
+  sendTestNotification: (kind: "success" | "error" = "success") =>
+    call<void>("send_test_notification", { kind }),
   saveTextFile: (path: string, content: string) => call<void>("save_text_file", { path, content }),
   readTextFile: (path: string) => call<string>("read_text_file", { path }),
   openLogDir: () => call<void>("open_log_dir"),
@@ -1091,6 +1278,10 @@ export const api = {
     call<void>("rollback", { projectId, serverId, envName, backupTs: backupTs ?? null }),
   listHistory: (projectId?: number | null) =>
     call<HistoryRecord[]>("list_history", { projectId: projectId ?? null }),
+  listHistoryPage: (projectId: number | null, page: number, pageSize: number) =>
+    call<HistoryPage>("list_history_page", { projectId: projectId ?? null, page, pageSize }),
+  listProjectDeployStatuses: () =>
+    call<Record<number, string>>("list_project_deploy_statuses"),
   getHistoryLog: (id: number) => call<string>("get_history_log", { id }),
   listLocalServices: () => call<LocalService[]>("list_local_services"),
   saveLocalService: (input: LocalServiceInput) =>
@@ -1098,6 +1289,10 @@ export const api = {
   batchSaveLocalServices: (inputs: LocalServiceInput[]) =>
     call<LocalService[]>("batch_save_local_services", { inputs }),
   deleteLocalService: (id: number) => call<void>("delete_local_service", { id }),
+  toggleLocalServicePin: (id: number, pinned: boolean) =>
+    call<LocalService>("toggle_local_service_pin", { id, pinned }),
+  reorderLocalServices: (orderedIds: number[]) =>
+    call<void>("reorder_local_services", { orderedIds }),
   scanMavenModules: (rootDir: string) =>
     call<ScannedMavenModule[]>("scan_maven_modules", { rootDir }),
   listLocalStates: () => call<LocalServiceState[]>("list_local_states"),
@@ -1116,6 +1311,8 @@ export const api = {
   saveRemoteService: (input: RemoteServiceInput) =>
     call<RemoteService>("save_remote_service", { input }),
   deleteRemoteService: (id: number) => call<void>("delete_remote_service", { id }),
+  probeServerNode: (serverId: number) =>
+    call<ServerNodeMetrics>("probe_server_node", { serverId }),
   getServerSnapshot: (serverId: number) =>
     call<ServerSnapshot>("get_server_snapshot", { serverId }),
   executeServerAction: (serverId: number, action: ServerActionRequest) =>
@@ -1138,6 +1335,26 @@ export const api = {
     call<string>("start_remote_log_stream", { serverId, source, tailLines }),
   stopRemoteLogStream: (streamId: string) =>
     call<void>("stop_remote_log_stream", { streamId }),
+  startRemoteTerm: (
+    serverId: number,
+    cols: number,
+    rows: number,
+    initialDir?: string | null
+  ) =>
+    call<string>("start_remote_term", {
+      serverId,
+      cols,
+      rows,
+      initialDir: initialDir ?? null,
+    }),
+  writeRemoteTerm: (sessionId: string, data: string) =>
+    call<void>("write_remote_term", { sessionId, data }),
+  resizeRemoteTerm: (sessionId: string, cols: number, rows: number) =>
+    call<void>("resize_remote_term", { sessionId, cols, rows }),
+  stopRemoteTerm: (sessionId: string) =>
+    call<void>("stop_remote_term", { sessionId }),
+  execBtTermCommand: (serverId: number, cwd: string, command: string) =>
+    call<BtTermExecResult>("exec_bt_term_command", { serverId, cwd, command }),
 };
 
 /** 开机自启动（Tauri 插件 / 浏览器 mock） */
@@ -1263,6 +1480,31 @@ export async function onRemoteLogEvent(cb: RemoteLogListener): Promise<() => voi
   return () => {
     mockRemoteLogListeners.delete(cb);
   };
+}
+
+/** 订阅内置交互式 SSH 终端事件 */
+export async function onRemoteTermEvent(cb: RemoteTermListener): Promise<() => void> {
+  if (isTauri) {
+    const { listen } = await import("@tauri-apps/api/event");
+    return listen<RemoteTermEvent>("remote-term-event", (e) => cb(e.payload));
+  }
+  mockRemoteTermListeners.add(cb);
+  return () => {
+    mockRemoteTermListeners.delete(cb);
+  };
+}
+
+/** 订阅系统桌面通知点击/按钮回调事件 */
+export async function onNotificationAction(
+  cb: (ev: { action: string; project_id?: number | null }) => void
+): Promise<() => void> {
+  if (!isTauri) {
+    return () => {};
+  }
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<{ action: string; project_id?: number | null }>("notification-action", (e) =>
+    cb(e.payload)
+  );
 }
 
 /** 选择本地目录（Tauri 用系统对话框，浏览器降级为 prompt） */

@@ -1,10 +1,14 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import { ArrowRight, Download, RefreshCw, Sparkles } from "lucide-vue-next";
+import { AlertTriangle, ArrowRight, CheckCircle2, Download, RefreshCw, RotateCw, Sparkles } from "lucide-vue-next";
 import UiDialog from "@/components/ui/UiDialog.vue";
 import ReleaseNotesView from "@/components/ReleaseNotesView.vue";
+import { useAppStore } from "@/stores/app";
+import { useDeployStore } from "@/stores/deploy";
 import { formatBytes, useUpdaterStore } from "@/stores/updater";
 
+const store = useAppStore();
+const deployStore = useDeployStore();
 const updater = useUpdaterStore();
 
 const formattedDate = computed(() => {
@@ -15,9 +19,34 @@ const formattedDate = computed(() => {
   return d.toLocaleDateString("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit" });
 });
 
-const canClose = computed(
-  () => updater.status !== "downloading" && updater.status !== "installing"
+/** 当前是否有正在进行的部署任务，重启前温和提醒避免中断发版 */
+const hasRunningDeploy = computed(() =>
+  store.projects.some((p) => deployStore.getState(p.id).running)
 );
+
+// 仅在正在覆盖安装阶段禁止关闭弹窗；下载阶段允许关闭并在后台继续静默下载
+const canClose = computed(() => updater.status !== "installing");
+
+const modalTitle = computed(() => {
+  if (updater.status === "ready") return "更新已就绪，重启即可完成";
+  if (updater.status === "downloading") return "正在后台下载新版本";
+  if (updater.status === "installing") return "正在安装更新";
+  return "发现新版本";
+});
+
+const secondaryButtonText = computed(() => {
+  if (updater.status === "downloading") return "后台下载";
+  if (updater.status === "ready") return "稍后重启";
+  return "稍后提醒";
+});
+
+const primaryButtonText = computed(() => {
+  if (updater.status === "downloading") return "下载中…";
+  if (updater.status === "installing") return "安装并重启中…";
+  if (updater.status === "ready") return "立即重启更新";
+  if (updater.status === "error") return "重试更新";
+  return "立即下载并更新";
+});
 </script>
 
 <template>
@@ -30,11 +59,12 @@ const canClose = computed(
   >
     <template #header>
       <div class="upd-head">
-        <span class="upd-icon">
-          <Sparkles :size="16" :stroke-width="2" />
+        <span class="upd-icon" :class="{ ready: updater.status === 'ready' }">
+          <CheckCircle2 v-if="updater.status === 'ready'" :size="16" :stroke-width="2" />
+          <Sparkles v-else :size="16" :stroke-width="2" />
         </span>
         <div>
-          <div class="upd-title">发现新版本</div>
+          <div class="upd-title">{{ modalTitle }}</div>
           <div class="upd-ver mono">
             <span>v{{ updater.updateInfo.currentVersion }}</span>
             <ArrowRight :size="12" />
@@ -51,10 +81,20 @@ const canClose = computed(
         <ReleaseNotesView :content="updater.updateInfo.body" />
       </div>
 
+      <div v-if="updater.status === 'ready'" class="upd-ready-banner">
+        <CheckCircle2 :size="15" :stroke-width="2" />
+        <span>更新包已在后台静默下载完成，点击「立即重启更新」即可完成升级。</span>
+      </div>
+
+      <div v-if="hasRunningDeploy && (updater.status === 'ready' || updater.status === 'available')" class="upd-warn-banner">
+        <AlertTriangle :size="14" :stroke-width="2" />
+        <span>当前有部署任务正在执行，建议等待部署完成后再重启更新。</span>
+      </div>
+
       <div v-if="updater.status === 'downloading' || updater.status === 'installing'" class="upd-progress-box">
         <div class="upd-progress-head">
           <span>
-            {{ updater.status === "installing" ? "正在安装并准备重启…" : "正在下载更新包…" }}
+            {{ updater.status === "installing" ? "正在安装并准备重启…" : "正在后台静默下载更新包…" }}
           </span>
           <span class="mono">
             <template v-if="updater.totalBytes > 0">
@@ -85,26 +125,17 @@ const canClose = computed(
         :disabled="!canClose"
         @click="updater.closeModal()"
       >
-        稍后提醒
+        {{ secondaryButtonText }}
       </button>
       <button
         class="btn primary"
         :disabled="updater.isBusy"
-        @click="updater.downloadAndInstall()"
+        @click="updater.installAndRestart()"
       >
         <RefreshCw v-if="updater.isBusy" :size="14" class="upd-spin" />
+        <RotateCw v-else-if="updater.status === 'ready'" :size="14" />
         <Download v-else :size="14" />
-        <span>
-          {{
-            updater.status === "downloading"
-              ? "下载中…"
-              : updater.status === "installing"
-                ? "安装中…"
-                : updater.status === "error"
-                  ? "重试更新"
-                  : "立即更新并重启"
-          }}
-        </span>
+        <span>{{ primaryButtonText }}</span>
       </button>
     </template>
   </UiDialog>
@@ -127,6 +158,11 @@ const canClose = computed(
   align-items: center;
   justify-content: center;
   flex: none;
+}
+.upd-icon.ready {
+  background: var(--green-dim);
+  color: var(--green);
+  border-color: rgba(16, 185, 129, 0.34);
 }
 .upd-title {
   font-size: 15px;
@@ -165,6 +201,30 @@ const canClose = computed(
   border-radius: 10px;
   background: var(--elev);
   border: 1px solid var(--border);
+}
+.upd-ready-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: var(--green-dim);
+  border: 1px solid rgba(16, 185, 129, 0.26);
+  color: var(--green);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.upd-warn-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: var(--yellow-dim);
+  border: 1px solid rgba(245, 158, 11, 0.28);
+  color: var(--yellow);
+  font-size: 12px;
+  line-height: 1.5;
 }
 .upd-progress-box {
   display: flex;

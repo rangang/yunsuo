@@ -2981,6 +2981,7 @@ mod tests {
             env_vars: String::new(),
             port: 9200,
             jdwp_port: 0,
+            pinned: false,
             sort_order: 1,
             created_at: String::new(),
         };

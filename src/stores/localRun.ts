@@ -185,6 +185,36 @@ export const useLocalRunStore = defineStore("localRun", () => {
     await api.clearLocalLogs(id);
   }
 
+  /** 切换本地运行服务置顶状态并同步列表顺序 */
+  async function toggleServicePin(id: number) {
+    const target = services.value.find((s) => s.id === id);
+    if (!target) return;
+    await api.toggleLocalServicePin(id, !target.pinned);
+    services.value = await api.listLocalServices();
+  }
+
+  /** 拖拽排序后立即乐观更新列表顺序，并持久化到 SQLite（同时生效于批量按序启动） */
+  async function reorderServices(orderedIds: number[]) {
+    const byId = new Map(services.value.map((s) => [s.id, s]));
+    const next: LocalService[] = [];
+    orderedIds.forEach((id, idx) => {
+      const item = byId.get(id);
+      if (item) {
+        next.push({ ...item, sort_order: idx });
+        byId.delete(id);
+      }
+    });
+    for (const rest of byId.values()) {
+      next.push(rest);
+    }
+    services.value = next;
+    try {
+      await api.reorderLocalServices(orderedIds);
+    } catch {
+      services.value = await api.listLocalServices();
+    }
+  }
+
   return {
     services,
     states,
@@ -209,5 +239,7 @@ export const useLocalRunStore = defineStore("localRun", () => {
     stopBatch,
     stopAll,
     clearLogs,
+    toggleServicePin,
+    reorderServices,
   };
 });

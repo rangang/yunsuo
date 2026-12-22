@@ -1,14 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
-import { Copy, FolderOpen, MoreHorizontal, Package, Pencil, Play, Plus, RotateCcw, ScrollText, Server as ServerIcon, Settings2, Share2, Sparkles, Square, Trash2, Upload } from "lucide-vue-next";
-import {
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuPortal,
-  DropdownMenuRoot,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "reka-ui";
+import { FolderOpen, Package, Play, Plus, RotateCcw, Server as ServerIcon, Settings2, Sparkles, Square, Upload } from "lucide-vue-next";
 import { useAppStore } from "@/stores/app";
 import { useDeployStore, type StepState } from "@/stores/deploy";
 import { useDialogs } from "@/stores/dialogs";
@@ -21,12 +13,10 @@ import {
   type PackageInspectResult,
   type Project,
 } from "@/ipc/types";
-import ProjectModal from "@/components/ProjectModal.vue";
 import ProfileModal from "@/components/ProfileModal.vue";
 import ConfirmDeployModal from "@/components/ConfirmDeployModal.vue";
 import PackageExportModal from "@/components/PackageExportModal.vue";
 import RemoteLogDrawer from "@/components/RemoteLogDrawer.vue";
-import ConfigShareModal from "@/components/ConfigShareModal.vue";
 import ConfigImportModal from "@/components/ConfigImportModal.vue";
 import BorderBeam from "@/components/ui/BorderBeam.vue";
 import UiSelect, { type SelectOption } from "@/components/ui/UiSelect.vue";
@@ -42,13 +32,10 @@ const project = computed(() =>
 );
 const isPkg = computed(() => (project.value ? isPackageProject(project.value) : false));
 
-const editing = ref(false);
-const cloning = ref(false);
 const showProfile = ref(false);
 const showConfirm = ref(false);
 const showPackageModal = ref(false);
 const showRemoteLog = ref(false);
-const showShare = ref(false);
 const showImport = ref(false);
 
 /* ---------- 成品包 / 跳过构建状态（随组件按项目 ID 隔离挂载，绝不跨项目串联） ---------- */
@@ -273,12 +260,16 @@ const termRef = ref<HTMLElement | null>(null);
 
 function scrollTermToBottom() {
   nextTick(() => {
-    if (termRef.value) termRef.value.scrollTop = termRef.value.scrollHeight;
+    requestAnimationFrame(() => {
+      if (termRef.value) {
+        termRef.value.scrollTop = termRef.value.scrollHeight;
+      }
+    });
   });
 }
 
 watch(
-  () => deployState.value.logVersion,
+  [() => deployState.value.logVersion, () => result.value],
   () => scrollTermToBottom(),
   { flush: "post" }
 );
@@ -320,6 +311,14 @@ const uiSteps = computed(() => {
     { label: "健康检查", ...mergeSteps("verify") },
   ];
 });
+
+// NOTE: 回滚进入远端恢复与重启阶段后不可中断，避免线上文件处于半覆盖状态
+const isRollbackRemoteExecuting = computed(
+  () =>
+    running.value &&
+    mode.value === "rollback" &&
+    engineSteps.value.rollback?.status === "running"
+);
 
 // NOTE: 仅在同目标服务器/环境下、且本次失败部署已在远程生成备份时显示「立即回滚」，防止本地构建失败或切换服务器后误回滚线上版本
 const canRollbackAfterFailure = computed(() => {
@@ -444,39 +443,8 @@ async function rollbackLatest(backupTs: string | null = null) {
 }
 
 async function cancel() {
-  if (!project.value) return;
+  if (!project.value || isRollbackRemoteExecuting.value) return;
   try { await api.cancelDeploy(); } catch (e) { deployStore.pushLog(project.value.id, String(e), "error"); }
-}
-
-async function remove() {
-  if (!project.value) return;
-  const ok = await dialogs.confirm(`确定删除项目「${project.value.name}」？\n相关部署配置将一并删除（不影响服务器上的文件）。`, {
-    title: "删除项目",
-    danger: true,
-  });
-  if (!ok) return;
-  const id = project.value.id;
-  await api.deleteProject(id);
-  deployStore.clearState(id);
-  store.removeProjectTarget(id);
-  await store.refresh();
-}
-
-async function onProjectEdited() {
-  packageOverride.value = null;
-  skipBuild.value = false;
-  await store.refresh();
-  await initTarget();
-}
-
-async function onProjectCloned(created?: Project) {
-  if (created && serverId.value) {
-    store.setProjectTarget(created.id, serverId.value, env.value);
-  }
-  await store.refresh();
-  if (created) {
-    store.openProject(created.id);
-  }
 }
 
 async function onProjectImported(created: Project, importedServerId: number | null, envName: string) {
@@ -487,23 +455,50 @@ async function onProjectImported(created: Project, importedServerId: number | nu
   store.openProject(created.id);
 }
 
+/** 消费由侧边栏「更多操作」发来的页面内动作请求 */
+function applyPendingAction() {
+  if (!project.value || typeof store.consumeProjectAction !== "function") return;
+  const action = store.consumeProjectAction(project.value.id);
+  if (!action) return;
+  if (action === "remote-log") {
+    if (serverId.value) showRemoteLog.value = true;
+  } else if (action === "profile") {
+    if (!running.value && serverId.value) showProfile.value = true;
+  }
+}
+
+watch(
+  () => store.pendingProjectAction,
+  () => {
+    if (!restoringTarget) applyPendingAction();
+  }
+);
+
 onMounted(async () => {
   await deployStore.ensureInit();
+  if (project.value) {
+    if (typeof deployStore.markSeen === "function") {
+      deployStore.markSeen(project.value.id);
+    } else if (deployStore.states[project.value.id]) {
+      deployStore.states[project.value.id].unseen = false;
+    }
+    if (typeof deployStore.hydrateFromHistory === "function") {
+      void deployStore.hydrateFromHistory(project.value.id);
+    }
+  }
   await initTarget();
   if (disposed) return;
+  applyPendingAction();
   if (logs.value.length > 0) {
     scrollTermToBottom();
   }
   const unlisten = await onFileDrop((ev) => {
     const blocked =
       running.value ||
-      editing.value ||
-      cloning.value ||
       showProfile.value ||
       showConfirm.value ||
       showPackageModal.value ||
       showRemoteLog.value ||
-      showShare.value ||
       showImport.value;
     if (blocked) {
       dragOver.value = false;
@@ -575,24 +570,7 @@ onUnmounted(() => {
           <span class="page-title">{{ project.name }}</span>
           <span class="tag" :class="typeTagClass">{{ typeLabel }}</span>
           <span v-if="isPkg" class="tag green">成品包</span>
-          <span v-if="profile?.is_prod" class="tag red">PROD</span>
-          <span v-if="result" class="tag" :class="result.ok ? 'green' : result.cancelled ? 'yellow' : 'red'">
-            {{
-              result.ok
-                ? mode === "rollback"
-                  ? "回滚成功"
-                  : mode === "package"
-                    ? "打包成功"
-                    : "部署成功"
-                : result.cancelled
-                  ? "已取消"
-                  : mode === "rollback"
-                    ? "回滚失败"
-                    : mode === "package"
-                      ? "打包失败"
-                      : "部署失败"
-            }}
-          </span>
+          <span v-if="profile?.is_prod" class="tag red">生产</span>
         </div>
         <div class="page-sub mono" style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis">
           {{ isPkg ? (project.artifact_path || "未指定默认包 · 可选包或直接拖入窗口") : project.local_path }}
@@ -607,9 +585,15 @@ onUnmounted(() => {
           <RotateCcw :size="15" :stroke-width="2" />
           {{ running && mode === "rollback" ? "回滚中…" : "回滚" }}
         </button>
-        <button v-if="running" class="btn danger-ghost sm" @click="cancel">
+        <button
+          v-if="running"
+          class="btn danger-ghost sm"
+          :disabled="isRollbackRemoteExecuting"
+          :title="isRollbackRemoteExecuting ? '正在远端恢复备份与重启服务，为防止线上状态损坏，当前阶段不可取消' : '取消当前任务'"
+          @click="cancel"
+        >
           <Square :size="13" fill="currentColor" :stroke-width="2" />
-          取消
+          {{ isRollbackRemoteExecuting ? "不可取消" : "取消" }}
         </button>
         <button
           class="btn primary sm"
@@ -619,46 +603,6 @@ onUnmounted(() => {
           <Play :size="14" fill="currentColor" :stroke-width="2" />
           {{ running && mode === "deploy" ? "部署中…" : result ? "再次部署" : "一键部署" }}
         </button>
-        <DropdownMenuRoot>
-          <DropdownMenuTrigger as-child>
-            <button class="btn ghost sm icon-only" title="更多操作" aria-label="更多操作">
-              <MoreHorizontal :size="18" :stroke-width="2" />
-            </button>
-          </DropdownMenuTrigger>
-          <DropdownMenuPortal>
-            <DropdownMenuContent class="deploy-more-menu" :side-offset="6" align="end">
-              <DropdownMenuItem class="deploy-more-item" :disabled="!serverId" @select="showRemoteLog = true">
-                <ScrollText :size="15" :stroke-width="1.9" />
-                <span>运行日志</span>
-              </DropdownMenuItem>
-              <DropdownMenuItem class="deploy-more-item" :disabled="running || !serverId" @select="showProfile = true">
-                <Settings2 :size="15" :stroke-width="1.9" />
-                <span>部署配置</span>
-              </DropdownMenuItem>
-              <DropdownMenuItem class="deploy-more-item" :disabled="running" @select="editing = true">
-                <Pencil :size="15" :stroke-width="1.9" />
-                <span>编辑项目</span>
-              </DropdownMenuItem>
-              <DropdownMenuItem class="deploy-more-item" :disabled="running" @select="cloning = true">
-                <Copy :size="15" :stroke-width="1.9" />
-                <span>克隆项目</span>
-              </DropdownMenuItem>
-              <DropdownMenuItem class="deploy-more-item" :disabled="running" @select="showShare = true">
-                <Share2 :size="15" :stroke-width="1.9" />
-                <span>分享配置</span>
-              </DropdownMenuItem>
-              <DropdownMenuItem class="deploy-more-item" :disabled="running" @select="showImport = true">
-                <Upload :size="15" :stroke-width="1.9" />
-                <span>导入配置</span>
-              </DropdownMenuItem>
-              <DropdownMenuSeparator class="deploy-more-sep" />
-              <DropdownMenuItem class="deploy-more-item danger" :disabled="running" @select="remove">
-                <Trash2 :size="15" :stroke-width="1.9" />
-                <span>删除项目</span>
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenuPortal>
-        </DropdownMenuRoot>
       </div>
     </div>
 
@@ -681,7 +625,7 @@ onUnmounted(() => {
           v-else
           type="button"
           class="btn ghost sm"
-          @click="store.view = { kind: 'servers' }"
+          @click="store.openServerMonitor()"
         >
           去添加服务器
         </button>
@@ -754,11 +698,26 @@ onUnmounted(() => {
       <span v-if="result.duration_ms" :style="{ marginLeft: (result.ok && mode === 'package' && result.output_path) || canRollbackAfterFailure ? '8px' : 'auto' }" class="mono">{{ fmtElapsed(result.duration_ms) }}</span>
     </div>
 
-    <div class="terminal" style="flex: 1; min-height: 240px">
+    <div class="terminal" style="flex: 1; min-height: 0">
       <div class="term-head">
-        <span class="dot" :class="running ? 'blue pulse' : logs.length ? 'green' : 'gray'"></span>
-        <span class="mono" style="font-weight: 600; letter-spacing: 0.4px">
-          {{ mode === "rollback" ? "ROLLBACK STREAM" : mode === "package" ? "PACKAGE STREAM" : "DEPLOY STREAM" }}
+        <span
+          class="dot"
+          :class="
+            running
+              ? 'blue pulse'
+              : result
+                ? result.ok
+                  ? 'green'
+                  : result.cancelled
+                    ? 'yellow'
+                    : 'red'
+                : logs.length
+                  ? 'green'
+                  : 'gray'
+          "
+        ></span>
+        <span style="font-weight: 600">
+          {{ mode === "rollback" ? "回滚日志" : mode === "package" ? "打包日志" : "部署日志" }}
         </span>
         <span v-if="progress" class="mono" style="margin-left: 10px; font-size: 11px; color: var(--cyan)">
           {{ fmtBytes(progress.uploaded) }} / {{ fmtBytes(progress.total) }}
@@ -778,8 +737,6 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <ProjectModal v-if="editing" :project="project" @close="editing = false" @saved="onProjectEdited" />
-    <ProjectModal v-if="cloning" :project="null" :clone-from="project" @close="cloning = false" @saved="onProjectCloned" />
     <ProfileModal
       v-if="showProfile && serverId"
       :project="project"
@@ -806,20 +763,6 @@ onUnmounted(() => {
       @close="showPackageModal = false"
       @confirm="doStartPackage"
     />
-    <ConfigShareModal
-      v-if="showShare && project"
-      mode="project"
-      :project="project"
-      :servers="store.servers"
-      @close="showShare = false"
-    />
-    <ConfigImportModal
-      v-if="showImport"
-      mode="project"
-      :servers="store.servers"
-      @close="showImport = false"
-      @imported-project="onProjectImported"
-    />
     <RemoteLogDrawer
       v-if="showRemoteLog && currentServer"
       :server-id="currentServer.id"
@@ -841,6 +784,11 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.deploy-main {
+  overflow: hidden;
+  min-height: 0;
+}
+
 .target-bar {
   display: flex;
   align-items: center;
@@ -900,12 +848,6 @@ onUnmounted(() => {
   flex-shrink: 0;
 }
 
-.icon-only {
-  padding: 0;
-  width: 30px;
-  justify-content: center;
-}
-
 .upload-rail {
   position: absolute;
   left: 0;
@@ -936,61 +878,4 @@ onUnmounted(() => {
 }
 .drop-title { font-size: 16px; font-weight: 700; color: var(--blue); }
 .drop-sub { font-size: 12.5px; color: var(--muted); margin-top: 6px; }
-</style>
-
-<style>
-.deploy-more-menu {
-  z-index: 200;
-  min-width: 148px;
-  padding: 4px;
-  background: var(--panel);
-  border: 1px solid var(--border-light);
-  border-radius: 9px;
-  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.36);
-  animation: deployMoreIn 0.14s cubic-bezier(0.22, 1, 0.36, 1);
-}
-@keyframes deployMoreIn {
-  from {
-    opacity: 0;
-    transform: translateY(-4px) scale(0.98);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-}
-.deploy-more-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 10px;
-  border-radius: 6px;
-  font-size: 12.5px;
-  color: var(--muted);
-  cursor: pointer;
-  outline: none;
-  user-select: none;
-  transition: background 0.1s, color 0.1s;
-}
-.deploy-more-item[data-highlighted] {
-  background: var(--hover);
-  color: var(--text);
-}
-.deploy-more-item[data-disabled] {
-  opacity: 0.4;
-  cursor: not-allowed;
-  pointer-events: none;
-}
-.deploy-more-item.danger {
-  color: var(--red);
-}
-.deploy-more-item.danger[data-highlighted] {
-  background: var(--red-dim);
-  color: var(--red);
-}
-.deploy-more-sep {
-  height: 1px;
-  margin: 4px 6px;
-  background: var(--border);
-}
 </style>

@@ -1,7 +1,7 @@
 //! 部署流水线引擎（M3：prepare → build → package → connect → upload → deploy → verify）。
 //! 每步状态 / 日志 / 进度通过 Tauri event 推给前端；日志落盘 + 历史入库；支持取消与回滚。
 use crate::model::{DeployOptions, DeployProfile, PackageOptions, Project, Server};
-use crate::{bt, builder, package, scripts, ssh, store};
+use crate::{bt, builder, notify, package, scripts, ssh, store};
 use rusqlite::Connection;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -14,6 +14,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[derive(Clone)]
 pub struct DeployControl {
     pub cancel: Arc<AtomicBool>,
+    /// 标记任务已进入不可中断阶段（如远端回滚恢复备份与重启），防止中断导致线上半覆盖
+    pub cancel_locked: Arc<AtomicBool>,
     pub child_pid: Arc<Mutex<Option<u32>>>,
 }
 
@@ -25,8 +27,12 @@ pub enum DeployEvent {
     Progress { project_id: i64, uploaded: u64, total: u64, speed_bps: u64 },
     Finished {
         project_id: i64,
+        kind: String,
+        env_name: String,
         ok: bool,
         cancelled: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        failed_step: Option<String>,
         message: String,
         duration_ms: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -46,6 +52,9 @@ pub struct RunSettings {
     pub log_masking: bool,
     pub quiet_start: u32,
     pub quiet_end: u32,
+    pub notify_desktop_mode: String,
+    pub notify_sound_mode: String,
+    pub notify_flash_taskbar: bool,
     pub maven_path: String,
 }
 
@@ -58,6 +67,9 @@ impl RunSettings {
             log_masking: store::get_setting(conn, "log_masking", "1") == "1",
             quiet_start: store::get_setting(conn, "quiet_start", "0").parse().unwrap_or(0),
             quiet_end: store::get_setting(conn, "quiet_end", "0").parse().unwrap_or(0),
+            notify_desktop_mode: store::get_setting(conn, "notify_desktop_mode", "always"),
+            notify_sound_mode: store::get_setting(conn, "notify_sound_mode", "default"),
+            notify_flash_taskbar: store::get_setting(conn, "notify_flash_taskbar", "1") == "1",
             maven_path: store::get_setting(conn, "maven_path", ""),
         }
     }
@@ -114,10 +126,12 @@ impl Ctx {
                 line = line.replace(secret.as_str(), "***");
             }
         }
-        let ts = chrono::Local::now().format("%H:%M:%S");
-        self.lines.lock().unwrap().push(format!("[{ts}] {line}"));
+        // NOTE: 日志统一携带完整年月日时分秒，确保实时展示与历史落盘格式一致
+        let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        let formatted = format!("[{ts}] {line}");
+        self.lines.lock().unwrap().push(formatted.clone());
         if let Some(app) = &self.app {
-            let _ = app.emit(EVENT, DeployEvent::Log { project_id: self.pid, line, level: level.into() });
+            let _ = app.emit(EVENT, DeployEvent::Log { project_id: self.pid, line: formatted, level: level.into() });
         }
     }
     fn progress(&self, uploaded: u64, total: u64, speed_bps: u64) {
@@ -232,7 +246,9 @@ async fn connect_transport(
     server: &Server,
     secret: Option<&str>,
     settings: &RunSettings,
+    cancel: &AtomicBool,
 ) -> Result<Box<dyn Transport>, String> {
+    check_cancel(cancel)?;
     if server.server_type == "bt" {
         let url = server.panel_url.as_deref().filter(|s| !s.trim().is_empty())
             .ok_or("宝塔服务器未配置面板地址")?;
@@ -240,7 +256,10 @@ async fn connect_transport(
             .ok_or("未保存宝塔 API 密钥，请编辑服务器填写")?;
         ctx.log(format!("▶ 连接宝塔面板 {url}"), "info");
         let client = bt::BtClient::new(url, sk, server.tls_insecure)?;
-        let t = client.test_connection().await;
+        let t = tokio::select! {
+            _ = wait_cancel(cancel) => return Err("已取消".into()),
+            res = client.test_connection() => res,
+        };
         if !t.ok {
             return Err(format!("宝塔面板连接失败: {}", t.message));
         }
@@ -249,13 +268,16 @@ async fn connect_transport(
     } else {
         ctx.log(format!("▶ 连接服务器 {}@{}:{}", server.username, server.host, server.port), "info");
         let auth = ssh::build_auth(&server.auth_type, server.key_path.as_deref(), secret)?;
-        let session = tokio::time::timeout(
+        let connect_fut = tokio::time::timeout(
             std::time::Duration::from_secs(settings.ssh_timeout),
             ssh::connect_and_auth(&server.host, server.port, &server.username, auth),
-        )
-        .await
-        .map_err(|_| format!("SSH 连接超时（{} 秒）", settings.ssh_timeout))
-        .and_then(|r| r.map_err(|e| format!("SSH 连接失败: {e}")))?;
+        );
+        let session = tokio::select! {
+            _ = wait_cancel(cancel) => return Err("已取消".into()),
+            res = connect_fut => res
+                .map_err(|_| format!("SSH 连接超时（{} 秒）", settings.ssh_timeout))
+                .and_then(|r| r.map_err(|e| format!("SSH 连接失败: {e}")))?,
+        };
         Ok(Box::new(SshTransport { session }))
     }
 }
@@ -264,9 +286,16 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
     if cancel.load(Ordering::Relaxed) { Err("已取消".into()) } else { Ok(()) }
 }
 
+/// 异步等待取消标记置位，供连接等阻塞式异步操作在 tokio::select! 中立即响应取消
+async fn wait_cancel(cancel: &AtomicBool) {
+    while !cancel.load(Ordering::Acquire) {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 fn mb(bytes: u64) -> String { format!("{:.1} MB", bytes as f64 / 1048576.0) }
 
-/// 收尾：写日志文件 + 历史记录 + 桌面通知 + Finished 事件
+/// 收尾：写日志文件 + 历史记录 + 系统桌面通知 + 任务栏提醒 + Finished 事件
 #[allow(clippy::too_many_arguments)]
 fn finish(
     ctx: &Ctx,
@@ -296,7 +325,7 @@ fn finish(
     let _ = std::fs::write(log_dir.join(&log_file), ctx.lines.lock().unwrap().join("\n"));
     let status = if ok { "success" } else if cancelled { "cancelled" } else { "failed" };
     let failed_step = if ok || cancelled { None } else { Some(current_step) };
-    let notify_on = {
+    let (notify_on, desktop_mode, sound_mode, flash_taskbar) = {
         let conn = db.lock().unwrap();
         store::insert_record(
             &conn, project_id, server_id, env_name, kind, status, started_at,
@@ -304,29 +333,54 @@ fn finish(
         ).ok();
         let key = if ok { "notify_success" } else { "notify_failure" };
         let settings = RunSettings::load(&conn);
-        !cancelled && !settings.in_quiet_hours() && store::get_setting(&conn, key, "1") == "1"
+        let enabled = !cancelled && !settings.in_quiet_hours() && store::get_setting(&conn, key, "1") == "1";
+        (
+            enabled,
+            settings.notify_desktop_mode,
+            settings.notify_sound_mode,
+            settings.notify_flash_taskbar,
+        )
     };
     if notify_on {
         if let Some(app) = &ctx.app {
-            use tauri_plugin_notification::NotificationExt;
-            let action = match kind {
-                "rollback" => "回滚",
-                "package" => "打包",
-                _ => "部署",
+            let focused = notify::is_main_window_focused(app);
+            let should_send_desktop = match desktop_mode.as_str() {
+                "background" => !focused,
+                "off" => false,
+                _ => true,
             };
-            let title = format!("{project_name} {action}{}", if ok { "成功" } else { "失败" });
-            let _ = app.notification().builder()
-                .title(title)
-                .body(format!("{message}（耗时 {} 秒）", duration_ms / 1000))
-                .show();
+            if should_send_desktop {
+                let _ = notify::send_desktop_notification(
+                    app,
+                    notify::DesktopNotifyPayload {
+                        project_id: Some(project_id),
+                        project_name: project_name.to_string(),
+                        kind: kind.to_string(),
+                        env_name: env_name.to_string(),
+                        ok,
+                        failed_step: failed_step.map(str::to_string),
+                        message: message.clone(),
+                        duration_ms,
+                        output_path: output_path.clone(),
+                        sound_mode,
+                        is_test: false,
+                    },
+                );
+            }
+            if flash_taskbar && !focused {
+                notify::flash_taskbar_if_needed(app, !ok);
+            }
         }
     }
     ctx.log(message.clone(), if ok { "ok" } else if cancelled { "stderr" } else { "error" });
     if let Some(app) = &ctx.app {
         let _ = app.emit(EVENT, DeployEvent::Finished {
             project_id,
+            kind: kind.to_string(),
+            env_name: env_name.to_string(),
             ok,
             cancelled,
+            failed_step: failed_step.map(str::to_string),
             message: message.clone(),
             duration_ms,
             output_path: output_path.clone(),
@@ -548,8 +602,12 @@ async fn run_inner(
     // ---- 4. connect ----
     *current_step = "connect".into();
     ctx.step("connect", "running", None);
-    let transport = connect_transport(ctx, server, secret, settings).await.map_err(|e| {
-        ctx.step("connect", "failed", None);
+    let transport = connect_transport(ctx, server, secret, settings, cancel).await.map_err(|e| {
+        if e == "已取消" {
+            ctx.step("connect", "failed", Some("已取消".into()));
+        } else {
+            ctx.step("connect", "failed", None);
+        }
         e
     })?;
     ctx.step("connect", "done", None);
@@ -722,9 +780,10 @@ pub async fn run_rollback(
     profile: DeployProfile,
     backup_ts: Option<String>,
     cancel: Arc<AtomicBool>,
+    cancel_locked: Arc<AtomicBool>,
 ) {
     let _ = run_rollback_with_app(
-        Some(app), db, log_dir, project, server, secret, profile, backup_ts, cancel,
+        Some(app), db, log_dir, project, server, secret, profile, backup_ts, cancel, cancel_locked,
     ).await;
 }
 
@@ -740,7 +799,8 @@ pub async fn run_rollback_headless(
     backup_ts: Option<String>,
     cancel: Arc<AtomicBool>,
 ) -> DeployRunOutcome {
-    run_rollback_with_app(None, db, log_dir, project, server, secret, profile, backup_ts, cancel).await
+    let cancel_locked = Arc::new(AtomicBool::new(false));
+    run_rollback_with_app(None, db, log_dir, project, server, secret, profile, backup_ts, cancel, cancel_locked).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -754,6 +814,7 @@ async fn run_rollback_with_app(
     profile: DeployProfile,
     backup_ts: Option<String>,
     cancel: Arc<AtomicBool>,
+    cancel_locked: Arc<AtomicBool>,
 ) -> DeployRunOutcome {
     let ctx = Ctx::new(app, project.id, None);
     let start = Instant::now();
@@ -766,29 +827,35 @@ async fn run_rollback_with_app(
     let result = async {
         check_cancel(&cancel)?;
         ctx.step("connect", "running", None);
-        let transport = connect_transport(&ctx, &server, secret.as_deref(), &settings).await.map_err(|e| {
-            ctx.step("connect", "failed", None);
+        let transport = connect_transport(&ctx, &server, secret.as_deref(), &settings, &cancel).await.map_err(|e| {
+            if e == "已取消" {
+                ctx.step("connect", "failed", Some("已取消".into()));
+            } else {
+                ctx.step("connect", "failed", None);
+            }
             e
         })?;
         ctx.step("connect", "done", None);
 
         // NOTE: 无论回滚执行成功、失败还是取消，都确保统一断开连接，避免会话泄漏
         let exec_res = async {
-            check_cancel(&cancel)?;
+            // NOTE: 进入远端回滚脚本前先锁定不可取消，再做最后一次 cancel 校验（与 cancel_deploy 的 SeqCst 读写配对），
+            // 防止回滚已开始恢复备份时被中途打断导致线上处于半覆盖状态
+            cancel_locked.store(true, Ordering::SeqCst);
+            if cancel.load(Ordering::SeqCst) {
+                return Err("已取消".into());
+            }
             current_step = "rollback".into();
             ctx.step("rollback", "running", None);
             let target = backup_ts.clone().unwrap_or_else(|| "最新备份".into());
-            ctx.log(format!("▶ 回滚到 {target}：恢复备份 → 重启服务"), "info");
+            ctx.log(format!("▶ 回滚到 {target}：恢复备份 → 重启服务（远端执行中不可取消）"), "info");
             let script = scripts::rollback_script(&project, &profile, backup_ts.as_deref());
-            let (code, output) = transport.exec(&ctx, &script, 180, &cancel)
+            // NOTE: 传入永不置位的 cancel，确保宝塔等轮询通道也不会在远端恢复中途放弃等待
+            let never_cancel = AtomicBool::new(false);
+            let (code, output) = transport.exec(&ctx, &script, 180, &never_cancel)
                 .await.map_err(|e| {
-                    if e == "已取消" {
-                        ctx.step("rollback", "failed", Some("已取消".into()));
-                        e
-                    } else {
-                        ctx.step("rollback", "failed", None);
-                        format!("回滚执行失败: {e}")
-                    }
+                    ctx.step("rollback", "failed", None);
+                    format!("回滚执行失败: {e}")
                 })?;
             for line in output.lines().filter(|l| !l.trim().is_empty()) {
                 ctx.log(line, "stdout");
@@ -942,4 +1009,40 @@ async fn run_package_inner(
     ctx.step("package", "done", Some(mb(exported.size_bytes)));
     *exported_path = Some(path_str.clone());
     Ok(format!("打包成功：已导出 {}（{}）", exported.file_name, mb(exported.size_bytes)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn ctx_log_prefixes_full_date_and_time() {
+        let ctx = Ctx::new(None, 1, None);
+        ctx.log("deploy started", "info");
+        let lines = ctx.lines.lock().unwrap();
+        assert_eq!(lines.len(), 1);
+        let line = &lines[0];
+        // 格式应为 "[YYYY-MM-DD HH:MM:SS] deploy started"
+        assert!(line.starts_with('[') && line.ends_with("] deploy started"));
+        let ts = &line[1..20];
+        assert_eq!(&ts[4..5], "-");
+        assert_eq!(&ts[7..8], "-");
+        assert_eq!(&ts[10..11], " ");
+        assert_eq!(&ts[13..14], ":");
+        assert_eq!(&ts[16..17], ":");
+        assert!(chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%d %H:%M:%S").is_ok());
+    }
+
+    #[tokio::test]
+    async fn wait_cancel_wakes_promptly_when_cancelled() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            c.store(true, Ordering::SeqCst);
+        });
+        let res = tokio::time::timeout(Duration::from_secs(1), wait_cancel(&cancel)).await;
+        assert!(res.is_ok(), "wait_cancel should return promptly after cancel is set");
+    }
 }

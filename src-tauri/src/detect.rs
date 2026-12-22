@@ -1808,6 +1808,8 @@ export default defineConfig({
             server_type: "ssh".into(),
             panel_url: None,
             tls_insecure: false,
+            pinned: false,
+            sort_order: 0,
         };
         let req = SuggestProfileRequest {
             server_id: 1,
@@ -1868,6 +1870,8 @@ yjl-auth.service
             server_type: "ssh".into(),
             panel_url: None,
             tls_insecure: false,
+            pinned: false,
+            sort_order: 0,
         };
         let req = SuggestProfileRequest {
             server_id: 1,
@@ -1919,6 +1923,8 @@ IS_ROOT=0
             server_type: "bt".into(),
             panel_url: Some("https://10.0.0.2:8888".into()),
             tls_insecure: true,
+            pinned: false,
+            sort_order: 0,
         };
         let req = SuggestProfileRequest {
             server_id: 2,

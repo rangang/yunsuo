@@ -261,7 +261,12 @@ async function save() {
 
         <div class="field full">
           <label>重启命令（可选）</label>
-          <input v-model="form.restart_command" class="input mono" :placeholder="defaults.restart || '如：systemctl restart my-service'" />
+          <textarea
+            v-model="form.restart_command"
+            class="input mono"
+            rows="3"
+            :placeholder="defaults.restart || '如：systemctl restart my-service'"
+          ></textarea>
           <div v-if="deployMode === 'file' && project.type === 'java' && !form.restart_command.trim()" class="hint" style="color: var(--yellow)">
             未填写重启命令：替换文件后将不会自动重启服务（适合 .war 热部署或仅同步文件场景）
           </div>

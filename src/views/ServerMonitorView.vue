@@ -1,33 +1,38 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
-import { Plus, RefreshCw } from "lucide-vue-next";
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from "vue";
+import {
+  FolderSearch,
+  HardDrive,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Search,
+  Server as ServerIcon,
+  Terminal as TerminalIcon,
+  Trash2,
+} from "lucide-vue-next";
 import { api } from "@/ipc";
 import { useAppStore } from "@/stores/app";
 import { useDialogs } from "@/stores/dialogs";
-import {
-  parseLogSpec,
-  type DockerContainer,
-  type LinkedProjectStatus,
-  type LogDiscoverRequest,
-  type LogSource,
-  type RemoteProcess,
-  type RemoteService,
-  type RemoteServiceStatus,
-  type ServerActionRequest,
-  type ServerActionResult,
-  type ServerSnapshot,
-  type ServiceCategory,
-  type SystemdService,
+import type {
+  DiskMount,
+  DockerContainer,
+  LogDiscoverRequest,
+  LogSource,
+  PortBinding,
+  RemoteProcess,
+  ServerActionRequest,
+  ServerActionResult,
+  ServerSnapshot,
+  ServiceCategory,
+  SystemdService,
 } from "@/ipc/types";
-import RemoteServiceModal, { type RemoteServicePrefill } from "@/components/RemoteServiceModal.vue";
 import RemoteLogDrawer from "@/components/RemoteLogDrawer.vue";
-import TelemetryOscilloscope, { type TelemetrySample } from "@/components/TelemetryOscilloscope.vue";
-import TelemetryKpiCard from "@/components/TelemetryKpiCard.vue";
+import ServerModal from "@/components/ServerModal.vue";
+const RemoteTerminalDrawer = defineAsyncComponent(() => import("@/components/RemoteTerminalDrawer.vue"));
 import UiCheckbox from "@/components/ui/UiCheckbox.vue";
 
-type TabKind = "services" | "processes" | "systemd" | "docker";
-
-const MAX_SAMPLES = 40;
+type TabKind = "ports" | "processes" | "systemd" | "docker";
 
 const store = useAppStore();
 const dialogs = useDialogs();
@@ -44,37 +49,27 @@ const currentServer = computed(
 );
 const isBtServer = computed(() => currentServer.value?.server_type === "bt");
 
+const currentHostLabel = computed(() => {
+  const srv = currentServer.value;
+  if (!srv) return "";
+  if (srv.server_type === "bt") {
+    const raw = (srv.panel_url || "").trim();
+    try {
+      return new URL(raw).host || raw;
+    } catch {
+      return raw || "宝塔面板";
+    }
+  }
+  return `${srv.host}:${srv.port}`;
+});
+
 const snapshot = ref<ServerSnapshot | null>(null);
 const loading = ref(false);
 const pulsing = ref(false);
 const acting = ref(false);
 const error = ref("");
-const activeTab = ref<TabKind>("services");
+const activeTab = ref<TabKind>("processes");
 const autoRefreshSec = ref(5);
-
-// 按服务器 ID 隔离保存真实采样历史，切换节点不丢失波形
-const sampleMap = reactive<Record<number, TelemetrySample[]>>({});
-
-const currentSamples = computed<TelemetrySample[]>(() => {
-  const sid = selectedServerId.value;
-  if (!sid) return [];
-  return sampleMap[sid] ?? [];
-});
-
-function pushSample(sid: number, snap: ServerSnapshot) {
-  if (!sampleMap[sid]) sampleMap[sid] = [];
-  const arr = sampleMap[sid];
-  // 截取 HH:MM:SS 紧凑时间展示
-  const shortTs = snap.sampled_at.includes(" ")
-    ? snap.sampled_at.split(" ").pop() || snap.sampled_at
-    : snap.sampled_at;
-  arr.push({
-    ts: shortTs,
-    cpu: snap.system.cpu_percent,
-    mem: snap.system.mem_percent,
-  });
-  if (arr.length > MAX_SAMPLES) arr.shift();
-}
 
 const isLiveStreaming = computed(
   () => !isBtServer.value && autoRefreshSec.value > 0 && !!snapshot.value
@@ -82,7 +77,8 @@ const isLiveStreaming = computed(
 
 const actionBanner = ref<(ServerActionResult & { showOutput: boolean }) | null>(null);
 
-/* ---------- 进程与 Systemd 筛选 ---------- */
+/* ---------- 端口速查、进程与 Systemd 筛选 ---------- */
+const portQuery = ref("");
 const procCategory = ref<"all" | ServiceCategory>("all");
 const procQuery = ref("");
 const showSystemProcs = ref(false);
@@ -92,11 +88,11 @@ const systemdFilter = ref<"all" | "active" | "failed" | "inactive">("all");
 const systemdQuery = ref("");
 const systemdHideSystem = ref(true);
 
-/* ---------- 固定服务弹窗 & 远程日志抽屉 ---------- */
-const serviceModal = ref<{
-  service: RemoteService | null;
-  prefill: RemoteServicePrefill | null;
-} | null>(null);
+/* ---------- 弹窗与抽屉状态 ---------- */
+const showAddServerModal = ref(false);
+const showEditServerModal = ref(false);
+
+const terminalDrawer = ref<{ initialDir: string | null } | null>(null);
 
 const logDrawer = ref<{
   title: string;
@@ -107,17 +103,20 @@ const logDrawer = ref<{
   onSaveDefault?: (spec: string) => Promise<boolean>;
 } | null>(null);
 
-// 窄屏打开日志抽屉时自动折叠左侧上下文栏，关闭后恢复
-let autoCollapsedForLog = false;
-watch(logDrawer, (next, prev) => {
-  if (next && !prev && window.innerWidth < 1320 && !store.sidebarCollapsed) {
-    store.sidebarCollapsed = true;
-    autoCollapsedForLog = true;
-  } else if (!next && prev && autoCollapsedForLog) {
-    store.sidebarCollapsed = false;
-    autoCollapsedForLog = false;
+// 窄屏打开抽屉时自动折叠左侧菜单栏，关闭后恢复
+let autoCollapsedForDrawer = false;
+watch(
+  () => Boolean(logDrawer.value || terminalDrawer.value),
+  (open, prev) => {
+    if (open && !prev && window.innerWidth < 1320 && !store.sidebarCollapsed) {
+      store.sidebarCollapsed = true;
+      autoCollapsedForDrawer = true;
+    } else if (!open && prev && autoCollapsedForDrawer) {
+      store.sidebarCollapsed = false;
+      autoCollapsedForDrawer = false;
+    }
   }
-});
+);
 
 let refreshSeq = 0;
 let refreshInFlight = false;
@@ -125,7 +124,6 @@ let actionSeq = 0;
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 let reloadTimer: ReturnType<typeof setTimeout> | null = null;
 let disposed = false;
-let hasPickedInitialTab = false;
 
 const categoryMeta: Record<ServiceCategory, { label: string; tagClass: string }> = {
   nginx: { label: "Nginx", tagClass: "green" },
@@ -174,7 +172,7 @@ function resetAutoRefresh() {
     return;
   }
   pollTimer = setInterval(() => {
-    if (!refreshInFlight && !loading.value && !acting.value && !serviceModal.value) {
+    if (!refreshInFlight && !loading.value && !acting.value) {
       refresh(true);
     }
   }, autoRefreshSec.value * 1000);
@@ -186,7 +184,7 @@ function syncGlobalStatus(snap: ServerSnapshot) {
   store.updateTelemetrySummary({
     serverId: srv.id,
     serverName: srv.name,
-    host: srv.server_type === "bt" ? (srv.panel_url ?? "") : `${srv.host}:${srv.port}`,
+    host: currentHostLabel.value,
     protocol: srv.server_type === "bt" ? "BT API" : "SSH",
     latencyMs: snap.latency_ms,
     sampledAt: snap.sampled_at.includes(" ")
@@ -212,29 +210,34 @@ async function refresh(silent = false) {
     const snap = await api.getServerSnapshot(sid);
     if (disposed || seq !== refreshSeq || sid !== selectedServerId.value) return;
     snapshot.value = snap;
-    pushSample(sid, snap);
+    store.updateServerNodeFromSnapshot(snap);
     syncGlobalStatus(snap);
     error.value = "";
-    if (!hasPickedInitialTab) {
-      hasPickedInitialTab = true;
-      activeTab.value =
-        snap.remote_services.length > 0 || snap.linked_projects.length > 0
-          ? "services"
-          : "processes";
-    }
     if (activeTab.value === "systemd" && !snap.has_systemd) activeTab.value = "processes";
     if (activeTab.value === "docker" && (!snap.has_docker || snap.docker_containers.length === 0)) {
       activeTab.value = "processes";
     }
   } catch (e) {
     if (disposed || seq !== refreshSeq || sid !== selectedServerId.value) return;
-    error.value = String(e);
+    const msg = String(e);
+    error.value = msg;
+    store.markServerNodeOffline(sid, msg);
   } finally {
     if (!disposed && seq === refreshSeq) {
       refreshInFlight = false;
       loading.value = false;
       pulsing.value = false;
     }
+  }
+}
+
+function consumePendingTerminal() {
+  const sid = selectedServerId.value;
+  if (!sid) return;
+  const req = store.consumeServerTerminal(sid);
+  if (req) {
+    logDrawer.value = null;
+    terminalDrawer.value = { initialDir: req.initialDir };
   }
 }
 
@@ -254,6 +257,7 @@ function initSelectedServer() {
     autoRefreshSec.value = srv?.server_type === "bt" ? 0 : 5;
     refresh(false);
     resetAutoRefresh();
+    consumePendingTerminal();
   }
 }
 
@@ -269,15 +273,22 @@ watch(selectedServerId, (id, prev) => {
   error.value = "";
   actionBanner.value = null;
   logDrawer.value = null;
+  terminalDrawer.value = null;
   expandedPid.value = null;
+  portQuery.value = "";
   procCategory.value = "all";
   procQuery.value = "";
-  hasPickedInitialTab = false;
   if (id) {
     refresh(false);
     resetAutoRefresh();
+    consumePendingTerminal();
   }
 });
+
+watch(
+  () => store.pendingTerminalRequest,
+  () => consumePendingTerminal()
+);
 
 watch(autoRefreshSec, () => {
   if (isBtServer.value && autoRefreshSec.value !== 0) {
@@ -297,7 +308,60 @@ watch(
   }
 );
 
-/* ---------- 派生筛选列表 ---------- */
+/* ---------- 派生数据与筛选 ---------- */
+const displayDisks = computed<DiskMount[]>(() => {
+  const sys = snapshot.value?.system;
+  if (!sys) return [];
+  if (sys.disks && sys.disks.length > 0) return sys.disks;
+  if (sys.disk_total_gb > 0) {
+    return [
+      {
+        filesystem: "",
+        mount: sys.disk_mount || "/",
+        total_gb: sys.disk_total_gb,
+        used_gb: sys.disk_used_gb,
+        avail_gb: Math.max(0, Number((sys.disk_total_gb - sys.disk_used_gb).toFixed(1))),
+        percent: sys.disk_percent,
+      },
+    ];
+  }
+  return [];
+});
+
+/** 收集关联在此服务器上的去重部署目录，供磁盘满时一键清理旧备份 */
+const linkedBackupDirs = computed<Array<{ remoteDir: string; projectName: string; keep: number }>>(() => {
+  const list = snapshot.value?.linked_projects ?? [];
+  const seen = new Set<string>();
+  const out: Array<{ remoteDir: string; projectName: string; keep: number }> = [];
+  for (const item of list) {
+    const dir = item.remote_dir.trim();
+    if (dir && !seen.has(dir)) {
+      seen.add(dir);
+      out.push({ remoteDir: dir, projectName: item.project_name, keep: 2 });
+    }
+  }
+  return out;
+});
+
+const filteredPorts = computed<PortBinding[]>(() => {
+  const list = snapshot.value?.listening_ports ?? [];
+  const q = portQuery.value.trim().toLowerCase().replace(/^:/, "");
+  if (!q) return list;
+  const isPureNum = /^\d+$/.test(q);
+  return list.filter((b) => {
+    if (isPureNum && String(b.port).includes(q)) return true;
+    return (
+      String(b.port).includes(q) ||
+      b.process_name.toLowerCase().includes(q) ||
+      b.listen_addr.toLowerCase().includes(q) ||
+      b.cwd.toLowerCase().includes(q) ||
+      b.args.toLowerCase().includes(q) ||
+      (b.pid !== null && String(b.pid).includes(q)) ||
+      (b.systemd_unit?.toLowerCase().includes(q) ?? false)
+    );
+  });
+});
+
 const visibleBaseProcs = computed(() => {
   const list = snapshot.value?.processes ?? [];
   return showSystemProcs.value ? list : list.filter((p) => !p.is_system);
@@ -357,6 +421,12 @@ function fmtRssKb(kb: number): string {
   return `${kb} KB`;
 }
 
+function fmtNetRate(kbps: number | null): string {
+  if (kbps === null) return "--";
+  if (kbps >= 1024) return `${(kbps / 1024).toFixed(2)} MB/s`;
+  return `${kbps.toFixed(1)} KB/s`;
+}
+
 function fmtUptime(secs: number | null): string {
   if (secs === null || secs <= 0) return "-";
   const d = Math.floor(secs / 86400);
@@ -365,6 +435,13 @@ function fmtUptime(secs: number | null): string {
   if (d > 0) return `${d}d ${h}h`;
   if (h > 0) return `${h}h ${m}m`;
   return `${Math.max(1, m)}m`;
+}
+
+function meterClass(pct: number | null): string {
+  const v = pct ?? 0;
+  if (v >= 85) return "danger";
+  if (v >= 70) return "warn";
+  return "ok";
 }
 
 function isProtectedSystemdUnit(unit: string): boolean {
@@ -377,22 +454,25 @@ function isProtectedSystemdUnit(unit: string): boolean {
   );
 }
 
-/* ---------- 运维动作执行与安全确认 ---------- */
+/* ---------- 排障动作执行与安全确认 ---------- */
 async function runAction(
   action: ServerActionRequest,
-  confirm?: { title: string; message: string; danger?: boolean }
+  options?: {
+    confirm?: { title: string; message: string; danger?: boolean };
+    autoExpandOutput?: boolean;
+  }
 ) {
   const sid = selectedServerId.value;
   if (!sid || acting.value) return;
 
-  if (confirm) {
+  if (options?.confirm) {
     const prodPrefix = snapshot.value?.is_prod_server ? "【生产服务器】" : "";
     const prodHint = snapshot.value?.is_prod_server
       ? "\n\n⚠ 该服务器关联了生产环境项目，请务必确认影响范围！"
       : "";
-    const ok = await dialogs.confirm(`${confirm.message}${prodHint}`, {
-      title: `${prodPrefix}${confirm.title}`,
-      danger: confirm.danger,
+    const ok = await dialogs.confirm(`${options.confirm.message}${prodHint}`, {
+      title: `${prodPrefix}${options.confirm.title}`,
+      danger: options.confirm.danger,
     });
     if (!ok || disposed || sid !== selectedServerId.value || acting.value) return;
   }
@@ -403,7 +483,10 @@ async function runAction(
   try {
     const res = await api.executeServerAction(sid, action);
     if (disposed || seq !== actionSeq || sid !== selectedServerId.value) return;
-    actionBanner.value = { ...res, showOutput: !res.ok && !!res.output };
+    actionBanner.value = {
+      ...res,
+      showOutput: Boolean((options?.autoExpandOutput || !res.ok) && res.output),
+    };
     if (reloadTimer) clearTimeout(reloadTimer);
     reloadTimer = setTimeout(() => {
       if (!disposed && sid === selectedServerId.value) {
@@ -427,17 +510,45 @@ async function runAction(
   }
 }
 
-function onProcessSignal(p: RemoteProcess, signal: "term" | "kill") {
-  const isKill = signal === "kill";
-  const portsText = p.ports.length ? `\n监听端口：${p.ports.map((x) => ":" + x).join(" ")}` : "";
+function onScanDiskLargeDirs(mountPath: string) {
   runAction(
-    { kind: "process_signal", pid: p.pid, signal },
+    { kind: "scan_large_dirs", path: mountPath },
+    { autoExpandOutput: true }
+  );
+}
+
+function onCleanProjectBackups(remoteDir: string, projectName: string, keep = 2) {
+  runAction(
+    { kind: "clean_deploy_backups", remote_dir: remoteDir, keep },
     {
-      title: isKill ? "强制终止进程 (kill -9)" : "优雅停止进程 (SIGTERM)",
-      message: `服务器：${currentServer.value?.name}\n进程：${p.display_name}（PID ${p.pid}）${portsText}\n\n${
-        isKill ? "强制终止会立即结束进程，可能导致未落盘数据丢失。确定继续？" : "将发送 SIGTERM 信号通知进程优雅退出。确定继续？"
-      }`,
-      danger: isKill,
+      autoExpandOutput: true,
+      confirm: {
+        title: "清理历史部署备份",
+        message: `服务器：${currentServer.value?.name}\n项目：${projectName}\n目录：${remoteDir}/backups\n\n将仅保留最新 ${keep} 份备份并删除更早的旧备份以释放磁盘空间。确定继续？`,
+        danger: false,
+      },
+    }
+  );
+}
+
+function onProcessSignalByPid(
+  pid: number,
+  displayName: string,
+  ports: number[],
+  signal: "term" | "kill"
+) {
+  const isKill = signal === "kill";
+  const portsText = ports.length ? `\n监听端口：${ports.map((x) => ":" + x).join(" ")}` : "";
+  runAction(
+    { kind: "process_signal", pid, signal },
+    {
+      confirm: {
+        title: isKill ? "强制终止进程 (kill -9)" : "优雅停止进程 (SIGTERM)",
+        message: `服务器：${currentServer.value?.name}\n进程：${displayName}（PID ${pid}）${portsText}\n\n${
+          isKill ? "强制终止会立即结束进程并释放端口，可能导致未落盘数据丢失。确定继续？" : "将发送 SIGTERM 信号通知进程优雅退出并释放端口。确定继续？"
+        }`,
+        danger: isKill,
+      },
     }
   );
 }
@@ -446,9 +557,11 @@ function onNginxReload() {
   runAction(
     { kind: "nginx_reload" },
     {
-      title: "校验并重载 Nginx",
-      message: `服务器：${currentServer.value?.name}\n先执行 nginx -t 校验语法，通过后执行 reload。确定继续？`,
-      danger: false,
+      confirm: {
+        title: "校验并重载 Nginx",
+        message: `服务器：${currentServer.value?.name}\n先执行 nginx -t 校验语法，通过后执行 reload。确定继续？`,
+        danger: false,
+      },
     }
   );
 }
@@ -460,75 +573,13 @@ function onSystemdOp(unit: string, op: "start" | "stop" | "restart" | "reload") 
     { kind: "systemd", unit, op },
     needConfirm
       ? {
-          title: `${opText} Systemd 服务`,
-          message: `服务器：${currentServer.value?.name}\n服务：${unit}\n动作：systemctl ${op}\n\n确定执行？`,
-          danger: op === "stop",
+          confirm: {
+            title: `${opText} Systemd 服务`,
+            message: `服务器：${currentServer.value?.name}\n服务：${unit}\n动作：systemctl ${op}\n\n确定执行？`,
+            danger: op === "stop",
+          },
         }
       : undefined
-  );
-}
-
-function canStopRemoteService(item: RemoteServiceStatus): { enabled: boolean; mode: "cmd" | "pid" | "disabled"; tip: string } {
-  const svc = item.service;
-  if (svc.stop_command.trim() || svc.match_type === "systemd") {
-    return { enabled: true, mode: "cmd", tip: "执行停止命令" };
-  }
-  if (item.pids.length === 1) {
-    const proc = snapshot.value?.processes.find((p) => p.pid === item.pids[0]);
-    if (proc && !proc.protected) {
-      return { enabled: true, mode: "pid", tip: `向 PID ${proc.pid} 发送优雅停止信号` };
-    }
-  }
-  if (item.pids.length > 1) {
-    return { enabled: false, mode: "disabled", tip: "匹配到多个进程且未配置停止命令，请编辑填写停止命令或按 PID 操作" };
-  }
-  return { enabled: false, mode: "disabled", tip: "未配置停止命令" };
-}
-
-function onRemoteServiceOp(item: RemoteServiceStatus, op: "start" | "stop" | "restart") {
-  const svc = item.service;
-  if (op === "stop") {
-    const check = canStopRemoteService(item);
-    if (!check.enabled) return;
-    if (check.mode === "pid" && item.pids.length === 1) {
-      const proc = snapshot.value?.processes.find((p) => p.pid === item.pids[0]);
-      if (proc) {
-        onProcessSignal(proc, "term");
-        return;
-      }
-    }
-  }
-  const opText = { start: "启动", stop: "停止", restart: "重启" }[op];
-  runAction(
-    { kind: "remote_service_op", service_id: svc.id, op },
-    op === "start"
-      ? undefined
-      : {
-          title: `${opText}固定服务`,
-          message: `服务器：${currentServer.value?.name}\n服务：${svc.name}\n\n确定执行${opText}操作？`,
-          danger: op === "stop",
-        }
-  );
-}
-
-async function onDeleteRemoteService(svc: RemoteService) {
-  const ok = await dialogs.confirm(`确定移除固定服务「${svc.name}」？（仅删除本地配置，不影响服务器进程）`, {
-    title: "移除固定服务",
-    danger: true,
-  });
-  if (!ok) return;
-  await api.deleteRemoteService(svc.id);
-  refresh(true);
-}
-
-function onProjectRestart(item: LinkedProjectStatus) {
-  runAction(
-    { kind: "project_restart", project_id: item.project_id, env_name: item.env_name },
-    {
-      title: "重启关联项目",
-      message: `服务器：${currentServer.value?.name}\n项目：${item.project_name}（${item.env_name === "default" ? "默认" : item.env_name}）\n将执行：${item.restart_command}\n\n确定继续？`,
-      danger: item.is_prod,
-    }
   );
 }
 
@@ -539,111 +590,28 @@ function onDockerOp(c: DockerContainer, op: "start" | "stop" | "restart") {
     op === "start"
       ? undefined
       : {
-          title: `${opText} Docker 容器`,
-          message: `服务器：${currentServer.value?.name}\n容器：${c.name}（${c.id}）\n镜像：${c.image}\n\n确定${opText}？`,
-          danger: op === "stop",
+          confirm: {
+            title: `${opText} Docker 容器`,
+            message: `服务器：${currentServer.value?.name}\n容器：${c.name}（${c.id}）\n镜像：${c.image}\n\n确定${opText}？`,
+            danger: op === "stop",
+          },
         }
   );
 }
 
-function pinFromProcess(p: RemoteProcess) {
-  const prefill: RemoteServicePrefill = {
-    name: p.display_name,
-    category: p.category,
-    match_type: p.systemd_unit ? "systemd" : p.ports.length > 0 ? "port" : "keyword",
-    match_value: p.systemd_unit ?? (p.ports.length > 0 ? String(p.ports[0]) : p.display_name),
-    work_dir: p.cwd,
-  };
-  serviceModal.value = { service: null, prefill };
+/* ---------- 终端与日志联动 ---------- */
+function openTerminal(initialDir: string | null = null) {
+  logDrawer.value = null;
+  terminalDrawer.value = { initialDir: initialDir?.trim() || null };
 }
 
-function pinFromProject(item: LinkedProjectStatus) {
-  const isExtract = item.deploy_mode === "extract";
-  const prefill: RemoteServicePrefill = {
-    name: item.project_name,
-    category: item.project_type === "java" ? "java" : isExtract ? "nginx" : "other",
-    match_type: isExtract ? "systemd" : "keyword",
-    match_value: isExtract ? "nginx.service" : item.jar_name || item.remote_dir,
-    work_dir: item.remote_dir,
-    restart_command: item.restart_command,
-    log_path: item.log_path,
-  };
-  serviceModal.value = { service: null, prefill };
-}
-
-function openRemoteServiceLog(item: RemoteServiceStatus) {
-  const svc = item.service;
-  const fallbackUnit =
-    item.matched_unit ?? (svc.match_type === "systemd" ? svc.match_value : null);
-  const parsed = parseLogSpec(svc.log_path);
-  logDrawer.value = {
-    title: svc.name,
-    discoverReq: {
-      base_dir: svc.work_dir || null,
-      pid: item.pids[0] ?? null,
-      systemd_unit: fallbackUnit,
-      restart_command: svc.restart_command || null,
-      configured_log_path: svc.log_path || null,
-    },
-    initialSource:
-      parsed ??
-      (fallbackUnit
-        ? { kind: "systemd", unit: fallbackUnit.endsWith(".service") ? fallbackUnit : `${fallbackUnit}.service` }
-        : null),
-    savedDefaultSpec: svc.log_path,
-    canSaveDefault: true,
-    onSaveDefault: async (spec: string): Promise<boolean> => {
-      await api.saveRemoteService({
-        id: svc.id,
-        server_id: svc.server_id,
-        name: svc.name,
-        category: svc.category,
-        match_type: svc.match_type,
-        match_value: svc.match_value,
-        start_command: svc.start_command,
-        stop_command: svc.stop_command,
-        restart_command: svc.restart_command,
-        log_path: spec,
-        work_dir: svc.work_dir,
-        sort_order: svc.sort_order,
-      });
-      item.service.log_path = spec;
-      if (logDrawer.value) logDrawer.value.savedDefaultSpec = spec;
-      refresh(true);
-      return true;
-    },
-  };
-}
-
-function openLinkedProjectLog(proj: LinkedProjectStatus) {
-  const sid = selectedServerId.value;
-  logDrawer.value = {
-    title: `${proj.project_name}（${proj.env_name === "default" ? "默认" : proj.env_name}）`,
-    discoverReq: {
-      base_dir: proj.remote_dir || null,
-      pid: proj.pids[0] ?? null,
-      restart_command: proj.restart_command || null,
-      configured_log_path: proj.log_path || null,
-    },
-    initialSource: parseLogSpec(proj.log_path),
-    savedDefaultSpec: proj.log_path,
-    canSaveDefault: true,
-    onSaveDefault: async (spec: string): Promise<boolean> => {
-      if (!sid) return false;
-      const existing = await api.getProfile(proj.project_id, sid, proj.env_name);
-      if (!existing) {
-        throw new Error("未找到对应的项目部署配置，无法写入默认日志路径");
-      }
-      await api.saveProfile({ ...existing, log_path: spec });
-      proj.log_path = spec;
-      if (logDrawer.value) logDrawer.value.savedDefaultSpec = spec;
-      refresh(true);
-      return true;
-    },
-  };
+function jumpToPortLookup(port: number) {
+  activeTab.value = "ports";
+  portQuery.value = String(port);
 }
 
 function openProcessLog(p: RemoteProcess) {
+  terminalDrawer.value = null;
   logDrawer.value = {
     title: `${p.display_name}（PID ${p.pid}）`,
     discoverReq: {
@@ -657,7 +625,28 @@ function openProcessLog(p: RemoteProcess) {
   };
 }
 
+function openPortLog(b: PortBinding) {
+  terminalDrawer.value = null;
+  logDrawer.value = {
+    title: `端口 :${b.port} · ${b.process_name}`,
+    discoverReq: {
+      base_dir: b.cwd || null,
+      pid: b.pid,
+      systemd_unit: b.systemd_unit,
+    },
+    initialSource: b.systemd_unit
+      ? {
+          kind: "systemd",
+          unit: b.systemd_unit.endsWith(".service") ? b.systemd_unit : `${b.systemd_unit}.service`,
+        }
+      : null,
+    savedDefaultSpec: "",
+    canSaveDefault: false,
+  };
+}
+
 function openSystemdLog(u: SystemdService) {
+  terminalDrawer.value = null;
   logDrawer.value = {
     title: u.unit,
     discoverReq: { systemd_unit: u.unit },
@@ -668,6 +657,7 @@ function openSystemdLog(u: SystemdService) {
 }
 
 function openDockerLog(c: DockerContainer) {
+  terminalDrawer.value = null;
   logDrawer.value = {
     title: `容器 ${c.name}`,
     discoverReq: { docker_id: c.id },
@@ -677,8 +667,23 @@ function openDockerLog(c: DockerContainer) {
   };
 }
 
+async function onServerEdited() {
+  const sid = selectedServerId.value;
+  await store.refresh();
+  if (sid) {
+    refresh(false);
+    void store.probeServerNode(sid);
+  }
+}
+
+async function onServerAdded() {
+  await store.refresh();
+  initSelectedServer();
+}
+
 onMounted(() => {
   initSelectedServer();
+  consumePendingTerminal();
 });
 
 onUnmounted(() => {
@@ -687,7 +692,7 @@ onUnmounted(() => {
   refreshInFlight = false;
   actionSeq += 1;
   clearTimers();
-  if (autoCollapsedForLog) {
+  if (autoCollapsedForDrawer) {
     store.sidebarCollapsed = false;
   }
 });
@@ -695,11 +700,17 @@ onUnmounted(() => {
 
 <template>
   <div class="main monitor-main">
-    <!-- 无服务器空态 -->
+    <!-- 无服务器空态（合并服务器管理入口，直接在此添加首台服务器） -->
     <div v-if="store.loaded && store.servers.length === 0" class="empty-state">
-      <div class="e-title">尚未配置服务器</div>
-      <div class="e-desc">添加 SSH 服务器或宝塔面板后，即可开启实时遥测与服务运维。</div>
-      <button class="btn primary" @click="store.view = { kind: 'servers' }">添加服务器</button>
+      <div class="e-icon">
+        <ServerIcon :size="42" :stroke-width="1.5" />
+      </div>
+      <div class="e-title">尚未添加服务器</div>
+      <div class="e-desc">支持 SSH（密码 / 私钥）与宝塔面板 API 接入，一站式完成发版、端口排障与内置终端运维。</div>
+      <button class="btn primary" @click="showAddServerModal = true">
+        <Plus :size="16" :stroke-width="2.2" />
+        添加服务器
+      </button>
     </div>
 
     <template v-else-if="selectedServerId && currentServer">
@@ -707,10 +718,15 @@ onUnmounted(() => {
       <div class="mon-head">
         <div class="mon-title-group">
           <span class="page-title">{{ currentServer.name }}</span>
-          <span class="tag cyan mono">{{ currentServer.server_type === "bt" ? "BT API" : "SSH" }}</span>
-          <span v-if="snapshot?.is_prod_server" class="tag red mono">PROD</span>
-          <span class="host-txt mono">
-            {{ currentServer.server_type === "bt" ? currentServer.panel_url : `${currentServer.host}:${currentServer.port}` }}
+          <span class="tag cyan mono">{{ isBtServer ? "宝塔 API" : "SSH" }}</span>
+          <span v-if="snapshot?.is_prod_server" class="tag red">生产</span>
+          <span class="host-txt mono">{{ currentHostLabel }}</span>
+          <span
+            v-if="snapshot?.system.os_name || snapshot?.system.hostname"
+            class="os-txt mono"
+            :title="`${snapshot.system.hostname} · ${snapshot.system.os_name}`"
+          >
+            {{ snapshot.system.hostname ? `${snapshot.system.hostname} · ` : "" }}{{ snapshot.system.os_name || "未知系统" }}
           </span>
         </div>
 
@@ -718,7 +734,7 @@ onUnmounted(() => {
           <div v-if="!isBtServer" class="live-seg" role="group" aria-label="实时采样频率">
             <span class="live-indicator" :class="{ active: isLiveStreaming }">
               <i class="live-dot"></i>
-              LIVE
+              实时
             </span>
             <button
               v-for="opt in refreshOptions"
@@ -731,21 +747,30 @@ onUnmounted(() => {
               {{ opt.label }}
             </button>
           </div>
-          <span v-else class="tag gray">宝塔手动采样</span>
+          <span v-else class="tag gray">宝塔按需采样</span>
 
           <button type="button" class="btn ghost sm" :disabled="loading" @click="refresh(false)">
-            <RefreshCw :size="15" :stroke-width="2" class="spin-icon" :class="{ spinning: loading || pulsing }" />
+            <RefreshCw :size="14" :stroke-width="2" class="spin-icon" :class="{ spinning: loading || pulsing }" />
             刷新
           </button>
 
           <button
             type="button"
-            class="btn primary sm"
-            :disabled="acting"
-            @click="serviceModal = { service: null, prefill: null }"
+            class="btn ghost sm"
+            title="编辑当前服务器连接配置"
+            @click="showEditServerModal = true"
           >
-            <Plus :size="15" :stroke-width="2.2" />
-            固定服务
+            <Pencil :size="14" :stroke-width="2" />
+            配置
+          </button>
+
+          <button
+            type="button"
+            class="btn primary sm"
+            @click="openTerminal(null)"
+          >
+            <TerminalIcon :size="15" :stroke-width="2.1" />
+            {{ isBtServer ? "远程控制台" : "SSH 终端" }}
           </button>
         </div>
       </div>
@@ -754,10 +779,11 @@ onUnmounted(() => {
       <div v-if="error" class="result-banner fail">
         <b>✕</b>
         <span style="flex: 1; word-break: break-all">{{ error }}</span>
+        <button class="btn ghost sm" @click="showEditServerModal = true">检查连接配置</button>
         <button class="btn ghost sm" @click="refresh(false)">重试</button>
       </div>
 
-      <!-- 操作执行回显 -->
+      <!-- 操作执行回显（大目录扫描、清理旧备份、服务操作结果） -->
       <div v-if="actionBanner" class="action-banner" :class="actionBanner.ok ? 'ok' : 'fail'">
         <div class="ab-head">
           <b>{{ actionBanner.ok ? "✓" : "✕" }}</b>
@@ -769,7 +795,7 @@ onUnmounted(() => {
             style="margin-left: auto"
             @click="actionBanner.showOutput = !actionBanner.showOutput"
           >
-            {{ actionBanner.showOutput ? "收起" : "输出" }}
+            {{ actionBanner.showOutput ? "收起详情" : "查看输出" }}
           </button>
           <button
             class="link-btn"
@@ -785,80 +811,177 @@ onUnmounted(() => {
       <!-- 首次采样加载 -->
       <div v-if="loading && !snapshot" class="empty-state">
         <div class="loader-ring"></div>
-        <div class="e-title">正在建立遥测连接…</div>
+        <div class="e-title">正在采集服务器真实运行状态…</div>
       </div>
 
       <template v-else-if="snapshot">
-        <!-- 核心遥测舞台：左 60fps 双通道示波器 + 右 2x2 精密数字矩阵 -->
-        <div class="telemetry-stage">
-          <TelemetryOscilloscope
-            :samples="currentSamples"
-            :cpu-current="snapshot.system.cpu_percent"
-            :mem-current="snapshot.system.mem_percent"
-            :live="isLiveStreaming"
-            :interval-sec="autoRefreshSec"
-          />
+        <!-- 紧凑高密度真实排障态势条（无虚高大图，一眼定位瓶颈） -->
+        <div class="ops-kpi-strip">
+          <!-- 1. CPU & 系统负载 -->
+          <div class="ops-kpi-card">
+            <div class="ok-head">
+              <span class="ok-label">CPU 与负载</span>
+              <span class="ok-badge mono">{{ snapshot.system.cpu_cores }} 核 · 运行 {{ fmtUptime(snapshot.system.uptime_secs) }}</span>
+            </div>
+            <div class="ok-main">
+              <span class="ok-val mono" :class="meterClass(snapshot.system.cpu_percent)">
+                {{ snapshot.system.cpu_percent !== null ? `${snapshot.system.cpu_percent.toFixed(1)}%` : "--" }}
+              </span>
+              <span class="ok-sub mono">
+                Load {{ snapshot.system.load_avg.map((v) => v.toFixed(2)).join(" / ") }}
+              </span>
+            </div>
+            <div class="ok-bar">
+              <div
+                class="ok-bar-fill"
+                :class="meterClass(snapshot.system.cpu_percent)"
+                :style="{ width: `${Math.min(100, snapshot.system.cpu_percent ?? 0)}%` }"
+              ></div>
+            </div>
+          </div>
 
-          <div class="kpi-stack">
-            <TelemetryKpiCard
-              label="CPU 负载"
-              :value="snapshot.system.cpu_percent"
-              :badge="`${snapshot.system.cpu_cores} CORES`"
-              :subtitle="`Load ${snapshot.system.load_avg.map((v) => v.toFixed(2)).join(' / ')}`"
-            />
+          <!-- 2. 物理内存 & Swap -->
+          <div class="ops-kpi-card">
+            <div class="ok-head">
+              <span class="ok-label">内存与 Swap</span>
+              <span class="ok-badge mono">
+                {{
+                  snapshot.system.swap_total_mb > 0
+                    ? `Swap ${fmtMemMb(snapshot.system.swap_used_mb)}/${fmtMemMb(snapshot.system.swap_total_mb)}`
+                    : "Swap 未开启"
+                }}
+              </span>
+            </div>
+            <div class="ok-main">
+              <span class="ok-val mono" :class="meterClass(snapshot.system.mem_percent)">
+                {{ snapshot.system.mem_percent.toFixed(1) }}%
+              </span>
+              <span class="ok-sub mono">
+                {{ fmtMemMb(snapshot.system.mem_used_mb) }} / {{ fmtMemMb(snapshot.system.mem_total_mb) }}
+              </span>
+            </div>
+            <div class="ok-bar">
+              <div
+                class="ok-bar-fill"
+                :class="meterClass(snapshot.system.mem_percent)"
+                :style="{ width: `${Math.min(100, snapshot.system.mem_percent)}%` }"
+              ></div>
+            </div>
+          </div>
 
-            <TelemetryKpiCard
-              label="内存占用"
-              :value="snapshot.system.mem_percent"
-              :badge="fmtMemMb(snapshot.system.mem_total_mb)"
-              :subtitle="`${fmtMemMb(snapshot.system.mem_used_mb)} / ${fmtMemMb(snapshot.system.mem_total_mb)}`"
-            />
+          <!-- 3. 实时网络吞吐 & TCP 连接状态 -->
+          <div class="ops-kpi-card">
+            <div class="ok-head">
+              <span class="ok-label">网络吞吐与连接态</span>
+              <span class="ok-badge mono" :class="snapshot.latency_ms >= 500 ? 'text-warn' : 'text-ok'">
+                延迟 {{ snapshot.latency_ms }}ms
+              </span>
+            </div>
+            <div class="ok-net-row mono">
+              <span>↓ <b>{{ fmtNetRate(snapshot.system.net_rx_kbps) }}</b></span>
+              <span>↑ <b>{{ fmtNetRate(snapshot.system.net_tx_kbps) }}</b></span>
+            </div>
+            <div class="ok-tcp-row mono">
+              <span title="活跃已建立 TCP 连接数">ESTAB <b>{{ snapshot.system.tcp.established }}</b></span>
+              <span
+                :class="{ 'text-warn': snapshot.system.tcp.time_wait >= 2000 }"
+                title="TIME_WAIT 连接数（过高可能耗尽临时端口）"
+              >
+                TW <b>{{ snapshot.system.tcp.time_wait }}</b>
+              </span>
+              <span
+                :class="{ 'text-danger': snapshot.system.tcp.close_wait >= 20 }"
+                title="CLOSE_WAIT 连接数（持续偏高通常意味着应用连接未关闭泄漏）"
+              >
+                CW <b>{{ snapshot.system.tcp.close_wait }}</b>
+              </span>
+            </div>
+          </div>
+        </div>
 
-            <TelemetryKpiCard
-              label="系统磁盘"
-              :value="snapshot.system.disk_percent"
-              :badge="snapshot.system.disk_mount || '/'"
-              :subtitle="`${snapshot.system.disk_used_gb.toFixed(1)} / ${snapshot.system.disk_total_gb.toFixed(1)} GB`"
-            />
+        <!-- 全挂载点真实磁盘透视 & 空间救急工具栏 -->
+        <div v-if="displayDisks.length > 0" class="disks-panel">
+          <div class="dp-head">
+            <div class="dp-title">
+              <HardDrive :size="14" :stroke-width="2" />
+              <span>磁盘分区空间（{{ displayDisks.length }}）</span>
+            </div>
+            <div v-if="linkedBackupDirs.length > 0" class="dp-clean-ops">
+              <button
+                v-for="b in linkedBackupDirs"
+                :key="b.remoteDir"
+                type="button"
+                class="btn ghost sm"
+                :disabled="acting"
+                :title="`清理 ${b.remoteDir}/backups 下的历史旧备份（保留最新 ${b.keep} 份）`"
+                @click="onCleanProjectBackups(b.remoteDir, b.projectName, b.keep)"
+              >
+                <Trash2 :size="12" :stroke-width="2" />
+                清理「{{ b.projectName }}」旧备份
+              </button>
+            </div>
+          </div>
 
-            <div class="node-tile">
-              <div class="nt-head">
-                <span class="nt-label">节点态势</span>
-                <span
-                  class="tag mono"
-                  :class="snapshot.latency_ms >= 500 ? 'yellow' : 'green'"
-                  style="font-size: 10px"
-                >
-                  {{ snapshot.latency_ms }}ms
+          <div class="disks-grid">
+            <div
+              v-for="d in displayDisks"
+              :key="d.mount"
+              class="disk-card"
+              :class="{ 'is-hot': d.percent >= 85 }"
+            >
+              <div class="dc-top">
+                <span class="dc-mount mono" :title="d.filesystem ? `${d.filesystem} -> ${d.mount}` : d.mount">
+                  {{ d.mount }}
                 </span>
+                <span class="dc-pct mono" :class="meterClass(d.percent)">{{ d.percent.toFixed(1) }}%</span>
               </div>
-              <div class="nt-nums">
-                <div>
-                  <div class="nt-k">业务进程</div>
-                  <div class="nt-v mono accent">{{ snapshot.active_business_procs }}</div>
-                </div>
-                <div>
-                  <div class="nt-k">监听端口</div>
-                  <div class="nt-v mono">{{ snapshot.total_listening_ports }}</div>
-                </div>
+              <div class="ok-bar">
+                <div
+                  class="ok-bar-fill"
+                  :class="meterClass(d.percent)"
+                  :style="{ width: `${Math.min(100, d.percent)}%` }"
+                ></div>
               </div>
-              <div class="nt-sub mono" :title="`${snapshot.system.hostname} · ${snapshot.system.os_name}`">
-                运行 {{ fmtUptime(snapshot.system.uptime_secs) }} · {{ snapshot.system.os_name || "Linux" }}
+              <div class="dc-foot">
+                <span class="dc-cap mono">
+                  已用 {{ d.used_gb.toFixed(1) }}G / {{ d.total_gb.toFixed(1) }}G（剩 <b>{{ d.avail_gb.toFixed(1) }}G</b>）
+                </span>
+                <div class="dc-actions">
+                  <button
+                    type="button"
+                    class="dc-btn"
+                    :disabled="acting"
+                    :title="`扫描 ${d.mount} 下占用空间最大的目录与 >50MB 大文件`"
+                    @click="onScanDiskLargeDirs(d.mount)"
+                  >
+                    <FolderSearch :size="12" :stroke-width="2" />
+                    扫大目录
+                  </button>
+                  <button
+                    type="button"
+                    class="dc-btn"
+                    :title="`在远程终端打开 ${d.mount}`"
+                    @click="openTerminal(d.mount)"
+                  >
+                    <TerminalIcon :size="12" :stroke-width="2" />
+                    终端
+                  </button>
+                </div>
               </div>
             </div>
           </div>
         </div>
 
-        <!-- 页签切换栏 -->
+        <!-- 页签切换栏 + 快捷端口定位输入框 -->
         <div class="tabs-bar">
           <div class="tabs">
-            <button class="tab-btn" :class="{ active: activeTab === 'services' }" @click="activeTab = 'services'">
-              服务
-              <span class="tab-cnt mono">{{ snapshot.remote_services.length + snapshot.linked_projects.length }}</span>
-            </button>
             <button class="tab-btn" :class="{ active: activeTab === 'processes' }" @click="activeTab = 'processes'">
-              进程
+              运行进程
               <span class="tab-cnt mono">{{ snapshot.active_business_procs }}</span>
+            </button>
+            <button class="tab-btn" :class="{ active: activeTab === 'ports' }" @click="activeTab = 'ports'">
+              端口速查
+              <span class="tab-cnt mono">{{ snapshot.total_listening_ports }}</span>
             </button>
             <button
               v-if="snapshot.has_systemd"
@@ -879,154 +1002,21 @@ onUnmounted(() => {
               <span class="tab-cnt mono">{{ snapshot.docker_containers.length }}</span>
             </button>
           </div>
+
+          <!-- 顶栏右侧快速查端口冲突 -->
+          <div class="quick-port-box">
+            <Search :size="13" :stroke-width="2.1" class="qp-icon" />
+            <input
+              v-model="portQuery"
+              class="qp-input mono"
+              placeholder="查端口号（如 8080）…"
+              @focus="activeTab = 'ports'"
+            />
+          </div>
         </div>
 
-        <!-- Tab 1: 服务 -->
-        <div v-if="activeTab === 'services'" class="tab-pane">
-          <div class="sec-head">
-            <span>固定服务</span>
-            <span class="sec-cnt mono">{{ snapshot.remote_services.length }}</span>
-          </div>
-          <div v-if="snapshot.remote_services.length" class="svc-list">
-            <div v-for="item in snapshot.remote_services" :key="item.service.id" class="svc-card">
-              <div class="svc-left">
-                <div class="svc-title-row">
-                  <span
-                    class="dot"
-                    :class="item.status === 'running' ? 'green pulse' : item.status === 'failed' ? 'red' : 'gray'"
-                  ></span>
-                  <span class="svc-name">{{ item.service.name }}</span>
-                  <span class="tag" :class="categoryMeta[item.service.category]?.tagClass ?? 'gray'">
-                    {{ categoryMeta[item.service.category]?.label ?? item.service.category }}
-                  </span>
-                  <span v-for="port in item.ports" :key="port" class="port-pill mono">:{{ port }}</span>
-                </div>
-                <div class="svc-meta mono">
-                  <span>{{ item.service.match_type }}={{ item.service.match_value }}</span>
-                  <span v-if="item.pids.length">PID {{ item.pids.join(",") }}</span>
-                  <span v-if="item.status === 'running'" class="metric-hl">
-                    CPU {{ item.cpu_percent.toFixed(1) }}% · {{ fmtRssKb(item.rss_kb) }}
-                  </span>
-                </div>
-              </div>
-              <div class="svc-ops">
-                <button class="btn ghost sm" :disabled="acting" @click="openRemoteServiceLog(item)">日志</button>
-                <button
-                  v-if="item.service.category === 'nginx'"
-                  class="btn ghost sm"
-                  :disabled="acting"
-                  @click="onNginxReload"
-                >
-                  重载
-                </button>
-                <button
-                  v-if="item.status !== 'running'"
-                  class="btn primary sm"
-                  :disabled="acting || (!item.service.start_command && item.service.match_type !== 'systemd')"
-                  :title="!item.service.start_command && item.service.match_type !== 'systemd' ? '请先配置启动命令' : ''"
-                  @click="onRemoteServiceOp(item, 'start')"
-                >
-                  启动
-                </button>
-                <button
-                  class="btn ghost sm"
-                  :disabled="
-                    acting ||
-                    (!item.service.restart_command &&
-                      !(item.service.stop_command && item.service.start_command) &&
-                      item.service.match_type !== 'systemd')
-                  "
-                  @click="onRemoteServiceOp(item, 'restart')"
-                >
-                  重启
-                </button>
-                <button
-                  v-if="item.status === 'running'"
-                  class="btn danger-ghost sm"
-                  :disabled="acting || !canStopRemoteService(item).enabled"
-                  :title="canStopRemoteService(item).tip"
-                  @click="onRemoteServiceOp(item, 'stop')"
-                >
-                  停止
-                </button>
-                <button
-                  class="btn ghost sm"
-                  :disabled="acting"
-                  @click="serviceModal = { service: item.service, prefill: null }"
-                >
-                  编辑
-                </button>
-                <button class="btn danger-ghost sm" :disabled="acting" @click="onDeleteRemoteService(item.service)">
-                  移除
-                </button>
-              </div>
-            </div>
-          </div>
-          <div v-else class="panel-empty">暂无固定服务</div>
-
-          <div class="sec-head" style="margin-top: 10px">
-            <span>关联项目</span>
-            <span class="sec-cnt mono">{{ snapshot.linked_projects.length }}</span>
-          </div>
-          <div v-if="snapshot.linked_projects.length" class="svc-list">
-            <div v-for="proj in snapshot.linked_projects" :key="`${proj.project_id}-${proj.env_name}`" class="svc-card">
-              <div class="svc-left">
-                <div class="svc-title-row">
-                  <span
-                    class="dot"
-                    :class="proj.status === 'running' || proj.status === 'nginx_running' ? 'green pulse' : proj.status === 'failed' ? 'red' : 'gray'"
-                  ></span>
-                  <span class="svc-name">{{ proj.project_name }}</span>
-                  <span class="tag blue">{{ proj.env_name === "default" ? "默认" : proj.env_name }}</span>
-                  <span v-if="proj.is_prod" class="tag red">PROD</span>
-                  <span
-                    class="tag"
-                    :class="proj.status === 'running' || proj.status === 'nginx_running' ? 'green' : proj.status === 'failed' ? 'red' : 'gray'"
-                  >
-                    {{
-                      proj.status === "running"
-                        ? "运行中"
-                        : proj.status === "nginx_running"
-                          ? "Nginx"
-                          : proj.status === "failed"
-                            ? "异常"
-                            : "未运行"
-                    }}
-                  </span>
-                  <span v-for="port in proj.ports" :key="port" class="port-pill mono">:{{ port }}</span>
-                </div>
-                <div class="svc-meta mono">
-                  <span>{{ proj.detail }}</span>
-                  <span>{{ proj.remote_dir }}</span>
-                </div>
-              </div>
-              <div class="svc-ops">
-                <button class="btn ghost sm" :disabled="acting" @click="openLinkedProjectLog(proj)">日志</button>
-                <button
-                  v-if="proj.deploy_mode === 'extract'"
-                  class="btn ghost sm"
-                  :disabled="acting"
-                  @click="onNginxReload"
-                >
-                  Nginx 重载
-                </button>
-                <button
-                  class="btn ghost sm"
-                  :disabled="acting || !proj.restart_command"
-                  :title="proj.restart_command || '未配置重启命令'"
-                  @click="onProjectRestart(proj)"
-                >
-                  重启
-                </button>
-                <button class="btn ghost sm" :disabled="acting" @click="pinFromProject(proj)">固定</button>
-              </div>
-            </div>
-          </div>
-          <div v-else class="panel-empty">暂无关联项目</div>
-        </div>
-
-        <!-- Tab 2: 进程 -->
-        <div v-else-if="activeTab === 'processes'" class="tab-pane">
+        <!-- Tab 1: 运行进程 -->
+        <div v-if="activeTab === 'processes'" class="tab-pane">
           <div class="filter-bar">
             <div class="cat-pills">
               <button class="pill" :class="{ active: procCategory === 'all' }" @click="procCategory = 'all'">
@@ -1043,7 +1033,7 @@ onUnmounted(() => {
               </button>
             </div>
             <div class="filter-right">
-              <input v-model="procQuery" class="input sm-input" placeholder="筛选进程 / 端口 / PID…" />
+              <input v-model="procQuery" class="input sm-input" placeholder="筛选进程 / 端口 / 目录 / PID…" />
               <UiCheckbox v-model="showSystemProcs" label="系统进程" />
             </div>
           </div>
@@ -1053,11 +1043,11 @@ onUnmounted(() => {
               <thead>
                 <tr>
                   <th>进程</th>
-                  <th>端口</th>
+                  <th>监听端口</th>
                   <th>PID / 用户</th>
                   <th>CPU / 内存</th>
                   <th>时长</th>
-                  <th style="text-align: right">操作</th>
+                  <th style="text-align: right">排障操作</th>
                 </tr>
               </thead>
               <tbody>
@@ -1078,9 +1068,18 @@ onUnmounted(() => {
                         <span v-if="p.protected" class="tag red">受保护</span>
                       </div>
                     </td>
-                    <td>
+                    <td @click.stop>
                       <div class="port-cell">
-                        <span v-for="port in p.ports" :key="port" class="port-pill mono">:{{ port }}</span>
+                        <button
+                          v-for="port in p.ports"
+                          :key="port"
+                          type="button"
+                          class="port-pill port-btn mono"
+                          :title="`点击在端口速查中定位 :${port}`"
+                          @click="jumpToPortLookup(port)"
+                        >
+                          :{{ port }}
+                        </button>
                         <span v-if="p.ports.length === 0" class="muted">-</span>
                       </div>
                     </td>
@@ -1095,6 +1094,13 @@ onUnmounted(() => {
                     <td class="mono muted">{{ fmtUptime(p.uptime_secs) }}</td>
                     <td class="ops-cell" @click.stop>
                       <button class="btn ghost sm" :disabled="acting" @click="openProcessLog(p)">日志</button>
+                      <button
+                        class="btn ghost sm"
+                        :title="p.cwd ? `打开终端并进入 ${p.cwd}` : '打开远程终端'"
+                        @click="openTerminal(p.cwd || null)"
+                      >
+                        终端
+                      </button>
                       <button
                         v-if="p.category === 'nginx'"
                         class="btn ghost sm"
@@ -1111,25 +1117,28 @@ onUnmounted(() => {
                       >
                         重启
                       </button>
-                      <button class="btn ghost sm" :disabled="acting || p.protected" @click="onProcessSignal(p, 'term')">
+                      <button
+                        class="btn ghost sm"
+                        :disabled="acting || p.protected"
+                        @click="onProcessSignalByPid(p.pid, p.display_name, p.ports, 'term')"
+                      >
                         停止
                       </button>
                       <button
                         class="btn danger-ghost sm"
                         :disabled="acting || p.protected"
-                        @click="onProcessSignal(p, 'kill')"
+                        @click="onProcessSignalByPid(p.pid, p.display_name, p.ports, 'kill')"
                       >
                         强杀
                       </button>
-                      <button class="btn ghost sm" :disabled="acting" @click="pinFromProcess(p)">固定</button>
                     </td>
                   </tr>
                   <tr v-if="expandedPid === p.pid" class="detail-row">
                     <td colspan="6">
                       <div class="detail-box mono">
-                        <div><span class="dk">CMD</span> {{ p.args }}</div>
-                        <div v-if="p.cwd"><span class="dk">CWD</span> {{ p.cwd }}</div>
-                        <div v-if="p.systemd_unit"><span class="dk">UNIT</span> {{ p.systemd_unit }}</div>
+                        <div><span class="dk">启动命令</span> {{ p.args }}</div>
+                        <div v-if="p.cwd"><span class="dk">工作目录</span> {{ p.cwd }}</div>
+                        <div v-if="p.systemd_unit"><span class="dk">服务单元</span> {{ p.systemd_unit }}</div>
                       </div>
                     </td>
                   </tr>
@@ -1138,6 +1147,112 @@ onUnmounted(() => {
             </table>
           </div>
           <div v-else class="panel-empty">无匹配进程</div>
+        </div>
+
+        <!-- Tab 2: 端口占用速查 -->
+        <div v-else-if="activeTab === 'ports'" class="tab-pane">
+          <div class="filter-bar">
+            <div style="display: flex; align-items: center; gap: 8px; flex: 1; min-width: 240px">
+              <input
+                v-model="portQuery"
+                class="input sm-input mono"
+                style="width: 320px; max-width: 100%"
+                placeholder="输入端口号（如 8080、3306、80）、进程名或目录定位占用…"
+              />
+              <button v-if="portQuery" type="button" class="btn ghost sm" @click="portQuery = ''">清空</button>
+            </div>
+            <span class="muted mono" style="font-size: 11.5px">
+              共匹配 {{ filteredPorts.length }} / {{ snapshot.listening_ports.length }} 个监听端口
+            </span>
+          </div>
+
+          <div v-if="filteredPorts.length > 0" class="tbl-wrap">
+            <table class="mon-table">
+              <thead>
+                <tr>
+                  <th>端口</th>
+                  <th>占用进程</th>
+                  <th>PID / 用户</th>
+                  <th>工作目录 / 启动命令</th>
+                  <th style="text-align: right">一键排障</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="b in filteredPorts" :key="`${b.proto}-${b.port}-${b.pid ?? 'na'}`">
+                  <td class="mono">
+                    <div style="display: flex; align-items: center; gap: 6px">
+                      <span class="port-pill mono" style="font-size: 12.5px; font-weight: 700">:{{ b.port }}</span>
+                      <span class="tag gray">{{ b.proto.toUpperCase() }}</span>
+                    </div>
+                    <div class="sub-txt">{{ b.listen_addr }}</div>
+                  </td>
+                  <td>
+                    <div class="p-title-cell">
+                      <span class="tag" :class="categoryMeta[b.category]?.tagClass ?? 'gray'">
+                        {{ categoryMeta[b.category]?.label ?? b.category }}
+                      </span>
+                      <span class="p-main-name mono">{{ b.process_name }}</span>
+                      <span v-if="b.systemd_unit" class="unit-badge mono">{{ b.systemd_unit }}</span>
+                      <span v-if="b.protected" class="tag red">受保护</span>
+                    </div>
+                  </td>
+                  <td class="mono">
+                    <div>{{ b.pid ?? "-" }}</div>
+                    <div class="sub-txt">{{ b.user }}</div>
+                  </td>
+                  <td class="mono" style="max-width: 340px">
+                    <div v-if="b.cwd" class="trunc-line" :title="b.cwd">{{ b.cwd }}</div>
+                    <div v-if="b.args" class="sub-txt trunc-line" :title="b.args">{{ b.args }}</div>
+                    <span v-if="!b.cwd && !b.args" class="muted">-</span>
+                  </td>
+                  <td class="ops-cell">
+                    <button
+                      v-if="b.pid !== null || b.systemd_unit"
+                      class="btn ghost sm"
+                      :disabled="acting"
+                      @click="openPortLog(b)"
+                    >
+                      日志
+                    </button>
+                    <button
+                      class="btn ghost sm"
+                      :title="b.cwd ? `打开终端并进入 ${b.cwd}` : '打开远程终端'"
+                      @click="openTerminal(b.cwd || null)"
+                    >
+                      终端
+                    </button>
+                    <button
+                      v-if="b.systemd_unit && !b.protected"
+                      class="btn ghost sm"
+                      :disabled="acting"
+                      @click="onSystemdOp(b.systemd_unit, 'restart')"
+                    >
+                      重启
+                    </button>
+                    <button
+                      v-if="b.pid !== null"
+                      class="btn ghost sm"
+                      :disabled="acting || b.protected"
+                      @click="onProcessSignalByPid(b.pid, b.process_name, [b.port], 'term')"
+                    >
+                      释放
+                    </button>
+                    <button
+                      v-if="b.pid !== null"
+                      class="btn danger-ghost sm"
+                      :disabled="acting || b.protected"
+                      @click="onProcessSignalByPid(b.pid, b.process_name, [b.port], 'kill')"
+                    >
+                      强杀
+                    </button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div v-else class="panel-empty">
+            {{ portQuery ? `未检测到监听端口「${portQuery}」（该端口当前空闲可用）` : "未采集到监听端口" }}
+          </div>
         </div>
 
         <!-- Tab 3: Systemd -->
@@ -1229,7 +1344,7 @@ onUnmounted(() => {
                   <th>容器</th>
                   <th>镜像</th>
                   <th>状态</th>
-                  <th>端口</th>
+                  <th>端口映射</th>
                   <th style="text-align: right">操作</th>
                 </tr>
               </thead>
@@ -1257,14 +1372,6 @@ onUnmounted(() => {
         </div>
       </template>
 
-      <RemoteServiceModal
-        v-if="serviceModal && selectedServerId"
-        :server-id="selectedServerId"
-        :service="serviceModal.service"
-        :prefill="serviceModal.prefill"
-        @close="serviceModal = null"
-        @saved="refresh(true)"
-      />
       <RemoteLogDrawer
         v-if="logDrawer && currentServer"
         :server-id="currentServer.id"
@@ -1278,32 +1385,62 @@ onUnmounted(() => {
         :save-default="logDrawer.onSaveDefault"
         @close="logDrawer = null"
       />
+
+      <RemoteTerminalDrawer
+        v-if="terminalDrawer && currentServer"
+        :server-id="currentServer.id"
+        :server-name="currentServer.name"
+        :server-type="currentServer.server_type"
+        :host-label="currentHostLabel"
+        :initial-dir="terminalDrawer.initialDir"
+        @close="terminalDrawer = null"
+      />
+
+      <ServerModal
+        v-if="showEditServerModal && currentServer"
+        :server="currentServer"
+        @close="showEditServerModal = false"
+        @saved="onServerEdited"
+      />
     </template>
+
+    <ServerModal
+      v-if="showAddServerModal"
+      :server="null"
+      @close="showAddServerModal = false"
+      @saved="onServerAdded"
+    />
   </div>
 </template>
 
 <style scoped>
 .monitor-main {
-  gap: 14px;
+  gap: 11px;
 }
 
 .mon-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
   flex-wrap: wrap;
   flex-shrink: 0;
 }
 .mon-title-group {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
   min-width: 0;
+  flex-wrap: wrap;
 }
 .host-txt {
   font-size: 11.5px;
+  color: var(--muted);
+}
+.os-txt {
+  font-size: 11px;
   color: var(--faint);
+  max-width: 280px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1311,7 +1448,7 @@ onUnmounted(() => {
 .mon-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   flex-wrap: wrap;
 }
 
@@ -1329,7 +1466,7 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 0 7px 0 7px;
+  padding: 0 7px;
   font-family: var(--mono);
   font-size: 10.5px;
   font-weight: 700;
@@ -1377,69 +1514,223 @@ onUnmounted(() => {
   to { transform: rotate(360deg); }
 }
 
-/* 核心遥测舞台 */
-.telemetry-stage {
+/* 紧凑高密度排障态势条 */
+.ops-kpi-strip {
   display: grid;
-  grid-template-columns: 1.55fr 1fr;
-  gap: 12px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
   flex-shrink: 0;
 }
-@media (max-width: 1080px) {
-  .telemetry-stage {
+@media (max-width: 960px) {
+  .ops-kpi-strip {
     grid-template-columns: 1fr;
   }
 }
 
-.kpi-stack {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 10px;
-}
-
-.node-tile {
+.ops-kpi-card {
   background: var(--panel);
   border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 12px 14px;
+  border-radius: 9px;
+  padding: 10px 13px;
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
-  gap: 7px;
+  gap: 6px;
 }
-.nt-head {
+
+.ok-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
 }
-.nt-label {
+.ok-label {
   font-size: 11px;
   font-weight: 600;
   color: var(--muted);
 }
-.nt-nums {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
+.ok-badge {
+  font-size: 10.5px;
+  color: var(--faint);
+}
+
+.ok-main {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
   gap: 8px;
 }
-.nt-k {
-  font-size: 10px;
-  color: var(--faint);
-}
-.nt-v {
-  font-size: 17px;
+.ok-val {
+  font-size: 18px;
   font-weight: 700;
   color: var(--text);
-  line-height: 1.2;
+  line-height: 1.1;
 }
-.nt-v.accent {
-  color: var(--cyan);
+.ok-val.warn,
+.dc-pct.warn,
+.text-warn {
+  color: var(--yellow);
 }
-.nt-sub {
+.ok-val.danger,
+.dc-pct.danger,
+.text-danger {
+  color: var(--red);
+}
+.text-ok {
+  color: var(--green);
+}
+.ok-sub {
+  font-size: 11px;
+  color: var(--faint);
+}
+
+.ok-bar {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--elev);
+  overflow: hidden;
+}
+.ok-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--cyan);
+  transition: width 0.25s ease;
+}
+.ok-bar-fill.warn {
+  background: var(--yellow);
+}
+.ok-bar-fill.danger {
+  background: var(--red);
+}
+
+.ok-net-row,
+.ok-tcp-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.ok-net-row b {
+  color: var(--text);
+}
+.ok-tcp-row {
   font-size: 10.8px;
   color: var(--faint);
+}
+.ok-tcp-row b {
+  color: var(--text);
+}
+
+/* 全挂载点磁盘面板 */
+.disks-panel {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 10px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.dp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.dp-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--muted);
+}
+.dp-clean-ops {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.disks-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 8px;
+}
+.disk-card {
+  padding: 8px 11px;
+  border-radius: 8px;
+  background: var(--elev);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.disk-card.is-hot {
+  border-color: rgba(244, 63, 94, 0.45);
+  background: rgba(244, 63, 94, 0.05);
+}
+.dc-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.dc-mount {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.dc-pct {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--cyan);
+}
+.dc-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.dc-cap {
+  font-size: 10.5px;
+  color: var(--faint);
+}
+.dc-cap b {
+  color: var(--text);
+}
+.dc-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.dc-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border-light);
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 10.5px;
+  cursor: pointer;
+  transition: color 0.14s, border-color 0.14s;
+}
+.dc-btn:hover:not(:disabled) {
+  color: var(--cyan);
+  border-color: var(--border-accent);
+}
+.dc-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .loader-ring {
@@ -1482,7 +1773,7 @@ onUnmounted(() => {
   font-size: 11.5px;
   white-space: pre-wrap;
   word-break: break-all;
-  max-height: 160px;
+  max-height: 210px;
   overflow-y: auto;
   user-select: text;
 }
@@ -1497,12 +1788,15 @@ onUnmounted(() => {
   font-family: inherit;
 }
 
-/* 页签栏 */
+/* 页签栏与快捷查端口 */
 .tabs-bar {
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  gap: 10px;
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
+  flex-wrap: wrap;
 }
 .tabs {
   display: flex;
@@ -1543,78 +1837,34 @@ onUnmounted(() => {
   color: var(--cyan);
 }
 
-/* NOTE: 外层 .main 为纵向滚动容器，此处自然撑开避免锁死滚动 */
+.quick-port-box {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  margin-bottom: 4px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+}
+.qp-icon {
+  color: var(--faint);
+}
+.qp-input {
+  width: 148px;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 11.5px;
+}
+
 .tab-pane {
   display: flex;
   flex-direction: column;
   gap: 9px;
   flex: none;
   padding-bottom: 14px;
-}
-.sec-head {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 11.8px;
-  font-weight: 700;
-  color: var(--muted);
-}
-.sec-cnt {
-  font-size: 11px;
-  color: var(--faint);
-}
-
-.svc-list {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-}
-.svc-card {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 10px 14px;
-  background: var(--panel);
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  transition: border-color 0.15s;
-}
-.svc-card:hover {
-  border-color: var(--border-light);
-}
-.svc-left {
-  flex: 1;
-  min-width: 0;
-}
-.svc-title-row {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  flex-wrap: wrap;
-}
-.svc-name {
-  font-size: 13px;
-  font-weight: 700;
-  color: var(--text);
-}
-.svc-meta {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  flex-wrap: wrap;
-  font-size: 11px;
-  color: var(--faint);
-  margin-top: 4px;
-}
-.metric-hl {
-  color: var(--cyan);
-}
-.svc-ops {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  flex: none;
-  flex-wrap: wrap;
 }
 
 .filter-bar {
@@ -1643,45 +1893,26 @@ onUnmounted(() => {
   font-weight: 600;
   cursor: pointer;
   font-family: inherit;
-  transition: border-color 0.14s, color 0.14s, background 0.14s;
+  transition: all 0.14s;
 }
 .pill:hover {
-  border-color: var(--border-light);
   color: var(--text);
+  border-color: var(--border-light);
 }
 .pill.active {
   background: var(--cyan-dim);
   border-color: var(--border-accent);
   color: var(--cyan);
 }
-.pill span {
-  font-size: 10.5px;
-  opacity: 0.78;
-}
-
 .filter-right {
   display: flex;
   align-items: center;
   gap: 10px;
 }
 .sm-input {
-  width: 210px;
+  width: 220px;
   padding: 5px 10px;
   font-size: 12px;
-}
-.chk-inline {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  color: var(--muted);
-  cursor: pointer;
-  white-space: nowrap;
-}
-.chk-inline input {
-  width: 13px;
-  height: 13px;
-  accent-color: var(--cyan);
 }
 
 .tbl-wrap {
@@ -1697,19 +1928,20 @@ onUnmounted(() => {
 }
 .mon-table th {
   text-align: left;
-  padding: 8px 12px;
+  padding: 9px 12px;
   font-size: 11px;
   font-weight: 600;
-  color: var(--faint);
-  background: var(--elev);
+  color: var(--muted);
   border-bottom: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.015);
+  white-space: nowrap;
 }
 .mon-table td {
-  padding: 9px 12px;
+  padding: 8px 12px;
   border-bottom: 1px solid var(--border);
   vertical-align: middle;
 }
-.mon-table tr:last-child td {
+.mon-table tbody tr:last-child td {
   border-bottom: none;
 }
 .proc-row {
@@ -1720,12 +1952,12 @@ onUnmounted(() => {
   background: var(--hover);
 }
 .proc-row.sys {
-  opacity: 0.65;
+  opacity: 0.75;
 }
 .p-title-cell {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   flex-wrap: wrap;
 }
 .p-main-name {
@@ -1734,10 +1966,9 @@ onUnmounted(() => {
 }
 .unit-badge {
   font-size: 10.5px;
-  padding: 1px 5px;
+  padding: 1px 6px;
   border-radius: 4px;
   background: var(--elev);
-  border: 1px solid var(--border);
   color: var(--muted);
 }
 .port-cell {
@@ -1747,55 +1978,71 @@ onUnmounted(() => {
   flex-wrap: wrap;
 }
 .port-pill {
-  font-size: 11px;
+  display: inline-block;
   padding: 1px 6px;
   border-radius: 4px;
+  font-size: 11px;
   background: var(--cyan-dim);
   color: var(--cyan);
-  font-weight: 600;
+  border: 1px solid rgba(56, 189, 248, 0.22);
 }
-.cpu-hot {
-  color: var(--yellow);
-  font-weight: 700;
+.port-btn {
+  cursor: pointer;
+  font-family: var(--mono);
+  transition: background 0.12s, border-color 0.12s;
+}
+.port-btn:hover {
+  border-color: var(--cyan);
 }
 .sub-txt {
-  font-size: 10.5px;
+  font-size: 10.8px;
   color: var(--faint);
   margin-top: 2px;
 }
+.trunc-line {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 340px;
+}
 .muted {
-  color: var(--muted);
+  color: var(--faint);
+}
+.cpu-hot {
+  color: var(--red);
+  font-weight: 700;
 }
 .ops-cell {
   text-align: right;
   white-space: nowrap;
 }
-.ops-cell .btn {
-  margin-left: 4px;
+.ops-cell .btn + .btn {
+  margin-left: 5px;
 }
-
 .detail-row td {
-  background: var(--term);
+  background: var(--elev);
   padding: 9px 14px;
 }
 .detail-box {
-  font-size: 11.5px;
-  color: #cbd5e1;
-  line-height: 1.65;
-  user-select: text;
+  font-size: 11.3px;
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
   word-break: break-all;
+  user-select: text;
 }
-.detail-box .dk {
-  color: var(--cyan);
-  font-weight: 700;
-  margin-right: 6px;
-}
-
-.panel-empty {
-  padding: 18px;
-  text-align: center;
+.dk {
+  display: inline-block;
+  min-width: 58px;
   color: var(--faint);
-  font-size: 12.2px;
+  font-weight: 700;
+}
+.panel-empty {
+  padding: 26px 14px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--faint);
   background: var(--panel);
   border: 1px dashed var(--border);
   border-radius: 9px;

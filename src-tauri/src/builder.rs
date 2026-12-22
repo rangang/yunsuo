@@ -8,7 +8,13 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
 static MAVEN_CACHE: OnceLock<Option<String>> = OnceLock::new();
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 #[cfg(windows)]
 const MVN_BIN: &str = "mvn.cmd";
@@ -129,7 +135,10 @@ fn scan_maven() -> Option<String> {
 /// PATH 中是否可直接使用 mvn
 fn mvn_in_path() -> bool {
     #[cfg(windows)]
-    let probe = std::process::Command::new("where.exe").arg("mvn").output();
+    let probe = std::process::Command::new("where.exe")
+        .arg("mvn")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
     #[cfg(not(windows))]
     let probe = std::process::Command::new("which").arg("mvn").output();
     probe.map(|o| o.status.success()).unwrap_or(false)
@@ -186,6 +195,7 @@ pub fn kill_tree(pid: u32) {
         .args(["/F", "/T", "/PID", &pid.to_string()])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
         .status();
     #[cfg(not(windows))]
     let _ = std::process::Command::new("kill")
@@ -232,6 +242,8 @@ fn build_command(dir: &Path, cmd: &str) -> std::io::Result<Command> {
         // 原样传给 cmd /C 并整体包一层引号：
         // 避免 Rust 默认参数转义把引号变成 \"（cmd 不识别），同时兼容带空格路径与 && 等复合命令
         c.raw_arg(format!("/C \"{cmd}\""));
+        // 隐藏控制台窗口，避免 GUI 应用在 Windows 下部署时弹出黑色 cmd 窗口
+        c.creation_flags(CREATE_NO_WINDOW);
         c
     };
     #[cfg(not(windows))]

@@ -1,6 +1,6 @@
 use crate::model::{
-    DeployProfile, HistoryRecord, LocalService, LocalServiceInput, ProfileInput, Project,
-    ProjectInput, RemoteService, RemoteServiceInput, Server, ServerInput,
+    DeployProfile, HistoryPage, HistoryRecord, LocalService, LocalServiceInput, ProfileInput,
+    Project, ProjectInput, RemoteService, RemoteServiceInput, Server, ServerInput,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -15,7 +15,9 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
             auth_type TEXT NOT NULL,
             key_path TEXT,
             has_credential INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+            created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+            pinned INTEGER NOT NULL DEFAULT 0,
+            sort_order INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS project (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -80,6 +82,7 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
             env_vars TEXT NOT NULL DEFAULT '',
             port INTEGER NOT NULL DEFAULT 0,
             jdwp_port INTEGER NOT NULL DEFAULT 0,
+            pinned INTEGER NOT NULL DEFAULT 0,
             sort_order INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
         );
@@ -97,7 +100,8 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
             work_dir TEXT NOT NULL DEFAULT '',
             sort_order INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
-        );",
+        );
+        CREATE INDEX IF NOT EXISTS idx_deploy_record_project_id ON deploy_record(project_id, id DESC);",
     )?;
     // M2 旧库迁移：补齐新增列（已存在则忽略）
     for col in [
@@ -111,10 +115,13 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
         "ALTER TABLE server ADD COLUMN server_type TEXT NOT NULL DEFAULT 'ssh'",
         "ALTER TABLE server ADD COLUMN panel_url TEXT",
         "ALTER TABLE server ADD COLUMN tls_insecure INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE server ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE server ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE project ADD COLUMN source_type TEXT NOT NULL DEFAULT 'source'",
         "ALTER TABLE project ADD COLUMN deploy_mode TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE project ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE project ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE local_service ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE deploy_profile ADD COLUMN strip_root INTEGER NOT NULL DEFAULT 1",
         "ALTER TABLE deploy_profile ADD COLUMN log_path TEXT NOT NULL DEFAULT ''",
     ] {
@@ -163,15 +170,19 @@ fn row_to_server(row: &rusqlite::Row) -> rusqlite::Result<Server> {
         server_type: row.get(9)?,
         panel_url: row.get(10)?,
         tls_insecure: row.get::<_, i64>(11)? != 0,
+        pinned: row.get::<_, i64>(12)? != 0,
+        sort_order: row.get(13)?,
     })
 }
 
 const SERVER_COLS: &str =
-    "id, name, host, port, username, auth_type, key_path, has_credential, created_at, server_type, panel_url, tls_insecure";
+    "id, name, host, port, username, auth_type, key_path, has_credential, created_at, server_type, panel_url, tls_insecure, pinned, sort_order";
 
 pub fn list_servers(conn: &Connection) -> Result<Vec<Server>, String> {
     let mut stmt = conn
-        .prepare(&format!("SELECT {SERVER_COLS} FROM server ORDER BY id"))
+        .prepare(&format!(
+            "SELECT {SERVER_COLS} FROM server ORDER BY pinned DESC, sort_order ASC, id ASC"
+        ))
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([], row_to_server)
@@ -192,14 +203,61 @@ pub fn get_server(conn: &Connection, id: i64) -> Result<Server, String> {
 }
 
 pub fn insert_server(conn: &Connection, input: &ServerInput) -> Result<i64, String> {
+    // 新建服务器默认排在非置顶列表末尾
+    let next_order: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM server WHERE pinned = 0",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(1);
     conn.execute(
-        "INSERT INTO server (name, host, port, username, auth_type, key_path, server_type, panel_url, tls_insecure)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        "INSERT INTO server (name, host, port, username, auth_type, key_path, server_type, panel_url, tls_insecure, pinned, sort_order)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,0,?10)",
         params![input.name, input.host, input.port as i64, input.username, input.auth_type, input.key_path,
-                input.server_type, input.panel_url, input.tls_insecure as i64],
+                input.server_type, input.panel_url, input.tls_insecure as i64, next_order],
     )
     .map_err(|e| e.to_string())?;
     Ok(conn.last_insert_rowid())
+}
+
+/// 切换服务器节点置顶状态：置顶时移至置顶区首位，取消置顶时移至普通区首位
+pub fn toggle_server_pin(conn: &Connection, id: i64, pinned: bool) -> Result<Server, String> {
+    let target_flag = if pinned { 1_i64 } else { 0_i64 };
+    let min_order: Option<i64> = conn
+        .query_row(
+            "SELECT MIN(sort_order) FROM server WHERE pinned = ?1 AND id != ?2",
+            params![target_flag, id],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let next_order = min_order.map(|m| m - 1).unwrap_or(0);
+    let n = conn
+        .execute(
+            "UPDATE server SET pinned = ?1, sort_order = ?2 WHERE id = ?3",
+            params![target_flag, next_order, id],
+        )
+        .map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Err(format!("服务器不存在 (id={id})"));
+    }
+    get_server(conn, id)
+}
+
+/// 批量保存服务器节点排序（按传入 ID 列表顺序写入 sort_order）
+pub fn reorder_servers(conn: &Connection, ordered_ids: &[i64]) -> Result<(), String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    {
+        let mut stmt = tx
+            .prepare("UPDATE server SET sort_order = ?1 WHERE id = ?2")
+            .map_err(|e| e.to_string())?;
+        for (idx, server_id) in ordered_ids.iter().enumerate() {
+            stmt.execute(params![idx as i64, server_id])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 pub fn update_server(conn: &Connection, id: i64, input: &ServerInput) -> Result<(), String> {
@@ -578,6 +636,88 @@ pub fn list_records(conn: &Connection, project_id: Option<i64>) -> Result<Vec<Hi
         .map_err(|e| e.to_string())
 }
 
+/// 分页查询部署历史记录，并同步返回当前筛选条件下的聚合统计
+pub fn list_records_page(
+    conn: &Connection,
+    project_id: Option<i64>,
+    page: u32,
+    page_size: u32,
+) -> Result<HistoryPage, String> {
+    let safe_size = page_size.clamp(1, 100);
+    let requested_page = page.max(1);
+
+    let (total, success_count, avg_duration_ms): (i64, i64, i64) = match project_id {
+        Some(pid) => conn
+            .query_row(
+                "SELECT COUNT(*),
+                        COALESCE(SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END), 0),
+                        COALESCE(CAST(ROUND(AVG(duration_ms)) AS INTEGER), 0)
+                 FROM deploy_record
+                 WHERE project_id = ?1",
+                params![pid],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|e| e.to_string())?,
+        None => conn
+            .query_row(
+                "SELECT COUNT(*),
+                        COALESCE(SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END), 0),
+                        COALESCE(CAST(ROUND(AVG(duration_ms)) AS INTEGER), 0)
+                 FROM deploy_record",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|e| e.to_string())?,
+    };
+
+    // 当筛选条件变化或记录减少导致页码越界时，自动修正到最后一页
+    let total_pages = if total <= 0 {
+        1
+    } else {
+        ((total as u64 + safe_size as u64 - 1) / safe_size as u64).min(u32::MAX as u64) as u32
+    };
+    let effective_page = requested_page.min(total_pages);
+    let offset = (effective_page as i64 - 1) * safe_size as i64;
+
+    let items = if total == 0 {
+        Vec::new()
+    } else {
+        match project_id {
+            Some(pid) => {
+                let sql = format!(
+                    "SELECT {RECORD_COLS} FROM deploy_record WHERE project_id=?1 ORDER BY id DESC LIMIT ?2 OFFSET ?3"
+                );
+                let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![pid, safe_size as i64, offset], row_to_record)
+                    .map_err(|e| e.to_string())?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|e| e.to_string())?
+            }
+            None => {
+                let sql = format!(
+                    "SELECT {RECORD_COLS} FROM deploy_record ORDER BY id DESC LIMIT ?1 OFFSET ?2"
+                );
+                let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![safe_size as i64, offset], row_to_record)
+                    .map_err(|e| e.to_string())?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|e| e.to_string())?
+            }
+        }
+    };
+
+    Ok(HistoryPage {
+        items,
+        total,
+        page: effective_page,
+        page_size: safe_size,
+        success_count,
+        avg_duration_ms,
+    })
+}
+
 pub fn get_record(conn: &Connection, id: i64) -> Result<HistoryRecord, String> {
     conn.query_row(
         &format!("SELECT {RECORD_COLS} FROM deploy_record WHERE id=?1"),
@@ -589,8 +729,35 @@ pub fn get_record(conn: &Connection, id: i64) -> Result<HistoryRecord, String> {
     .ok_or_else(|| format!("记录不存在 (id={id})"))
 }
 
+/// 查询各项目最近一次部署/回滚状态（排除本地「仅打包」记录，避免误覆盖部署状态及 LIMIT 截断）
+pub fn list_latest_deploy_statuses(
+    conn: &Connection,
+) -> Result<std::collections::HashMap<i64, String>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT r.project_id, r.status
+             FROM deploy_record r
+             INNER JOIN (
+                 SELECT project_id, MAX(id) AS max_id
+                 FROM deploy_record
+                 WHERE kind != 'package'
+                 GROUP BY project_id
+             ) latest ON r.id = latest.max_id",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+        .map_err(|e| e.to_string())?;
+    let mut map = std::collections::HashMap::new();
+    for item in rows {
+        let (pid, status) = item.map_err(|e| e.to_string())?;
+        map.insert(pid, status);
+    }
+    Ok(map)
+}
+
 const LOCAL_SERVICE_COLS: &str =
-    "id, name, group_name, work_dir, module_path, run_mode, build_command, run_command, spring_profile, jvm_args, env_vars, port, jdwp_port, sort_order, created_at";
+    "id, name, group_name, work_dir, module_path, run_mode, build_command, run_command, spring_profile, jvm_args, env_vars, port, jdwp_port, pinned, sort_order, created_at";
 
 fn row_to_local_service(row: &rusqlite::Row) -> rusqlite::Result<LocalService> {
     Ok(LocalService {
@@ -607,15 +774,16 @@ fn row_to_local_service(row: &rusqlite::Row) -> rusqlite::Result<LocalService> {
         env_vars: row.get(10)?,
         port: row.get::<_, i64>(11)? as u16,
         jdwp_port: row.get::<_, i64>(12)? as u16,
-        sort_order: row.get(13)?,
-        created_at: row.get(14)?,
+        pinned: row.get::<_, i64>(13)? != 0,
+        sort_order: row.get(14)?,
+        created_at: row.get(15)?,
     })
 }
 
 pub fn list_local_services(conn: &Connection) -> Result<Vec<LocalService>, String> {
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT {LOCAL_SERVICE_COLS} FROM local_service ORDER BY group_name, sort_order, id"
+            "SELECT {LOCAL_SERVICE_COLS} FROM local_service ORDER BY pinned DESC, group_name ASC, sort_order ASC, id ASC"
         ))
         .map_err(|e| e.to_string())?;
     let rows = stmt
@@ -670,11 +838,21 @@ pub fn save_local_service(conn: &Connection, input: &LocalServiceInput) -> Resul
             id
         }
         None => {
+            let next_order = if input.sort_order > 0 {
+                input.sort_order
+            } else {
+                conn.query_row(
+                    "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM local_service WHERE pinned = 0 AND group_name = ?1",
+                    params![input.group_name],
+                    |row| row.get(0),
+                )
+                .unwrap_or(1)
+            };
             conn.execute(
                 "INSERT INTO local_service
                  (name, group_name, work_dir, module_path, run_mode, build_command, run_command,
-                  spring_profile, jvm_args, env_vars, port, jdwp_port, sort_order)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                  spring_profile, jvm_args, env_vars, port, jdwp_port, pinned, sort_order)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,0,?13)",
                 params![
                     input.name,
                     input.group_name,
@@ -688,7 +866,7 @@ pub fn save_local_service(conn: &Connection, input: &LocalServiceInput) -> Resul
                     input.env_vars,
                     input.port as i64,
                     input.jdwp_port as i64,
-                    input.sort_order
+                    next_order
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -696,6 +874,54 @@ pub fn save_local_service(conn: &Connection, input: &LocalServiceInput) -> Resul
         }
     };
     get_local_service(conn, id)
+}
+
+/// 切换本地运行服务置顶状态：置顶时移至置顶区首位，取消置顶时移至原分组首位
+pub fn toggle_local_service_pin(
+    conn: &Connection,
+    id: i64,
+    pinned: bool,
+) -> Result<LocalService, String> {
+    let current = get_local_service(conn, id)?;
+    let target_flag = if pinned { 1_i64 } else { 0_i64 };
+    let min_order: Option<i64> = if pinned {
+        conn.query_row(
+            "SELECT MIN(sort_order) FROM local_service WHERE pinned = 1 AND id != ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?
+    } else {
+        conn.query_row(
+            "SELECT MIN(sort_order) FROM local_service WHERE pinned = 0 AND group_name = ?1 AND id != ?2",
+            params![current.group_name, id],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?
+    };
+    let next_order = min_order.map(|m| m - 1).unwrap_or(0);
+    conn.execute(
+        "UPDATE local_service SET pinned = ?1, sort_order = ?2 WHERE id = ?3",
+        params![target_flag, next_order, id],
+    )
+    .map_err(|e| e.to_string())?;
+    get_local_service(conn, id)
+}
+
+/// 批量保存本地运行服务排序（按传入 ID 列表顺序写入 sort_order）
+pub fn reorder_local_services(conn: &Connection, ordered_ids: &[i64]) -> Result<(), String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    {
+        let mut stmt = tx
+            .prepare("UPDATE local_service SET sort_order = ?1 WHERE id = ?2")
+            .map_err(|e| e.to_string())?;
+        for (idx, service_id) in ordered_ids.iter().enumerate() {
+            stmt.execute(params![idx as i64, service_id])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 pub fn delete_local_service(conn: &Connection, id: i64) -> Result<(), String> {
@@ -1247,5 +1473,160 @@ mod tests {
         assert!(!unpinned_p3.pinned);
         let ids: Vec<i64> = list_projects(&conn).unwrap().into_iter().map(|p| p.id).collect();
         assert_eq!(ids, vec![p3.id, p2.id, p1.id]);
+    }
+
+    #[test]
+    fn list_records_page_supports_pagination_filter_and_stats() {
+        let conn = Connection::open_in_memory().unwrap();
+        init(&conn).unwrap();
+
+        // 空表场景
+        let empty = list_records_page(&conn, None, 1, 10).unwrap();
+        assert_eq!(empty.total, 0);
+        assert_eq!(empty.page, 1);
+        assert_eq!(empty.page_size, 10);
+        assert_eq!(empty.success_count, 0);
+        assert_eq!(empty.avg_duration_ms, 0);
+        assert!(empty.items.is_empty());
+
+        // 插入 25 条记录：项目 1 有 15 条，项目 2 有 10 条
+        for i in 1..=25 {
+            let project_id = if i <= 15 { 1 } else { 2 };
+            let status = if i % 3 == 0 { "failed" } else { "success" };
+            insert_record(
+                &conn,
+                project_id,
+                1,
+                "prod",
+                "deploy",
+                status,
+                "2026-12-22 10:00:00",
+                i * 1000,
+                if status == "failed" { Some("deploy") } else { None },
+                "msg",
+                "deploy.log",
+                None,
+                "/opt/app",
+            )
+            .unwrap();
+        }
+
+        // 第 1 页，每页 10 条：应按 id DESC 返回 25..=16
+        let p1 = list_records_page(&conn, None, 1, 10).unwrap();
+        assert_eq!(p1.total, 25);
+        assert_eq!(p1.page, 1);
+        assert_eq!(p1.items.len(), 10);
+        assert_eq!(p1.items.first().unwrap().id, 25);
+        assert_eq!(p1.items.last().unwrap().id, 16);
+        assert_eq!(p1.success_count, 17); // 25 - 8 (3,6,9,12,15,18,21,24)
+        assert_eq!(p1.avg_duration_ms, 13000); // avg(1..=25) = 13
+
+        // 第 3 页，每页 10 条：应返回 5..=1
+        let p3 = list_records_page(&conn, None, 3, 10).unwrap();
+        assert_eq!(p3.page, 3);
+        assert_eq!(p3.items.len(), 5);
+        assert_eq!(p3.items.first().unwrap().id, 5);
+        assert_eq!(p3.items.last().unwrap().id, 1);
+
+        // 页码越界自动回退至末页
+        let overflow = list_records_page(&conn, None, 99, 10).unwrap();
+        assert_eq!(overflow.page, 3);
+        assert_eq!(overflow.items.len(), 5);
+
+        // 按项目过滤 + 分页
+        let filtered = list_records_page(&conn, Some(1), 2, 10).unwrap();
+        assert_eq!(filtered.total, 15);
+        assert_eq!(filtered.page, 2);
+        assert_eq!(filtered.items.len(), 5);
+        assert!(filtered.items.iter().all(|r| r.project_id == 1));
+        assert_eq!(filtered.success_count, 10); // 15 - 5 (3,6,9,12,15)
+        assert_eq!(filtered.avg_duration_ms, 8000); // avg(1..=15) = 8
+    }
+
+    #[test]
+    fn server_pin_and_reorder() {
+        let conn = Connection::open_in_memory().unwrap();
+        init(&conn).unwrap();
+        let mk = |name: &str| ServerInput {
+            id: None,
+            name: name.into(),
+            host: "10.0.0.1".into(),
+            port: 22,
+            username: "root".into(),
+            auth_type: "password".into(),
+            key_path: None,
+            secret: None,
+            server_type: "ssh".into(),
+            panel_url: None,
+            tls_insecure: false,
+        };
+        let s1 = insert_server(&conn, &mk("node-a")).unwrap();
+        let s2 = insert_server(&conn, &mk("node-b")).unwrap();
+        let s3 = insert_server(&conn, &mk("node-c")).unwrap();
+
+        let pinned_s3 = toggle_server_pin(&conn, s3, true).unwrap();
+        assert!(pinned_s3.pinned);
+        let ids: Vec<i64> = list_servers(&conn).unwrap().into_iter().map(|s| s.id).collect();
+        assert_eq!(ids, vec![s3, s1, s2]);
+
+        reorder_servers(&conn, &[s3, s2, s1]).unwrap();
+        let ids: Vec<i64> = list_servers(&conn).unwrap().into_iter().map(|s| s.id).collect();
+        assert_eq!(ids, vec![s3, s2, s1]);
+
+        let unpinned = toggle_server_pin(&conn, s3, false).unwrap();
+        assert!(!unpinned.pinned);
+        let ids: Vec<i64> = list_servers(&conn).unwrap().into_iter().map(|s| s.id).collect();
+        assert_eq!(ids, vec![s3, s2, s1]);
+    }
+
+    #[test]
+    fn local_service_pin_and_reorder() {
+        let conn = Connection::open_in_memory().unwrap();
+        init(&conn).unwrap();
+        let mk = |name: &str, group: &str| LocalServiceInput {
+            id: None,
+            name: name.into(),
+            group_name: group.into(),
+            work_dir: "D:\\work".into(),
+            module_path: name.into(),
+            run_mode: "maven".into(),
+            build_command: String::new(),
+            run_command: String::new(),
+            spring_profile: "dev".into(),
+            jvm_args: String::new(),
+            env_vars: String::new(),
+            port: 8080,
+            jdwp_port: 0,
+            sort_order: 0,
+        };
+        let a = save_local_service(&conn, &mk("svc-a", "cloud")).unwrap();
+        let b = save_local_service(&conn, &mk("svc-b", "cloud")).unwrap();
+        let c = save_local_service(&conn, &mk("svc-c", "web")).unwrap();
+
+        let pinned_c = toggle_local_service_pin(&conn, c.id, true).unwrap();
+        assert!(pinned_c.pinned);
+        let ids: Vec<i64> = list_local_services(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ids, vec![c.id, a.id, b.id]);
+
+        reorder_local_services(&conn, &[b.id, a.id]).unwrap();
+        let ids: Vec<i64> = list_local_services(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ids, vec![c.id, b.id, a.id]);
+
+        let unpinned_c = toggle_local_service_pin(&conn, c.id, false).unwrap();
+        assert!(!unpinned_c.pinned);
+        let ids: Vec<i64> = list_local_services(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ids, vec![b.id, a.id, c.id]);
     }
 }
