@@ -110,6 +110,8 @@ fn main() {
             commands::save_project,
             commands::clone_project,
             commands::delete_project,
+            commands::toggle_project_pin,
+            commands::reorder_projects,
             commands::detect_project,
             commands::suggest_deploy_profile,
             commands::inspect_package,

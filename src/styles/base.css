@@ -30,7 +30,16 @@
   /* 统一克制的主遥测色：电光冰蓝 + 靛紫辅助通道，异常态才亮琥珀/激光红 */
   --cyan: #38bdf8;
   --cyan-dim: rgba(56, 189, 248, 0.12);
+  --cyan-border: rgba(56, 189, 248, 0.34);
   --cyan-glow: rgba(56, 189, 248, 0.34);
+
+  --orange: #fb923c;
+  --orange-dim: rgba(251, 146, 60, 0.15);
+  --orange-border: rgba(251, 146, 60, 0.38);
+
+  --violet: #c084fc;
+  --violet-dim: rgba(192, 132, 252, 0.15);
+  --violet-border: rgba(192, 132, 252, 0.38);
 
   --blue: #38bdf8;
   --blue-deep: #2563eb;
@@ -81,7 +90,16 @@
 
   --cyan: #0284c7;
   --cyan-dim: rgba(2, 132, 199, 0.1);
+  --cyan-border: rgba(2, 132, 199, 0.28);
   --cyan-glow: rgba(2, 132, 199, 0.22);
+
+  --orange: #ea580c;
+  --orange-dim: rgba(234, 88, 12, 0.11);
+  --orange-border: rgba(234, 88, 12, 0.3);
+
+  --violet: #9333ea;
+  --violet-dim: rgba(147, 51, 234, 0.11);
+  --violet-border: rgba(147, 51, 234, 0.3);
 
   --blue: #0284c7;
   --blue-deep: #1d4ed8;
@@ -269,6 +287,14 @@ textarea:focus-visible {
 .tag.purple {
   background: var(--indigo-dim);
   color: var(--indigo);
+}
+.tag.orange {
+  background: var(--orange-dim);
+  color: var(--orange);
+}
+.tag.violet {
+  background: var(--violet-dim);
+  color: var(--violet);
 }
 
 .btn {

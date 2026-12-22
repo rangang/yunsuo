@@ -16,26 +16,29 @@ const TS_GLOB: &str = "[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]_[0-9][0-9][0-9][
 fn cleanup_extract_backups(keep: i64) -> String {
     let n = keep.max(1);
     format!(
-        "(cd \"$APP_DIR/.backups\" && ls -1t -- *.tar.gz 2>/dev/null || true) | tail -n +{} | while read -r f; do if [ -n \"$f\" ]; then rm -f \"$APP_DIR/.backups/$f\"; fi; done\n",
+        "(cd \"$APP_DIR/.backups\" && ls -1r -- {TS_GLOB}.tar.gz 2>/dev/null || true) | tail -n +{} | while read -r f; do if [ -n \"$f\" ]; then rm -f \"$APP_DIR/.backups/$f\"; fi; done\n",
         n + 1
     )
 }
 
 fn cleanup_file_backups(keep: i64) -> String {
     let n = keep.max(1);
+    // NOTE: 备份使用 cp -p 保留原文件 mtime，不能用 ls -1t（按 mtime 排序）否则回滚后再部署可能误删最新备份，必须按文件名时间戳倒序 ls -1r
     format!(
-        "(cd \"$APP_DIR/.backups\" && ls -1t -- \"${{TARGET}}.\"{TS_GLOB}\".bak\" 2>/dev/null || true) | tail -n +{} | while read -r f; do if [ -n \"$f\" ]; then rm -f \"$APP_DIR/.backups/$f\"; fi; done\n",
+        "(cd \"$APP_DIR/.backups\" && ls -1r -- \"${{TARGET}}.\"{TS_GLOB}\".bak\" 2>/dev/null || true) | tail -n +{} | while read -r f; do if [ -n \"$f\" ]; then rm -f \"$APP_DIR/.backups/$f\"; fi; done\n",
         n + 1
     )
 }
 
-/// 重启命令包装：set +e 执行 → 捕获退出码 → 失败显式报错
+/// 重启命令包装：子 shell + </dev/null 执行 → 捕获退出码 → 失败显式报错
+/// 使用子 shell 可防止重启命令中的 `exit` 跳过后续 DEPLOY_OK 输出；
+/// 重定向 `</dev/null` 可防止重启命令抢读 `sh -s` 的 stdin。
 fn restart_block(restart: &str) -> String {
     if restart.is_empty() {
         return String::new();
     }
     format!(
-        "set +e\n{restart}\nRESTART_CODE=$?\nset -e\n\
+        "set +e\n(\n{restart}\n) </dev/null\nRESTART_CODE=$?\nset -e\n\
          if [ \"$RESTART_CODE\" -ne 0 ]; then echo \"RESTART_FAILED code=$RESTART_CODE\"; exit \"$RESTART_CODE\"; fi\n\
          echo \"[deploy] restart ok\"\n"
     )
@@ -62,7 +65,7 @@ pub fn deploy_script(
     match deploy_kind {
         PreparedDeployKind::Extract { archive_kind } => {
             s.push_str(
-                "if [ -d \"$APP_DIR/$SITE\" ]; then tar -czf \"$APP_DIR/.backups/$TS.tar.gz\" -C \"$APP_DIR\" \"$SITE\"; fi\n\
+                "if [ -d \"$APP_DIR/$SITE\" ]; then tar -czf \"$APP_DIR/.backups/$TS.tar.gz\" -C \"$APP_DIR\" \"$SITE\"; echo \"[deploy] backup created: $TS.tar.gz\"; fi\n\
                  RAW=\"$APP_DIR/.deploy_tmp/$TS/raw\"\n\
                  mkdir -p \"$RAW\"\n",
             );
@@ -110,7 +113,7 @@ pub fn deploy_script(
         PreparedDeployKind::File { target_name } => {
             s.push_str(&format!("TARGET={}\n", q(target_name)));
             s.push_str(
-                "if [ -f \"$APP_DIR/$TARGET\" ]; then cp -p \"$APP_DIR/$TARGET\" \"$APP_DIR/.backups/${TARGET}.$TS.bak\"; fi\n\
+                "if [ -f \"$APP_DIR/$TARGET\" ]; then cp -p \"$APP_DIR/$TARGET\" \"$APP_DIR/.backups/${TARGET}.$TS.bak\"; echo \"[deploy] backup created: ${TARGET}.$TS.bak\"; fi\n\
                  if [ -x \"$APP_DIR/$TARGET\" ]; then chmod +x \"$APP_DIR/.deploy_tmp/$TS/$UPLOAD\"; fi\n\
                  mv -f \"$APP_DIR/.deploy_tmp/$TS/$UPLOAD\" \"$APP_DIR/$TARGET\"\n\
                  rm -rf \"$APP_DIR/.deploy_tmp/$TS\"\n\
@@ -135,15 +138,23 @@ pub fn rollback_script(project: &Project, profile: &DeployProfile, backup_ts: Op
     if project.effective_deploy_mode() == "extract" {
         match backup_ts {
             Some(ts) => s.push_str(&format!("BACKUP={}\n", q(&format!("{ts}.tar.gz")))),
-            None => s.push_str(
-                "BACKUP=$(cd \"$APP_DIR/.backups\" && ls -1t -- *.tar.gz 2>/dev/null | head -n 1 || true)\n",
-            ),
+            None => s.push_str(&format!(
+                "BACKUP=$(cd \"$APP_DIR/.backups\" && ls -1r -- {TS_GLOB}.tar.gz 2>/dev/null | head -n 1 || true)\n\
+                 if [ -z \"$BACKUP\" ]; then\n\
+                   BACKUP=$(cd \"$APP_DIR/.backups\" && ls -1r -- *.tar.gz 2>/dev/null | head -n 1 || true)\n\
+                 fi\n"
+            )),
         }
         s.push_str(
             "if [ -z \"$BACKUP\" ] || [ ! -f \"$APP_DIR/.backups/$BACKUP\" ]; then echo \"NO_BACKUP\"; exit 1; fi\n\
              rm -rf \"$APP_DIR/$SITE.failed\"\n\
              if [ -d \"$APP_DIR/$SITE\" ]; then mv \"$APP_DIR/$SITE\" \"$APP_DIR/$SITE.failed\"; fi\n\
-             tar -xzf \"$APP_DIR/.backups/$BACKUP\" -C \"$APP_DIR\"\n\
+             if ! tar -xzf \"$APP_DIR/.backups/$BACKUP\" -C \"$APP_DIR\"; then\n\
+               rm -rf \"$APP_DIR/$SITE\"\n\
+               if [ -d \"$APP_DIR/$SITE.failed\" ]; then mv \"$APP_DIR/$SITE.failed\" \"$APP_DIR/$SITE\"; fi\n\
+               echo \"[rollback] tar extract failed, restored previous site\" >&2\n\
+               exit 1\n\
+             fi\n\
              rm -rf \"$APP_DIR/$SITE.failed\"\n\
              echo \"[rollback] site restored: $BACKUP\"\n",
         );
@@ -165,10 +176,11 @@ pub fn rollback_script(project: &Project, profile: &DeployProfile, backup_ts: Op
                     ));
                 }
                 None => {
+                    // NOTE: 按文件名时间戳倒序（ls -1r）选取最新备份，避免 cp -p 保留旧 mtime 导致 ls -1t 选错版本
                     s.push_str(&format!(
-                        "BACKUP=$(cd \"$APP_DIR/.backups\" && ls -1t -- \"${{TARGET}}.\"{TS_GLOB}\".bak\" 2>/dev/null | head -n 1 || true)\n\
+                        "BACKUP=$(cd \"$APP_DIR/.backups\" && ls -1r -- \"${{TARGET}}.\"{TS_GLOB}\".bak\" 2>/dev/null | head -n 1 || true)\n\
                          if [ -z \"$BACKUP\" ]; then\n\
-                           BACKUP=$(cd \"$APP_DIR/.backups\" && ls -1t -- app_*.jar 2>/dev/null | head -n 1 || true)\n\
+                           BACKUP=$(cd \"$APP_DIR/.backups\" && ls -1r -- app_*.jar 2>/dev/null | head -n 1 || true)\n\
                          fi\n"
                     ));
                 }
@@ -180,7 +192,7 @@ pub fn rollback_script(project: &Project, profile: &DeployProfile, backup_ts: Op
                     let q_ts = q(ts);
                     s.push_str(&format!(
                         "TS={q_ts}\n\
-                         BACKUP=$(cd \"$APP_DIR/.backups\" && ls -1t -- *\".${{TS}}.bak\" 2>/dev/null | head -n 1 || true)\n\
+                         BACKUP=$(cd \"$APP_DIR/.backups\" && ls -1r -- *\".${{TS}}.bak\" 2>/dev/null | head -n 1 || true)\n\
                          if [ -n \"$BACKUP\" ]; then\n\
                            TARGET=\"${{BACKUP%.${{TS}}.bak}}\"\n\
                          elif [ -f \"$APP_DIR/.backups/app_${{TS}}.jar\" ]; then\n\
@@ -190,12 +202,13 @@ pub fn rollback_script(project: &Project, profile: &DeployProfile, backup_ts: Op
                     ));
                 }
                 None => {
+                    // NOTE: 未指定目标文件名时可能存在多种前缀备份，提取末尾 YYYYMMDD_HHMMSS 时间戳倒序排序，确保选出真正最新的备份
                     s.push_str(&format!(
-                        "BACKUP=$(cd \"$APP_DIR/.backups\" && ls -1t -- *.{TS_GLOB}.bak 2>/dev/null | head -n 1 || true)\n\
+                        "BACKUP=$(cd \"$APP_DIR/.backups\" && ls -1 -- *.{TS_GLOB}.bak 2>/dev/null | sed -n 's/^\\(.*\\)\\.\\({TS_GLOB}\\)\\.bak$/\\2 \\1.\\2.bak/p' | sort -r | head -n 1 | cut -d' ' -f2- || true)\n\
                          if [ -n \"$BACKUP\" ]; then\n\
-                           TARGET=$(printf '%s' \"$BACKUP\" | sed 's/\\.[0-9]\\{{8\\}}_[0-9]\\{{6\\}}\\.bak$//')\n\
+                           TARGET=$(printf '%s' \"$BACKUP\" | sed 's/\\.{TS_GLOB}\\.bak$//')\n\
                          else\n\
-                           BACKUP=$(cd \"$APP_DIR/.backups\" && ls -1t -- app_*.jar 2>/dev/null | head -n 1 || true)\n\
+                           BACKUP=$(cd \"$APP_DIR/.backups\" && ls -1r -- app_*.jar 2>/dev/null | head -n 1 || true)\n\
                            if [ -n \"$BACKUP\" ]; then TARGET=\"app.jar\"; fi\n\
                          fi\n"
                     ));
@@ -240,6 +253,8 @@ mod tests {
             artifact_path: "".into(),
             pre_build_command: None,
             created_at: "".into(),
+            pinned: false,
+            sort_order: 0,
         }
     }
 
@@ -274,7 +289,8 @@ mod tests {
         assert!(s.contains("command -v unzip"));
         assert!(s.contains("python3 -m zipfile -e"));
         assert!(s.contains("__MACOSX"));
-        assert!(s.contains("*.tar.gz"));
+        assert!(s.contains(".tar.gz"));
+        assert!(s.contains("[deploy] backup created:"));
         assert!(s.contains("DEPLOY_OK"));
     }
 
@@ -343,17 +359,42 @@ mod tests {
             dep.contains(ts_glob),
             "cleanup should anchor backup glob to timestamp to avoid app vs app.jar collision: {dep}"
         );
-        assert!(dep.contains("ls -1t --"));
+        assert!(dep.contains("ls -1r --"));
+        assert!(!dep.contains("ls -1t"), "cleanup must not sort by mtime due to cp -p: {dep}");
 
         let rb = rollback_script(&mk_project("package", "file"), &mk_profile("app", true), None);
         assert!(
             rb.contains(ts_glob),
             "rollback latest lookup should anchor to timestamp: {rb}"
         );
-        assert!(rb.contains("ls -1t --"));
+        assert!(rb.contains("ls -1r --"));
+        assert!(!rb.contains("ls -1t"), "rollback must not sort by mtime due to cp -p: {rb}");
         assert!(
             rb.contains("mv -f ") && rb.contains(".rollback_tmp"),
             "file rollback must restore via temp file + atomic mv -f to avoid ETXTBSY: {rb}"
         );
+
+        let rb_extract = rollback_script(&mk_project("frontend", "extract"), &mk_profile("", true), None);
+        assert!(!rb_extract.contains("ls -1t"));
+        assert!(
+            rb_extract.contains("if ! tar -xzf") && rb_extract.contains("mv \"$APP_DIR/$SITE.failed\" \"$APP_DIR/$SITE\""),
+            "extract rollback must restore previous site if tar fails: {rb_extract}"
+        );
+    }
+
+    #[test]
+    fn restart_block_isolates_subshell_and_stdin() {
+        let s = deploy_script(
+            &mk_project("java", "file"),
+            &mk_profile("yjl-system.jar", true),
+            "20261222_114700",
+            "yjl-system.jar",
+            &PreparedDeployKind::File {
+                target_name: "yjl-system.jar".into(),
+            },
+        );
+        assert!(s.contains("(\nsystemctl restart demo\n) </dev/null"));
+        assert!(s.contains("RESTART_FAILED code=$RESTART_CODE"));
+        assert!(s.contains("echo \"DEPLOY_OK\""));
     }
 }

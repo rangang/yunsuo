@@ -65,13 +65,14 @@ async function rollbackTo(r: HistoryRecord) {
     { title: "回滚确认", danger: true }
   );
   if (!ok) return;
+  const prevState = deployStore.snapshotState(r.project_id);
   store.setProjectTarget(r.project_id, r.server_id, r.env_name);
-  deployStore.startRun(r.project_id, "rollback");
+  deployStore.startRun(r.project_id, "rollback", { serverId: r.server_id, envName: r.env_name });
   store.openProject(r.project_id);
   try {
     await api.rollback(r.project_id, r.server_id, r.env_name, r.backup_ref);
   } catch (e) {
-    deployStore.failLocal(r.project_id, e);
+    deployStore.restoreState(r.project_id, prevState);
     await dialogs.alert(String(e), "回滚失败");
   }
 }

@@ -26,10 +26,13 @@ export interface DeployResult {
   message: string;
   duration_ms: number;
   output_path?: string | null;
+  backup_ref?: string | null;
 }
 
 export interface ProjectDeployState {
   mode: "deploy" | "rollback" | "package";
+  serverId: number | null;
+  envName: string | null;
   engineSteps: Record<string, StepState>;
   logs: DeployLogLine[];
   logVersion: number;
@@ -40,11 +43,18 @@ export interface ProjectDeployState {
   elapsed: number;
 }
 
+export interface RunTargetMeta {
+  serverId?: number | null;
+  envName?: string | null;
+}
+
 const MAX_DEPLOY_LOGS = 2000;
 
 function createEmptyState(): ProjectDeployState {
   return {
     mode: "deploy",
+    serverId: null,
+    envName: null,
     engineSteps: {},
     logs: [],
     logVersion: 0,
@@ -105,9 +115,15 @@ export const useDeployStore = defineStore("deploy", () => {
     st.logVersion += 1;
   }
 
-  function startRun(projectId: number, mode: "deploy" | "rollback" | "package") {
+  function startRun(
+    projectId: number,
+    mode: "deploy" | "rollback" | "package",
+    target?: RunTargetMeta
+  ) {
     const st = ensureState(projectId);
     st.mode = mode;
+    st.serverId = target?.serverId ?? null;
+    st.envName = target?.envName ?? null;
     st.engineSteps = {};
     st.logs = [];
     st.logVersion += 1;
@@ -117,6 +133,32 @@ export const useDeployStore = defineStore("deploy", () => {
     st.startedAt = Date.now();
     st.running = true;
     startTickerIfNeeded();
+  }
+
+  /**
+   * 备份当前运行状态快照，避免后端同步拒绝新任务（如并发锁冲突）时覆盖原有失败日志
+   */
+  function snapshotState(projectId: number): ProjectDeployState {
+    const st = ensureState(projectId);
+    return {
+      mode: st.mode,
+      serverId: st.serverId,
+      envName: st.envName,
+      engineSteps: Object.fromEntries(
+        Object.entries(st.engineSteps).map(([k, v]) => [k, { ...v }])
+      ),
+      logs: st.logs.map((l) => ({ ...l })),
+      logVersion: st.logVersion,
+      progress: st.progress ? { ...st.progress } : null,
+      result: st.result ? { ...st.result } : null,
+      running: st.running,
+      startedAt: st.startedAt,
+      elapsed: st.elapsed,
+    };
+  }
+
+  function restoreState(projectId: number, snap: ProjectDeployState) {
+    states[projectId] = snap;
   }
 
   function failLocal(projectId: number, err: unknown) {
@@ -154,6 +196,7 @@ export const useDeployStore = defineStore("deploy", () => {
           message: e.message,
           duration_ms: e.duration_ms,
           output_path: e.output_path ?? null,
+          backup_ref: e.backup_ref ?? null,
         };
         useAppStore().refresh();
         break;
@@ -173,6 +216,8 @@ export const useDeployStore = defineStore("deploy", () => {
     initialized,
     getState,
     startRun,
+    snapshotState,
+    restoreState,
     failLocal,
     pushLog,
     clearState,

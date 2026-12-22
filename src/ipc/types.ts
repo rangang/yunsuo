@@ -42,6 +42,8 @@ export interface Project {
   artifact_path: string;
   pre_build_command: string | null;
   created_at: string;
+  pinned: boolean;
+  sort_order: number;
 }
 
 export interface ProjectInput {
@@ -147,6 +149,7 @@ export type DeployEvent =
       message: string;
       duration_ms: number;
       output_path?: string | null;
+      backup_ref?: string | null;
     };
 
 export interface DeployProfile {

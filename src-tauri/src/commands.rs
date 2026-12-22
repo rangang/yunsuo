@@ -152,6 +152,25 @@ pub fn delete_project(state: State<AppState>, id: i64) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn toggle_project_pin(
+    state: State<AppState>,
+    id: i64,
+    pinned: bool,
+) -> Result<Project, String> {
+    let db = state.db.lock().unwrap();
+    store::toggle_project_pin(&db, id, pinned)
+}
+
+#[tauri::command]
+pub fn reorder_projects(
+    state: State<AppState>,
+    ordered_ids: Vec<i64>,
+) -> Result<(), String> {
+    let db = state.db.lock().unwrap();
+    store::reorder_projects(&db, &ordered_ids)
+}
+
+#[tauri::command]
 pub async fn detect_project(state: State<'_, AppState>, path: String) -> Result<DetectResult, String> {
     let maven_setting = {
         let db = state.db.lock().unwrap();

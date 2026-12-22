@@ -102,6 +102,8 @@ async fn run(host: &str, port: u16, username: &str, auth: Auth<'_>) -> Result<Op
 }
 
 /// 远程执行脚本，收集输出与退出码（部署/回滚/健康检查共用）。
+/// 通过 `sh -s` 从 stdin 传入脚本内容，避免脚本文本暴露在远端 `sh -c` 命令行中，
+/// 从而防止用户重启命令里的 `pkill -f <服务名>` 误杀当前部署进程。
 pub async fn exec_script(
     session: &russh::client::Handle<TestHandler>,
     script: &str,
@@ -109,19 +111,51 @@ pub async fn exec_script(
 ) -> Result<(i32, String), BoxError> {
     let fut = async {
         let mut channel = session.channel_open_session().await?;
-        channel.exec(true, script).await?;
+        channel.exec(true, "sh -s").await?;
+        if !script.is_empty() {
+            channel.data(script.as_bytes()).await?;
+            if !script.ends_with('\n') {
+                channel.data(&b"\n"[..]).await?;
+            }
+        }
+        channel.eof().await?;
+
         let mut out: Vec<u8> = Vec::new();
         let mut code: i32 = -1;
+        let mut exit_signal: Option<String> = None;
         while let Some(msg) = channel.wait().await {
             match msg {
                 russh::ChannelMsg::Data { data } => out.extend_from_slice(&data),
                 russh::ChannelMsg::ExtendedData { data, ext: 1 } => out.extend_from_slice(&data),
                 russh::ChannelMsg::ExitStatus { exit_status } => code = exit_status as i32,
+                russh::ChannelMsg::ExitSignal {
+                    signal_name,
+                    error_message,
+                    ..
+                } => {
+                    let msg = error_message.trim();
+                    exit_signal = Some(if msg.is_empty() {
+                        format!("{signal_name:?}")
+                    } else {
+                        format!("{signal_name:?} ({msg})")
+                    });
+                }
                 russh::ChannelMsg::Close => break,
                 _ => {}
             }
         }
-        Ok::<_, BoxError>((code, String::from_utf8_lossy(&out).into_owned()))
+        let mut output = String::from_utf8_lossy(&out).into_owned();
+        if code == -1 {
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push('\n');
+            }
+            if let Some(sig) = exit_signal {
+                output.push_str(&format!("[ssh] 远程脚本被信号终止: {sig}\n"));
+            } else {
+                output.push_str("[ssh] SSH 通道未返回退出码即关闭（连接可能中途断开）\n");
+            }
+        }
+        Ok::<_, BoxError>((code, output))
     };
     match tokio::time::timeout(Duration::from_secs(timeout_secs), fut).await {
         Ok(r) => r,

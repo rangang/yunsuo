@@ -141,6 +141,37 @@ export const useAppStore = defineStore("app", () => {
     }
   }
 
+  /** 切换项目置顶状态并同步列表顺序 */
+  async function toggleProjectPin(id: number) {
+    const target = projects.value.find((p) => p.id === id);
+    if (!target) return;
+    const nextPinned = !target.pinned;
+    await api.toggleProjectPin(id, nextPinned);
+    projects.value = await api.listProjects();
+  }
+
+  /** 拖拽排序后立即乐观更新列表，并持久化到 SQLite */
+  async function reorderProjects(orderedIds: number[]) {
+    const byId = new Map(projects.value.map((p) => [p.id, p]));
+    const next: Project[] = [];
+    orderedIds.forEach((id, idx) => {
+      const item = byId.get(id);
+      if (item) {
+        next.push({ ...item, sort_order: idx });
+        byId.delete(id);
+      }
+    });
+    for (const rest of byId.values()) {
+      next.push(rest);
+    }
+    projects.value = next;
+    try {
+      await api.reorderProjects(orderedIds);
+    } catch {
+      projects.value = await api.listProjects();
+    }
+  }
+
   return {
     servers,
     projects,
@@ -163,5 +194,7 @@ export const useAppStore = defineStore("app", () => {
     openServerMonitor,
     toggleSidebar,
     updateTelemetrySummary,
+    toggleProjectPin,
+    reorderProjects,
   };
 });

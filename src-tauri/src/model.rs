@@ -60,6 +60,8 @@ pub struct Project {
     pub artifact_path: String,
     pub pre_build_command: Option<String>,
     pub created_at: String,
+    pub pinned: bool,
+    pub sort_order: i64,
 }
 
 impl Project {

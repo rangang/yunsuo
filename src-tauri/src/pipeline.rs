@@ -31,11 +31,12 @@ pub enum DeployEvent {
         duration_ms: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
         output_path: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        backup_ref: Option<String>,
     },
 }
 
 const EVENT: &str = "deploy-event";
-const STEP_ORDER: [&str; 8] = ["prepare", "build", "package", "connect", "upload", "deploy", "verify", "cleanup"];
 
 /// 从设置表读取的流水线行为参数
 pub struct RunSettings {
@@ -265,10 +266,6 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
 
 fn mb(bytes: u64) -> String { format!("{:.1} MB", bytes as f64 / 1048576.0) }
 
-fn step_index(name: &str) -> usize {
-    STEP_ORDER.iter().position(|s| *s == name).unwrap_or(0)
-}
-
 /// 收尾：写日志文件 + 历史记录 + 桌面通知 + Finished 事件
 #[allow(clippy::too_many_arguments)]
 fn finish(
@@ -333,6 +330,7 @@ fn finish(
             message: message.clone(),
             duration_ms,
             output_path: output_path.clone(),
+            backup_ref: backup_ref.map(str::to_string),
         });
     }
     DeployRunOutcome {
@@ -403,10 +401,12 @@ async fn run_with_app(
     let settings = RunSettings::load(&db.lock().unwrap());
     let ctx = Ctx { mask: if settings.log_masking { secret.clone() } else { None }, ..ctx };
     let mut current_step = "prepare".to_string();
+    let mut backup_created = false;
     let result = run_inner(
-        &ctx, &project, &server, secret.as_deref(), &profile, &options, &cancel, &child_pid, &ts, &mut current_step, &settings,
+        &ctx, &project, &server, secret.as_deref(), &profile, &options, &cancel, &child_pid, &ts, &mut current_step, &mut backup_created, &settings,
     ).await;
-    let backup_ref = if step_index(&current_step) >= step_index("deploy") { Some(ts.as_str()) } else { None };
+    // NOTE: 仅在远程脚本实际生成了备份文件时记录 backup_ref，避免首次部署或本地失败误导用户触发回滚
+    let backup_ref = if backup_created { Some(ts.as_str()) } else { None };
     finish(
         &ctx, &db, &log_dir, project.id, &project.name, server.id, &profile.env_name,
         "deploy", &started_at, start, result, &current_step, &format!("deploy_{ts}"), backup_ref, &profile.remote_dir, None,
@@ -470,6 +470,7 @@ async fn run_inner(
     child_pid: &Arc<Mutex<Option<u32>>>,
     ts: &str,
     current_step: &mut String,
+    backup_created: &mut bool,
     settings: &RunSettings,
 ) -> Result<String, String> {
     let local_dir = PathBuf::from(&project.local_path);
@@ -586,16 +587,33 @@ async fn run_inner(
         ctx.log("▶ 远程部署：备份旧版 → 原子替换 → 重启服务", "info");
         let script = scripts::deploy_script(project, profile, ts, &upload_name, &deploy_kind);
         let (code, output) = transport.exec(ctx, &script, 180, cancel)
-            .await.map_err(|e| format!("远程部署执行失败: {e}"))?;
+            .await.map_err(|e| {
+                if e == "已取消" {
+                    ctx.step("deploy", "failed", Some("已取消".into()));
+                    e
+                } else {
+                    ctx.step("deploy", "failed", None);
+                    format!("远程部署执行失败: {e}")
+                }
+            })?;
         for line in output.lines().filter(|l| !l.trim().is_empty()) {
             ctx.log(line, "stdout");
+        }
+        if output.contains("[deploy] backup created:") {
+            *backup_created = true;
         }
         if code != 0 || !output.contains("DEPLOY_OK") {
             ctx.step("deploy", "failed", Some(format!("退出码 {code}")));
             let hint = if output.contains("RESTART_FAILED") {
-                "产物已替换，但重启命令失败：请检查服务器上的服务日志，或回滚恢复旧版本。"
-            } else {
+                if *backup_created {
+                    "产物已替换，但重启命令失败：请检查服务器上的服务日志，或回滚恢复旧版本。"
+                } else {
+                    "产物已部署，但重启命令失败：请检查服务器上的服务日志。"
+                }
+            } else if *backup_created {
                 "旧版本已备份，可一键回滚。"
+            } else {
+                "未生成旧版本备份，请检查远程目录与服务端日志。"
             };
             return Err(format!("远程部署失败（退出码 {code}）。{hint}"));
         }
@@ -748,31 +766,48 @@ async fn run_rollback_with_app(
     let result = async {
         check_cancel(&cancel)?;
         ctx.step("connect", "running", None);
-        let transport = connect_transport(&ctx, &server, secret.as_deref(), &settings).await?;
+        let transport = connect_transport(&ctx, &server, secret.as_deref(), &settings).await.map_err(|e| {
+            ctx.step("connect", "failed", None);
+            e
+        })?;
         ctx.step("connect", "done", None);
 
-        current_step = "rollback".into();
-        ctx.step("rollback", "running", None);
-        let target = backup_ts.clone().unwrap_or_else(|| "最新备份".into());
-        ctx.log(format!("▶ 回滚到 {target}：恢复备份 → 重启服务"), "info");
-        let script = scripts::rollback_script(&project, &profile, backup_ts.as_deref());
-        let (code, output) = transport.exec(&ctx, &script, 180, &cancel)
-            .await.map_err(|e| format!("回滚执行失败: {e}"))?;
-        for line in output.lines().filter(|l| !l.trim().is_empty()) {
-            ctx.log(line, "stdout");
-        }
+        // NOTE: 无论回滚执行成功、失败还是取消，都确保统一断开连接，避免会话泄漏
+        let exec_res = async {
+            check_cancel(&cancel)?;
+            current_step = "rollback".into();
+            ctx.step("rollback", "running", None);
+            let target = backup_ts.clone().unwrap_or_else(|| "最新备份".into());
+            ctx.log(format!("▶ 回滚到 {target}：恢复备份 → 重启服务"), "info");
+            let script = scripts::rollback_script(&project, &profile, backup_ts.as_deref());
+            let (code, output) = transport.exec(&ctx, &script, 180, &cancel)
+                .await.map_err(|e| {
+                    if e == "已取消" {
+                        ctx.step("rollback", "failed", Some("已取消".into()));
+                        e
+                    } else {
+                        ctx.step("rollback", "failed", None);
+                        format!("回滚执行失败: {e}")
+                    }
+                })?;
+            for line in output.lines().filter(|l| !l.trim().is_empty()) {
+                ctx.log(line, "stdout");
+            }
+            if output.contains("NO_BACKUP") {
+                ctx.step("rollback", "failed", None);
+                return Err("没有可用的备份，无法回滚".into());
+            }
+            if code != 0 || !output.contains("DEPLOY_OK") {
+                ctx.step("rollback", "failed", Some(format!("退出码 {code}")));
+                let hint = if output.contains("RESTART_FAILED") { "备份已恢复，但重启命令失败，请检查服务器日志。" } else { "请查看服务端日志。" };
+                return Err(format!("回滚失败（退出码 {code}）。{hint}"));
+            }
+            ctx.step("rollback", "done", None);
+            Ok(format!("已回滚到 {target} 并重启服务。"))
+        }.await;
+
         transport.close().await;
-        if output.contains("NO_BACKUP") {
-            ctx.step("rollback", "failed", None);
-            return Err("没有可用的备份，无法回滚".into());
-        }
-        if code != 0 || !output.contains("DEPLOY_OK") {
-            ctx.step("rollback", "failed", Some(format!("退出码 {code}")));
-            let hint = if output.contains("RESTART_FAILED") { "备份已恢复，但重启命令失败，请检查服务器日志。" } else { "请查看服务端日志。" };
-            return Err(format!("回滚失败（退出码 {code}）。{hint}"));
-        }
-        ctx.step("rollback", "done", None);
-        Ok(format!("已回滚到 {target} 并重启服务。"))
+        exec_res
     }.await;
 
     finish(

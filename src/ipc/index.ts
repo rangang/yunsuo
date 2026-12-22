@@ -127,18 +127,21 @@ const mockProjects: Project[] = [
     local_path: "D:\\projects\\my-vue-app",
     build_command: "npm run build", artifact_path: "dist",
     pre_build_command: null, created_at: "2026-11-18 10:10:00",
+    pinned: false, sort_order: 0,
   },
   {
     id: 2, name: "order-service", type: "java", source_type: "source", deploy_mode: "file",
     local_path: "D:\\projects\\order-service",
     build_command: "mvn -DskipTests package", artifact_path: "target/*.jar",
     pre_build_command: null, created_at: "2026-11-18 10:12:00",
+    pinned: false, sort_order: 1,
   },
   {
     id: 3, name: "gateway-pkg", type: "java", source_type: "package", deploy_mode: "file",
     local_path: "",
     build_command: "", artifact_path: "D:\\packages\\gateway-1.2.0.jar",
     pre_build_command: null, created_at: "2026-12-11 10:00:00",
+    pinned: false, sort_order: 2,
   },
 ];
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -183,7 +186,9 @@ const mockApi = {
   },
   async list_projects(): Promise<Project[]> {
     await delay(80);
-    return [...mockProjects];
+    return [...mockProjects]
+      .sort((a, b) => Number(b.pinned) - Number(a.pinned) || a.sort_order - b.sort_order || a.id - b.id)
+      .map((p) => ({ ...p }));
   },
   async save_project({ input }: { input: ProjectInput }): Promise<Project> {
     await delay(80);
@@ -192,20 +197,30 @@ const mockApi = {
       Object.assign(p, input);
       return { ...p };
     }
+    const maxOrder = mockProjects
+      .filter((x) => !x.pinned)
+      .reduce((acc, x) => Math.max(acc, x.sort_order), 0);
     const p: Project = {
       ...input,
       id: ++mockSeq,
       created_at: new Date().toISOString().slice(0, 19).replace("T", " "),
+      pinned: false,
+      sort_order: maxOrder + 1,
     };
     mockProjects.push(p);
     return { ...p };
   },
   async clone_project({ input }: { sourceId: number; input: ProjectInput; copyProfiles: boolean }): Promise<Project> {
     await delay(80);
+    const maxOrder = mockProjects
+      .filter((x) => !x.pinned)
+      .reduce((acc, x) => Math.max(acc, x.sort_order), 0);
     const p: Project = {
       ...input,
       id: ++mockSeq,
       created_at: new Date().toISOString().slice(0, 19).replace("T", " "),
+      pinned: false,
+      sort_order: maxOrder + 1,
     };
     mockProjects.push(p);
     return { ...p };
@@ -213,6 +228,21 @@ const mockApi = {
   async delete_project({ id }: { id: number }): Promise<void> {
     const i = mockProjects.findIndex((x) => x.id === id);
     if (i >= 0) mockProjects.splice(i, 1);
+  },
+  async toggle_project_pin({ id, pinned }: { id: number; pinned: boolean }): Promise<Project> {
+    const p = mockProjects.find((x) => x.id === id);
+    if (!p) throw new Error(`项目不存在 (id=${id})`);
+    const peers = mockProjects.filter((x) => x.pinned === pinned && x.id !== id);
+    const minOrder = peers.length > 0 ? Math.min(...peers.map((x) => x.sort_order)) : 1;
+    p.pinned = pinned;
+    p.sort_order = peers.length > 0 ? minOrder - 1 : 0;
+    return { ...p };
+  },
+  async reorder_projects({ orderedIds }: { orderedIds: number[] }): Promise<void> {
+    orderedIds.forEach((id, idx) => {
+      const p = mockProjects.find((x) => x.id === id);
+      if (p) p.sort_order = idx;
+    });
   },
   async detect_project({ path }: { path: string }): Promise<DetectResult> {
     await delay(120);
@@ -1025,6 +1055,10 @@ export const api = {
   cloneProject: (sourceId: number, input: ProjectInput, copyProfiles = true) =>
     call<Project>("clone_project", { sourceId, input, copyProfiles }),
   deleteProject: (id: number) => call<void>("delete_project", { id }),
+  toggleProjectPin: (id: number, pinned: boolean) =>
+    call<Project>("toggle_project_pin", { id, pinned }),
+  reorderProjects: (orderedIds: number[]) =>
+    call<void>("reorder_projects", { orderedIds }),
   detectProject: (path: string) => call<DetectResult>("detect_project", { path }),
   suggestDeployProfile: (req: SuggestProfileRequest) =>
     call<SuggestedProfileResult>("suggest_deploy_profile", { req }),

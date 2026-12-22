@@ -292,6 +292,12 @@ function mergeSteps(...names: string[]): StepState {
 }
 
 const uiSteps = computed(() => {
+  if (mode.value === "rollback") {
+    return [
+      { label: "连接服务器", ...mergeSteps("connect") },
+      { label: "恢复备份并重启", ...mergeSteps("rollback") },
+    ];
+  }
   if (mode.value === "package") {
     return [
       { label: "本地构建", ...mergeSteps("prepare", "build") },
@@ -315,6 +321,23 @@ const uiSteps = computed(() => {
   ];
 });
 
+// NOTE: 仅在同目标服务器/环境下、且本次失败部署已在远程生成备份时显示「立即回滚」，防止本地构建失败或切换服务器后误回滚线上版本
+const canRollbackAfterFailure = computed(() => {
+  if (!result.value || result.value.ok || result.value.cancelled || mode.value !== "deploy") {
+    return false;
+  }
+  if (!serverId.value || !remoteDir.value.trim()) {
+    return false;
+  }
+  if (
+    deployState.value.serverId !== serverId.value ||
+    deployState.value.envName !== env.value
+  ) {
+    return false;
+  }
+  return !!result.value.backup_ref;
+});
+
 const typeLabel = computed(() => {
   if (!project.value) return "";
   if (project.value.type === "java") return "Java";
@@ -324,9 +347,9 @@ const typeLabel = computed(() => {
 
 const typeTagClass = computed(() => {
   if (!project.value) return "blue";
-  if (project.value.type === "java") return "purple";
+  if (project.value.type === "java") return "orange";
   if (project.value.type === "frontend") return "blue";
-  return "yellow";
+  return "violet";
 });
 
 const confirmPackageLabel = computed(() => {
@@ -364,7 +387,10 @@ function start() {
 async function doStart() {
   showConfirm.value = false;
   if (!project.value || !serverId.value) return;
-  deployStore.startRun(project.value.id, "deploy");
+  deployStore.startRun(project.value.id, "deploy", {
+    serverId: serverId.value,
+    envName: env.value,
+  });
   try {
     await api.startDeploy(project.value.id, serverId.value, env.value, remoteDir.value.trim(), {
       skip_build: !isPkg.value && skipBuild.value,
@@ -378,7 +404,7 @@ async function doStart() {
 async function doStartPackage(payload: { outputDir: string; packageName: string; skipBuild: boolean }) {
   showPackageModal.value = false;
   if (!project.value) return;
-  deployStore.startRun(project.value.id, "package");
+  deployStore.startRun(project.value.id, "package", { serverId: null, envName: null });
   try {
     await api.startPackage(project.value.id, payload.outputDir, {
       skip_build: payload.skipBuild,
@@ -397,15 +423,23 @@ async function openOutputLocation(path: string) {
   }
 }
 
-async function rollbackLatest() {
-  if (!project.value || !serverId.value) return;
-  const ok = await dialogs.confirm("确定回滚到上一版本？\n将恢复最近一次备份并重启服务。", { title: "回滚确认", danger: true });
+async function rollbackLatest(backupTs: string | null = null) {
+  if (!project.value || !serverId.value || !remoteDir.value.trim()) return;
+  const confirmMsg = backupTs
+    ? `确定回滚到本次部署前的备份（${backupTs}）？\n将恢复该备份并重启服务。`
+    : "确定回滚到上一版本？\n将恢复最近一次备份并重启服务。";
+  const ok = await dialogs.confirm(confirmMsg, { title: "回滚确认", danger: true });
   if (!ok) return;
-  deployStore.startRun(project.value.id, "rollback");
+  const prevState = deployStore.snapshotState(project.value.id);
+  deployStore.startRun(project.value.id, "rollback", {
+    serverId: serverId.value,
+    envName: env.value,
+  });
   try {
-    await api.rollback(project.value.id, serverId.value, env.value, null);
+    await api.rollback(project.value.id, serverId.value, env.value, backupTs);
   } catch (e) {
-    deployStore.failLocal(project.value.id, e);
+    deployStore.restoreState(project.value.id, prevState);
+    await dialogs.alert(String(e), "回滚失败");
   }
 }
 
@@ -569,7 +603,7 @@ onUnmounted(() => {
           <Package :size="15" :stroke-width="2" />
           {{ running && mode === "package" ? "打包中…" : "仅打包" }}
         </button>
-        <button class="btn ghost sm" :disabled="running || !serverId || !remoteDir.trim()" @click="rollbackLatest">
+        <button class="btn ghost sm" :disabled="running || !serverId || !remoteDir.trim()" @click="rollbackLatest(null)">
           <RotateCcw :size="15" :stroke-width="2" />
           {{ running && mode === "rollback" ? "回滚中…" : "回滚" }}
         </button>
@@ -716,15 +750,15 @@ onUnmounted(() => {
         <FolderOpen :size="14" :stroke-width="2" />
         打开所在目录
       </button>
-      <button v-else-if="!result.ok && !result.cancelled && mode === 'deploy'" class="btn danger-ghost sm" style="margin-left: auto" @click="rollbackLatest">立即回滚</button>
-      <span v-if="result.duration_ms" :style="{ marginLeft: (result.ok && mode === 'package' && result.output_path) || (!result.ok && !result.cancelled && mode === 'deploy') ? '8px' : 'auto' }" class="mono">{{ fmtElapsed(result.duration_ms) }}</span>
+      <button v-else-if="canRollbackAfterFailure" class="btn danger-ghost sm" style="margin-left: auto" @click="rollbackLatest(result.backup_ref ?? null)">立即回滚</button>
+      <span v-if="result.duration_ms" :style="{ marginLeft: (result.ok && mode === 'package' && result.output_path) || canRollbackAfterFailure ? '8px' : 'auto' }" class="mono">{{ fmtElapsed(result.duration_ms) }}</span>
     </div>
 
     <div class="terminal" style="flex: 1; min-height: 240px">
       <div class="term-head">
         <span class="dot" :class="running ? 'blue pulse' : logs.length ? 'green' : 'gray'"></span>
         <span class="mono" style="font-weight: 600; letter-spacing: 0.4px">
-          {{ mode === "rollback" && running ? "ROLLBACK STREAM" : mode === "package" ? "PACKAGE STREAM" : "DEPLOY STREAM" }}
+          {{ mode === "rollback" ? "ROLLBACK STREAM" : mode === "package" ? "PACKAGE STREAM" : "DEPLOY STREAM" }}
         </span>
         <span v-if="progress" class="mono" style="margin-left: 10px; font-size: 11px; color: var(--cyan)">
           {{ fmtBytes(progress.uploaded) }} / {{ fmtBytes(progress.total) }}

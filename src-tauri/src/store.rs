@@ -27,7 +27,9 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
             pre_build_command TEXT,
             created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
             source_type TEXT NOT NULL DEFAULT 'source',
-            deploy_mode TEXT NOT NULL DEFAULT ''
+            deploy_mode TEXT NOT NULL DEFAULT '',
+            pinned INTEGER NOT NULL DEFAULT 0,
+            sort_order INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS deploy_profile (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -111,6 +113,8 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
         "ALTER TABLE server ADD COLUMN tls_insecure INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE project ADD COLUMN source_type TEXT NOT NULL DEFAULT 'source'",
         "ALTER TABLE project ADD COLUMN deploy_mode TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE project ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE project ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE deploy_profile ADD COLUMN strip_root INTEGER NOT NULL DEFAULT 1",
         "ALTER TABLE deploy_profile ADD COLUMN log_path TEXT NOT NULL DEFAULT ''",
     ] {
@@ -241,15 +245,19 @@ fn row_to_project(row: &rusqlite::Row) -> rusqlite::Result<Project> {
         created_at: row.get(7)?,
         source_type: row.get(8)?,
         deploy_mode: row.get(9)?,
+        pinned: row.get::<_, i64>(10)? != 0,
+        sort_order: row.get(11)?,
     })
 }
 
 const PROJECT_COLS: &str =
-    "id, name, kind, local_path, build_command, artifact_path, pre_build_command, created_at, source_type, deploy_mode";
+    "id, name, kind, local_path, build_command, artifact_path, pre_build_command, created_at, source_type, deploy_mode, pinned, sort_order";
 
 pub fn list_projects(conn: &Connection) -> Result<Vec<Project>, String> {
     let mut stmt = conn
-        .prepare(&format!("SELECT {PROJECT_COLS} FROM project ORDER BY id"))
+        .prepare(&format!(
+            "SELECT {PROJECT_COLS} FROM project ORDER BY pinned DESC, sort_order ASC, id ASC"
+        ))
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([], row_to_project)
@@ -284,15 +292,62 @@ pub fn save_project(conn: &Connection, input: &ProjectInput) -> Result<Project, 
             id
         }
         None => {
+            // 新建项目默认排在非置顶列表末尾
+            let next_order: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM project WHERE pinned = 0",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap_or(1);
             conn.execute(
-                "INSERT INTO project (name, kind, local_path, build_command, artifact_path, pre_build_command, source_type, deploy_mode) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-                params![input.name, input.kind, input.local_path, input.build_command, input.artifact_path, input.pre_build_command, source_type, input.deploy_mode],
+                "INSERT INTO project (name, kind, local_path, build_command, artifact_path, pre_build_command, source_type, deploy_mode, pinned, sort_order) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,0,?9)",
+                params![input.name, input.kind, input.local_path, input.build_command, input.artifact_path, input.pre_build_command, source_type, input.deploy_mode, next_order],
             )
             .map_err(|e| e.to_string())?;
             conn.last_insert_rowid()
         }
     };
     get_project(conn, id)
+}
+
+/// 切换项目置顶状态：置顶时移至置顶区首位，取消置顶时移至普通区首位，避免视觉跳失
+pub fn toggle_project_pin(conn: &Connection, id: i64, pinned: bool) -> Result<Project, String> {
+    let target_flag = if pinned { 1_i64 } else { 0_i64 };
+    let min_order: Option<i64> = conn
+        .query_row(
+            "SELECT MIN(sort_order) FROM project WHERE pinned = ?1 AND id != ?2",
+            params![target_flag, id],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let next_order = min_order.map(|m| m - 1).unwrap_or(0);
+    let n = conn
+        .execute(
+            "UPDATE project SET pinned = ?1, sort_order = ?2 WHERE id = ?3",
+            params![target_flag, next_order, id],
+        )
+        .map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Err(format!("项目不存在 (id={id})"));
+    }
+    get_project(conn, id)
+}
+
+/// 批量保存项目排序（按传入 ID 列表顺序写入 sort_order）
+pub fn reorder_projects(conn: &Connection, ordered_ids: &[i64]) -> Result<(), String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    {
+        let mut stmt = tx
+            .prepare("UPDATE project SET sort_order = ?1 WHERE id = ?2")
+            .map_err(|e| e.to_string())?;
+        for (idx, project_id) in ordered_ids.iter().enumerate() {
+            stmt.execute(params![idx as i64, project_id])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 pub fn delete_project(conn: &Connection, id: i64) -> Result<(), String> {
@@ -1153,5 +1208,44 @@ mod tests {
         .unwrap();
         let cloned_prof = get_profile(&conn, cloned.id, 2, "prod").unwrap().unwrap();
         assert_eq!(cloned_prof.log_path, "/opt/order/logs/app.log");
+    }
+
+    #[test]
+    fn project_pin_and_reorder_persists_correctly() {
+        let conn = Connection::open_in_memory().unwrap();
+        init(&conn).unwrap();
+
+        let mk = |name: &str, kind: &str| ProjectInput {
+            id: None,
+            name: name.into(),
+            kind: kind.into(),
+            source_type: "source".into(),
+            deploy_mode: "".into(),
+            local_path: format!("D:\\{name}"),
+            build_command: "".into(),
+            artifact_path: "".into(),
+            pre_build_command: None,
+        };
+
+        let p1 = save_project(&conn, &mk("web-a", "frontend")).unwrap();
+        let p2 = save_project(&conn, &mk("java-b", "java")).unwrap();
+        let p3 = save_project(&conn, &mk("web-c", "frontend")).unwrap();
+
+        // 置顶 p3，应排到第一位
+        let pinned_p3 = toggle_project_pin(&conn, p3.id, true).unwrap();
+        assert!(pinned_p3.pinned);
+        let ids: Vec<i64> = list_projects(&conn).unwrap().into_iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec![p3.id, p1.id, p2.id]);
+
+        // 拖拽重排普通区顺序：p2 在 p1 之前
+        reorder_projects(&conn, &[p3.id, p2.id, p1.id]).unwrap();
+        let ids: Vec<i64> = list_projects(&conn).unwrap().into_iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec![p3.id, p2.id, p1.id]);
+
+        // 取消置顶 p3，应排在普通区首位
+        let unpinned_p3 = toggle_project_pin(&conn, p3.id, false).unwrap();
+        assert!(!unpinned_p3.pinned);
+        let ids: Vec<i64> = list_projects(&conn).unwrap().into_iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec![p3.id, p2.id, p1.id]);
     }
 }

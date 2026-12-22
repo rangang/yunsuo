@@ -579,6 +579,8 @@ mod tests {
             artifact_path: artifact_path.into(),
             pre_build_command: None,
             created_at: "".into(),
+            pinned: false,
+            sort_order: 0,
         }
     }
 
