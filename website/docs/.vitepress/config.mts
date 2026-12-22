@@ -5,7 +5,7 @@ import viteCompression from 'vite-plugin-compression'
 import { generateSidebarItems } from './utils/autoSidebar'
 import { tokenizeZh } from './utils/zhTokenizer'
 
-const SITE_URL = 'https://rangang.github.io/yunsuo'
+const SITE_URL = 'https://yunsuo.ggbbx.cn'
 const SITE_TITLE = '云梭 YunSuo'
 const SITE_DESC =
   '面向开发者与 AI Agent 的轻量级一键打包部署桌面工具：构建 → 打包 → SFTP/宝塔上传 → 备份 → 原子替换 → 重启 → 健康检查，失败一键回滚。'
@@ -43,7 +43,7 @@ const sharedSidebar = [
 ]
 
 export default defineConfig({
-  base: '/yunsuo/',
+  base: '/',
   lang: 'zh-CN',
   title: SITE_TITLE,
   description: SITE_DESC,
@@ -56,7 +56,7 @@ export default defineConfig({
   },
 
   head: [
-    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/yunsuo/logo.svg' }],
+    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/logo.svg' }],
     ['link', { rel: 'preconnect', href: 'https://dl.ggbbx.cn', crossorigin: '' }],
     ['meta', { name: 'theme-color', content: '#0ea5e9' }],
     ['meta', { name: 'author', content: '云梭 YunSuo' }],
