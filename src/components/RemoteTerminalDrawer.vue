@@ -148,7 +148,7 @@ function initXterm() {
     fontSize: 13,
     lineHeight: 1.28,
     scrollback: 5000,
-    fontFamily: "'JetBrains Mono', Consolas, 'Courier New', monospace",
+    fontFamily: "'SF Mono', Menlo, Monaco, 'JetBrains Mono', Consolas, 'Courier New', monospace",
     theme: {
       background: "#0b0e14",
       foreground: "#e2e8f0",
@@ -168,6 +168,34 @@ function initXterm() {
   term.loadAddon(fitAddon);
   term.open(termHostEl.value);
   fitAddon.fit();
+
+  // NOTE: 适配 macOS 终端常用快捷键（Cmd+C 有选区复制 / Cmd+V 粘贴 / Cmd+K 清屏）
+  term.attachCustomKeyEventHandler((ev) => {
+    if (ev.type !== "keydown") return true;
+    if (ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+      const k = ev.key.toLowerCase();
+      if (k === "c" && term?.hasSelection()) {
+        void navigator.clipboard?.writeText(term.getSelection()).catch(() => {});
+        return false;
+      }
+      if (k === "v") {
+        void navigator.clipboard
+          ?.readText()
+          .then((text) => {
+            if (text && activeSessionId.value && connStatus.value === "connected") {
+              void api.writeRemoteTerm(activeSessionId.value, text).catch(() => {});
+            }
+          })
+          .catch(() => {});
+        return false;
+      }
+      if (k === "k") {
+        term?.clear();
+        return false;
+      }
+    }
+    return true;
+  });
 
   term.onData((data) => {
     if (activeSessionId.value && connStatus.value === "connected") {

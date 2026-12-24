@@ -61,7 +61,9 @@ fn net_err(e: reqwest::Error) -> String {
 
 impl BtClient {
     pub fn new(panel_url: &str, api_sk: &str, tls_insecure: bool) -> Result<Self, String> {
+        // NOTE: 禁用系统代理（.no_proxy()），避免开发机开启代理软件时无法直连内网宝塔面板
         let http = reqwest::Client::builder()
+            .no_proxy()
             .danger_accept_invalid_certs(tls_insecure)
             .timeout(Duration::from_secs(60))
             .build()
@@ -188,19 +190,24 @@ impl BtClient {
         cancel: &AtomicBool,
     ) -> Result<ExecOutcome, String> {
         let ts = chrono::Local::now().format("%Y%m%d_%H%M%S%.3f");
+        // NOTE: 使用每次执行唯一的 nonce 哨兵，防止业务日志恰好包含 YUNSUO_EXIT=0 伪造成功
+        let nonce = format!("{:x}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0));
+        // NOTE: 使用 day-n (where1=365) 替代 minute-n (30)，即便客户端断网或崩溃未能及时 DelCrontab，也不会每 30 分钟重复触发线上重启
         let add = self.call("crontab", vec![
             ("action", "AddCrontab".into()),
             ("name", format!("yunsuo-{ts}")),
-            ("type", "minute-n".into()),
-            ("where1", "30".into()),
+            ("type", "day-n".into()),
+            ("where1", "365".into()),
+            ("hour", "3".into()),
+            ("minute", "59".into()),
             ("sType", "toShell".into()),
-            ("sBody", wrap_script(script)),
+            ("sBody", wrap_script_with_nonce(script, &nonce)),
         ]).await?;
         let id = match add["id"].as_i64() {
             Some(id) => id,
             None => return Err(format!("面板未返回计划任务 id，任务 yunsuo-{ts} 可能已创建，请到面板计划任务手动删除")),
         };
-        let run = self.run_task(id, timeout_secs, cancel).await;
+        let run = self.run_task(id, timeout_secs, cancel, &nonce).await;
         let cleanup_warning = match self.call("crontab", vec![
             ("action", "DelCrontab".into()),
             ("id", id.to_string()),
@@ -218,7 +225,13 @@ impl BtClient {
         Ok(ExecOutcome { code, output, cleanup_warning })
     }
 
-    async fn run_task(&self, id: i64, timeout_secs: u64, cancel: &AtomicBool) -> Result<(i32, String), String> {
+    async fn run_task(
+        &self,
+        id: i64,
+        timeout_secs: u64,
+        cancel: &AtomicBool,
+        nonce: &str,
+    ) -> Result<(i32, String), String> {
         let run = self.call("crontab", vec![
             ("action", "StartTask".into()),
             ("id", id.to_string()),
@@ -239,13 +252,20 @@ impl BtClient {
                 ("id", id.to_string()),
             ]).await {
                 Ok(v) => v,
-                // 任务刚触发、日志尚未生成时面板返回 status:false「当前日志为空!」，属未就绪而非失败
-                Err(e) if e.contains("日志为空") => { last_raw = e; continue; }
+                // 任务刚触发、日志尚未生成时中文宝塔返回「日志为空」，英文 aaPanel 返回含 empty/no log，属未就绪而非失败
+                Err(e)
+                    if e.contains("日志为空")
+                        || e.to_lowercase().contains("empty")
+                        || e.to_lowercase().contains("no log") =>
+                {
+                    last_raw = e;
+                    continue;
+                }
                 Err(e) => return Err(e),
             };
             let msg = v["msg"].as_str().unwrap_or("");
             last_raw = msg.to_string();
-            if let Some(r) = parse_exit(msg) {
+            if let Some(r) = parse_exit_with_nonce(msg, nonce) {
                 return Ok(r);
             }
         }
@@ -269,14 +289,48 @@ impl BtClient {
             .multipart(form)
             .timeout(Duration::from_secs(600))
             .send().await.map_err(net_err)?;
+        let status = resp.status();
         let text = resp.text().await.map_err(net_err)?;
-        let v: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|_| "面板上传返回非 JSON".to_string())?;
+        let v: serde_json::Value = serde_json::from_str(&text).map_err(|_| {
+            let head: String = text.chars().take(120).collect();
+            format!("面板上传返回非 JSON (HTTP {status}): {head}")
+        })?;
         if v["status"].as_bool() == Some(false) {
             return Err(friendly(v["msg"].as_str().unwrap_or("上传失败")));
         }
         Ok(())
     }
+}
+
+/// 带随机 nonce 的包装脚本，防止业务输出伪造哨兵
+pub fn wrap_script_with_nonce(script: &str, nonce: &str) -> String {
+    format!(
+        "echo YUNSUO_BEGIN_{nonce}\n(\n{}\n)\necho \"YUNSUO_EXIT_{nonce}=$?\"\n",
+        script.trim_end()
+    )
+}
+
+pub fn parse_exit_with_nonce(log: &str, nonce: &str) -> Option<(i32, String)> {
+    let begin_mark = format!("YUNSUO_BEGIN_{nonce}");
+    let exit_prefix = format!("YUNSUO_EXIT_{nonce}=");
+    let mut inside = false;
+    let mut lines: Vec<&str> = Vec::new();
+    for line in log.lines() {
+        let t = line.trim();
+        if !inside {
+            if t == begin_mark {
+                inside = true;
+            }
+            continue;
+        }
+        if let Some(code_str) = t.strip_prefix(&exit_prefix) {
+            if let Ok(code) = code_str.trim().parse::<i32>() {
+                return Some((code, lines.join("\n")));
+            }
+        }
+        lines.push(line);
+    }
+    None
 }
 
 /// 子 shell 隔离原脚本的 set -e / exit；首尾标记用于从面板日志中截取脚本输出与退出码
@@ -356,9 +410,7 @@ fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
-pub fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
+pub use crate::shell_util::sh_quote;
 
 pub fn part_name(upload_name: &str, index: u64) -> String {
     format!("{upload_name}.part{:04}", index + 1)

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, reactive, ref } from "vue";
 import { api, pickDirectory } from "@/ipc";
+import { isMac } from "@/platform";
 import type { LocalRunMode, LocalService, LocalServiceInput } from "@/ipc/types";
 import { useDialogs } from "@/stores/dialogs";
 import UiDialog from "@/components/ui/UiDialog.vue";
@@ -253,7 +254,7 @@ async function remove() {
         <div class="field full">
           <label>工作目录（父项目根目录）<span class="req">*</span></label>
           <div class="input-wrap">
-            <input v-model="form.work_dir" class="input mono" placeholder="D:\projects\my-cloud" />
+            <input v-model="form.work_dir" class="input mono" :placeholder="isMac ? '/Users/you/projects/my-cloud' : 'D:\\projects\\my-cloud'" />
             <button type="button" class="btn ghost sm" @click="browseDir">选择目录</button>
           </div>
         </div>

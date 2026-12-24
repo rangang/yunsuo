@@ -20,7 +20,7 @@ import { api, autostart, isTauri } from "@/ipc";
 import { useDialogs } from "@/stores/dialogs";
 import { useUpdaterStore } from "@/stores/updater";
 import { applyTheme } from "@/theme";
-import { credStore, osName } from "@/platform";
+import { credStore, isMac, osName } from "@/platform";
 import { CHANGELOG_ENTRIES, findChangelogByVersion } from "@/utils/changelog";
 import logoUrl from "@/assets/logo.png";
 import ReleaseNotesView from "@/components/ReleaseNotesView.vue";
@@ -214,23 +214,61 @@ async function cleanLogs() {
 const hours = Array.from({ length: 24 }, (_, i) => i);
 
 onMounted(async () => {
-  theme.value = await api.getSetting("theme", "dark");
-  autoCheckUpdate.value = (await api.getSetting("auto_check_update", "1")) === "1";
-  closeToTray.value = (await api.getSetting("close_to_tray", "1")) === "1";
-  backupKeep.value = Number(await api.getSetting("default_backup_keep", "3")) || 3;
-  autoHealth.value = (await api.getSetting("auto_health_check", "1")) === "1";
-  uploadRetry.value = await api.getSetting("upload_retry", "2");
-  sshTimeout.value = await api.getSetting("ssh_timeout", "10");
-  mavenPath.value = await api.getSetting("maven_path", "");
-  notifySuccess.value = (await api.getSetting("notify_success", "1")) === "1";
-  notifyFailure.value = (await api.getSetting("notify_failure", "1")) === "1";
-  notifyDesktopMode.value = await api.getSetting("notify_desktop_mode", "always");
-  notifySoundMode.value = await api.getSetting("notify_sound_mode", "default");
-  notifyFlashTaskbar.value = (await api.getSetting("notify_flash_taskbar", "1")) === "1";
-  quietStart.value = Number(await api.getSetting("quiet_start", "0"));
-  quietEnd.value = Number(await api.getSetting("quiet_end", "0"));
-  logMasking.value = (await api.getSetting("log_masking", "1")) === "1";
-  try { autoStart.value = await autostart.isEnabled(); } catch { /* 忽略 */ }
+  // 并发拉取所有设置项，替代原先 16 次串行 IPC 往返
+  const [
+    vTheme,
+    vAutoCheck,
+    vCloseTray,
+    vBackupKeep,
+    vAutoHealth,
+    vUploadRetry,
+    vSshTimeout,
+    vMavenPath,
+    vNotifySuccess,
+    vNotifyFailure,
+    vNotifyDesktopMode,
+    vNotifySoundMode,
+    vNotifyFlashTaskbar,
+    vQuietStart,
+    vQuietEnd,
+    vLogMasking,
+    vAutoStart,
+  ] = await Promise.all([
+    api.getSetting("theme", "dark"),
+    api.getSetting("auto_check_update", "1"),
+    api.getSetting("close_to_tray", "1"),
+    api.getSetting("default_backup_keep", "3"),
+    api.getSetting("auto_health_check", "1"),
+    api.getSetting("upload_retry", "2"),
+    api.getSetting("ssh_timeout", "10"),
+    api.getSetting("maven_path", ""),
+    api.getSetting("notify_success", "1"),
+    api.getSetting("notify_failure", "1"),
+    api.getSetting("notify_desktop_mode", "always"),
+    api.getSetting("notify_sound_mode", "default"),
+    api.getSetting("notify_flash_taskbar", "1"),
+    api.getSetting("quiet_start", "0"),
+    api.getSetting("quiet_end", "0"),
+    api.getSetting("log_masking", "1"),
+    autostart.isEnabled().catch(() => false),
+  ]);
+  theme.value = vTheme;
+  autoCheckUpdate.value = vAutoCheck === "1";
+  closeToTray.value = vCloseTray === "1";
+  backupKeep.value = Number(vBackupKeep) || 3;
+  autoHealth.value = vAutoHealth === "1";
+  uploadRetry.value = vUploadRetry;
+  sshTimeout.value = vSshTimeout;
+  mavenPath.value = vMavenPath;
+  notifySuccess.value = vNotifySuccess === "1";
+  notifyFailure.value = vNotifyFailure === "1";
+  notifyDesktopMode.value = vNotifyDesktopMode;
+  notifySoundMode.value = vNotifySoundMode;
+  notifyFlashTaskbar.value = vNotifyFlashTaskbar === "1";
+  quietStart.value = Number(vQuietStart);
+  quietEnd.value = Number(vQuietEnd);
+  logMasking.value = vLogMasking === "1";
+  autoStart.value = vAutoStart;
 });
 </script>
 
@@ -330,8 +368,16 @@ onMounted(async () => {
           <div class="set-row">
             <div style="flex: 1">
               <div class="r-label">Maven 路径（可选）</div>
-              <div class="r-desc">留空自动探测：PATH → MAVEN_HOME → IDEA 内置 Maven；也可填 mvn.cmd 完整路径</div>
-              <input v-model="mavenPath" class="input mono" style="margin-top: 8px" placeholder="如 D:\software\IntelliJ IDEA 2026.2\plugins\maven-plugin\lib\maven3\bin\mvn.cmd" @change="set('maven_path', mavenPath.trim())" />
+              <div class="r-desc">
+                留空自动探测：PATH → MAVEN_HOME → IDEA 内置 Maven；也可填 {{ isMac ? "mvn" : "mvn.cmd" }} 完整路径
+              </div>
+              <input
+                v-model="mavenPath"
+                class="input mono"
+                style="margin-top: 8px"
+                :placeholder="isMac ? '如 /opt/homebrew/bin/mvn 或 /Applications/IntelliJ IDEA.app/.../bin/mvn' : '如 D:\\software\\IntelliJ IDEA 2026.2\\plugins\\maven-plugin\\lib\\maven3\\bin\\mvn.cmd'"
+                @change="set('maven_path', mavenPath.trim())"
+              />
             </div>
           </div>
         </div>
@@ -406,8 +452,10 @@ onMounted(async () => {
 
             <div class="set-row">
               <div>
-                <div class="r-label">后台任务栏高亮提醒</div>
-                <div class="r-desc">窗口未聚焦时闪烁任务栏图标，避免系统勿扰模式漏看结果</div>
+                <div class="r-label">{{ isMac ? "后台 Dock 图标跳动提醒" : "后台任务栏高亮提醒" }}</div>
+                <div class="r-desc">
+                  {{ isMac ? "窗口未聚焦时弹跳 Dock 图标，避免专注模式下漏看结果" : "窗口未聚焦时闪烁任务栏图标，避免系统勿扰模式漏看结果" }}
+                </div>
               </div>
               <div class="r-ctrl">
                 <UiSwitch
@@ -500,7 +548,12 @@ onMounted(async () => {
             <div class="r-ctrl"><UiSwitch v-model="logMasking" @change="(v) => set('log_masking', v ? '1' : '0')" /></div>
           </div>
           <div class="set-row">
-            <div><div class="r-label">日志保存目录</div><div class="r-desc mono" style="font-size: 11px">%APPDATA%\com.deploypilot.app\logs</div></div>
+            <div>
+              <div class="r-label">日志保存目录</div>
+              <div class="r-desc mono" style="font-size: 11px">
+                {{ isMac ? "~/Library/Application Support/com.deploypilot.app/logs" : "%APPDATA%\\com.deploypilot.app\\logs" }}
+              </div>
+            </div>
             <div class="r-ctrl"><button class="btn ghost sm" @click="api.openLogDir()">打开目录</button></div>
           </div>
           <div class="set-row">

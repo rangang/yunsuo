@@ -1,12 +1,14 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from "vue";
+import { computed, defineAsyncComponent, onUnmounted, ref, watch } from "vue";
 import Sortable from "sortablejs";
 import {
+  Check,
   CheckCircle2,
   CircleSlash,
   Coffee,
   Copy,
   Globe,
+  ListChecks,
   Loader2,
   MoreVertical,
   Package,
@@ -17,6 +19,7 @@ import {
   PlugZap,
   Plus,
   RefreshCw,
+  Rocket,
   ScrollText,
   Server as ServerIcon,
   Settings2,
@@ -24,6 +27,7 @@ import {
   Terminal,
   Trash2,
   Upload,
+  X,
   XCircle,
 } from "lucide-vue-next";
 import {
@@ -39,10 +43,11 @@ import type { Project, Server } from "@/ipc/types";
 import { useAppStore, type ServerNodeState } from "@/stores/app";
 import { useDeployStore } from "@/stores/deploy";
 import { useDialogs } from "@/stores/dialogs";
-import ProjectModal from "@/components/ProjectModal.vue";
-import ServerModal from "@/components/ServerModal.vue";
-import ConfigShareModal from "@/components/ConfigShareModal.vue";
-import ConfigImportModal from "@/components/ConfigImportModal.vue";
+const ProjectModal = defineAsyncComponent(() => import("@/components/ProjectModal.vue"));
+const ServerModal = defineAsyncComponent(() => import("@/components/ServerModal.vue"));
+const ConfigShareModal = defineAsyncComponent(() => import("@/components/ConfigShareModal.vue"));
+const ConfigImportModal = defineAsyncComponent(() => import("@/components/ConfigImportModal.vue"));
+const BatchDeployModal = defineAsyncComponent(() => import("@/components/BatchDeployModal.vue"));
 
 const store = useAppStore();
 const deployStore = useDeployStore();
@@ -357,6 +362,69 @@ const cloningProject = ref<Project | null>(null);
 const sharingProject = ref<Project | null>(null);
 const showImportModal = ref(false);
 
+/* ==================== 批量同时并发部署 ==================== */
+const batchMode = ref(false);
+const selectedProjectIds = ref<number[]>([]);
+const showBatchModal = ref(false);
+
+const selectableProjects = computed(() =>
+  store.projects.filter((p) => !isProjectRunning(p.id))
+);
+
+const selectedProjects = computed(() => {
+  const idSet = new Set(selectedProjectIds.value);
+  return store.projects.filter((p) => idSet.has(p.id));
+});
+
+const allSelectableChecked = computed(() => {
+  if (selectableProjects.value.length === 0) return false;
+  const idSet = new Set(selectedProjectIds.value);
+  return selectableProjects.value.every((p) => idSet.has(p.id));
+});
+
+function toggleBatchMode() {
+  batchMode.value = !batchMode.value;
+  selectedProjectIds.value = [];
+  showBatchModal.value = false;
+}
+
+function exitBatchMode() {
+  batchMode.value = false;
+  selectedProjectIds.value = [];
+  showBatchModal.value = false;
+}
+
+function isProjectSelected(id: number): boolean {
+  return selectedProjectIds.value.includes(id);
+}
+
+function toggleProjectSelect(id: number) {
+  if (isProjectRunning(id)) return;
+  if (selectedProjectIds.value.includes(id)) {
+    selectedProjectIds.value = selectedProjectIds.value.filter((x) => x !== id);
+  } else {
+    selectedProjectIds.value = [...selectedProjectIds.value, id];
+  }
+}
+
+function toggleSelectAllProjects() {
+  if (allSelectableChecked.value) {
+    selectedProjectIds.value = [];
+  } else {
+    selectedProjectIds.value = selectableProjects.value.map((p) => p.id);
+  }
+}
+
+function onBatchStarted(startedIds: number[]) {
+  exitBatchMode();
+  if (
+    startedIds.length > 0 &&
+    !(store.view.kind === "project" && store.view.id !== null && startedIds.includes(store.view.id))
+  ) {
+    store.openProject(startedIds[0]);
+  }
+}
+
 function onMenuOpenChange(projectId: number, open: boolean) {
   if (open) {
     openMenuProjectId.value = projectId;
@@ -526,7 +594,7 @@ function setGroupContainerEl(key: "pinned" | "normal", el: unknown) {
     draggable: ".ctx-project-item",
     filter: ".ctx-more-btn",
     preventOnFilter: false,
-    disabled: openMenuProjectId.value !== null,
+    disabled: openMenuProjectId.value !== null || batchMode.value,
     ghostClass: "ctx-drag-ghost",
     chosenClass: "ctx-drag-chosen",
     fallbackClass: "ctx-drag-fallback",
@@ -566,10 +634,16 @@ function setGroupContainerEl(key: "pinned" | "normal", el: unknown) {
   sortableMap.set(key, { el, instance });
 }
 
-watch(openMenuProjectId, (id) => {
-  const disabled = id !== null;
+watch([openMenuProjectId, batchMode], ([id, inBatch]) => {
+  const disabled = id !== null || inBatch;
   for (const entry of sortableMap.values()) {
     entry.instance.option("disabled", disabled);
+  }
+});
+
+watch(mode, (m) => {
+  if (m !== "project" && batchMode.value) {
+    exitBatchMode();
   }
 });
 
@@ -582,6 +656,10 @@ watch(openMenuServerId, (id) => {
 
 function onProjectClick(id: number) {
   if (suppressNextClick) return;
+  if (batchMode.value) {
+    toggleProjectSelect(id);
+    return;
+  }
   store.openProject(id);
   if (typeof deployStore.markSeen === "function") {
     deployStore.markSeen(id);
@@ -809,14 +887,57 @@ onUnmounted(() => {
             {{ store.projects.length }}
           </span>
         </span>
+        <div class="ctx-head-actions">
+          <button
+            v-if="store.projects.length >= 2"
+            type="button"
+            class="ctx-add"
+            :class="{ 'is-active': batchMode }"
+            :title="batchMode ? '退出批量部署' : '批量同时部署'"
+            :aria-label="batchMode ? '退出批量部署' : '批量同时部署'"
+            @click="toggleBatchMode"
+          >
+            <X v-if="batchMode" :size="15" :stroke-width="2.2" />
+            <ListChecks v-else :size="15" :stroke-width="2.1" />
+          </button>
+          <button
+            type="button"
+            class="ctx-add"
+            title="添加项目"
+            aria-label="添加项目"
+            @click="emit('add-project')"
+          >
+            <Plus :size="16" :stroke-width="2.2" />
+          </button>
+        </div>
+      </div>
+
+      <!-- 批量部署多选工具条 -->
+      <div v-if="batchMode" class="ctx-batch-bar">
+        <div class="ctx-batch-top">
+          <button
+            type="button"
+            class="ctx-batch-link"
+            :disabled="selectableProjects.length === 0"
+            @click="toggleSelectAllProjects"
+          >
+            <span class="ctx-batch-mini-check" :class="{ checked: allSelectableChecked }">
+              <Check v-if="allSelectableChecked" :size="10" :stroke-width="3" />
+            </span>
+            <span>{{ allSelectableChecked ? "取消全选" : "全选可部署" }}</span>
+          </button>
+          <span class="ctx-batch-count mono" :class="{ 'has-count': selectedProjectIds.length > 0 }">
+            已选 {{ selectedProjectIds.length }}
+          </span>
+        </div>
         <button
           type="button"
-          class="ctx-add"
-          title="添加项目"
-          aria-label="添加项目"
-          @click="emit('add-project')"
+          class="btn primary sm ctx-batch-go"
+          :disabled="selectedProjectIds.length === 0"
+          @click="showBatchModal = true"
         >
-          <Plus :size="16" :stroke-width="2.2" />
+          <Rocket :size="13" />
+          <span>一键并发部署{{ selectedProjectIds.length > 0 ? ` (${selectedProjectIds.length})` : "" }}</span>
         </button>
       </div>
       <div class="ctx-list" :class="{ 'is-reordering': isReordering }">
@@ -837,12 +958,22 @@ onUnmounted(() => {
               class="ctx-item ctx-project-item"
               :class="{
                 'is-pinned': p.pinned,
-                active: store.view.kind === 'project' && store.view.id === p.id,
+                active: !batchMode && store.view.kind === 'project' && store.view.id === p.id,
+                'is-selected': batchMode && isProjectSelected(p.id),
+                'is-batch-disabled': batchMode && isProjectRunning(p.id),
                 'has-status': projectActivityStatus(p.id) !== null,
                 'is-menu-open': openMenuProjectId === p.id,
               }"
               @click="onProjectClick(p.id)"
             >
+            <span
+              v-if="batchMode"
+              class="ctx-batch-check"
+              :class="{ checked: isProjectSelected(p.id), disabled: isProjectRunning(p.id) }"
+              aria-hidden="true"
+            >
+              <Check v-if="isProjectSelected(p.id)" :size="11" :stroke-width="3" />
+            </span>
             <span
               class="ctx-type-icon"
               :class="`is-${projectVisualKind(p)}`"
@@ -1014,6 +1145,12 @@ onUnmounted(() => {
       :servers="store.servers"
       @close="showImportModal = false"
       @imported-project="onProjectImported"
+    />
+    <BatchDeployModal
+      v-if="showBatchModal"
+      :projects="selectedProjects"
+      @close="showBatchModal = false"
+      @started="onBatchStarted"
     />
     <ServerModal
       v-if="serverModalState"
@@ -1458,6 +1595,139 @@ onUnmounted(() => {
   color: var(--faint);
   padding: 16px 10px;
   text-align: center;
+}
+
+.ctx-add.is-active {
+  color: var(--cyan);
+  background: var(--cyan-dim);
+  border-color: var(--border-accent);
+}
+
+.ctx-batch-bar {
+  padding: 9px 10px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--elev);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ctx-batch-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+}
+
+.ctx-batch-link {
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 2px 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: color 0.14s ease;
+}
+
+.ctx-batch-link:hover:not(:disabled) {
+  color: var(--blue-deep);
+}
+
+.ctx-batch-link:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ctx-batch-mini-check {
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  border: 1.5px solid var(--border-light);
+  background: var(--panel);
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.ctx-batch-mini-check.checked {
+  background: var(--blue-deep);
+  border-color: var(--blue-deep);
+}
+
+.ctx-batch-count {
+  color: var(--muted);
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.ctx-batch-count.has-count {
+  color: var(--blue-deep);
+  background: var(--cyan-dim);
+  border-color: var(--border-accent);
+  font-weight: 600;
+}
+
+.ctx-batch-go {
+  width: 100%;
+  justify-content: center;
+  height: 30px;
+  border-radius: 8px;
+  font-weight: 600;
+}
+
+.ctx-batch-check {
+  width: 16px;
+  height: 16px;
+  border-radius: 5px;
+  border: 1.5px solid var(--border-light);
+  background: var(--panel);
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  transition: background 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease, transform 0.12s ease;
+}
+
+.ctx-item:hover:not(.is-batch-disabled) .ctx-batch-check:not(.checked) {
+  border-color: var(--cyan);
+}
+
+.ctx-batch-check.checked {
+  background: var(--blue-deep);
+  border-color: var(--blue-deep);
+  box-shadow: 0 1px 5px var(--cyan-glow);
+  transform: scale(1.03);
+}
+
+.ctx-batch-check.disabled {
+  opacity: 0.35;
+}
+
+.ctx-item.is-selected {
+  background: var(--cyan-dim);
+  border-color: var(--border-accent);
+  color: var(--text);
+}
+
+.ctx-item.is-selected:hover {
+  background: var(--cyan-dim);
+  border-color: var(--cyan);
+}
+
+.ctx-item.is-batch-disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 </style>
 

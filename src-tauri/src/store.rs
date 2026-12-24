@@ -5,8 +5,13 @@ use crate::model::{
 use rusqlite::{params, Connection, OptionalExtension};
 
 pub fn init(conn: &Connection) -> rusqlite::Result<()> {
+    // NOTE: 开启 WAL 与 busy_timeout，支持桌面端与 yunsuo-cli / MCP Server 并发访问同一 data.db
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS server (
+        "PRAGMA journal_mode = WAL;
+        PRAGMA busy_timeout = 5000;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE IF NOT EXISTS server (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT NOT NULL,
             host TEXT NOT NULL,

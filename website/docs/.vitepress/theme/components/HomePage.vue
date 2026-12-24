@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { onMounted, ref } from 'vue'
 import { withBase } from 'vitepress'
 import {
   Activity,
@@ -22,10 +22,16 @@ import {
 } from 'lucide-vue-next'
 import PipelineDemo from './PipelineDemo.vue'
 import DownloadLinks from './DownloadLinks.vue'
-import { DEFAULT_VERSION, GITHUB_REPO_URL } from '../utils/releases'
+import { DEFAULT_VERSION, GITHUB_REPO_URL, fetchLatestVersion } from '../utils/releases'
 
+const latestVersion = ref(DEFAULT_VERSION)
 const copied = ref(false)
 const carouselRef = ref<HTMLElement | null>(null)
+
+onMounted(async () => {
+  const res = await fetchLatestVersion()
+  latestVersion.value = res.version
+})
 
 const MCP_SNIPPET = `{
   "mcpServers": {
@@ -158,7 +164,7 @@ function scrollCarousel(direction: -1 | 1) {
       <div class="ys-container ys-hero-center">
         <div class="ys-hero-pill">
           <span class="ys-pill-dot"></span>
-          <span>v{{ DEFAULT_VERSION }} 最新版 · MIT 免费开源 · Windows &amp; macOS</span>
+          <span>v{{ latestVersion }} 最新版 · MIT 免费开源 · Windows &amp; macOS</span>
         </div>
 
         <h1 class="ys-hero-title">

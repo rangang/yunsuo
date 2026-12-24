@@ -6,7 +6,62 @@ on:
       - "v*"
 
 jobs:
+  preflight:
+    name: Version Check & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches all package versions
+        shell: bash
+        run: |
+          tag_ver="${GITHUB_REF_NAME#v}"
+          pkg_ver=$(node -p "require('./package.json').version")
+          tauri_ver=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          web_ver=$(node -p "require('./website/package.json').version")
+          cargo_ver=$(awk -F'"' '/^version *=/{print $2; exit}' src-tauri/Cargo.toml)
+          cli_ver=$(awk -F'"' '/^version *=/{print $2; exit}' yunsuo-cli/Cargo.toml)
+          echo "tag=$tag_ver package=$pkg_ver tauri=$tauri_ver cargo=$cargo_ver cli=$cli_ver website=$web_ver"
+          for v in "$pkg_ver" "$tauri_ver" "$cargo_ver" "$cli_ver" "$web_ver"; do
+            if [ "$v" != "$tag_ver" ]; then
+              echo "Version mismatch: expected $tag_ver, found $v" >&2
+              exit 1
+            fi
+          done
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install frontend dependencies & typecheck
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run website unit tests
+        working-directory: website
+        run: npm test
+
+      - name: Install Linux system dependencies for Tauri test
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libdbus-1-dev
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
   release:
+    needs: preflight
     permissions:
       contents: write
     strategy:
@@ -26,7 +81,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - name: Install Rust stable
@@ -69,6 +124,7 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "云梭 ${{ github.ref_name }}"
+          releaseDraft: true
           releaseBody: |
             ${{ steps.notes.outputs.body }}
             一键打包部署桌面工具：构建 → 打包 → SFTP 上传 → 备份 → 原子替换 → 重启 → 健康检查，失败一键回滚。
@@ -121,3 +177,15 @@ jobs:
           asset="yunsuo-cli_${version}_macos-universal.tar.gz"
           tar -czf "$asset" -C dist-cli yunsuo-cli
           gh release upload "${GITHUB_REF_NAME}" "$asset" --clobber
+
+  publish:
+    name: Publish Draft Release
+    needs: release
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish release after all platform artifacts succeed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release edit "${GITHUB_REF_NAME}" --draft=false --repo "${GITHUB_REPOSITORY}"

@@ -183,9 +183,7 @@ pub async fn exec_on_server(
 
 const SUDO_PREFIX_SH: &str = "if [ \"$(id -u)\" -eq 0 ]; then SUDO=\"\"; elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then SUDO=\"sudo -n\"; else SUDO=\"\"; fi\n";
 
-fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
+use crate::shell_util::sh_quote;
 
 fn validate_systemd_unit(unit: &str) -> Result<String, String> {
     let trimmed = unit.trim();
@@ -227,10 +225,13 @@ fn validate_safe_abs_dir(path: &str) -> Result<String, String> {
     if trimmed.is_empty() || !trimmed.starts_with('/') {
         return Err("目录路径必须是以 / 开头的绝对路径".into());
     }
-    if trimmed.chars().any(|c| c.is_control())
-        || trimmed.split('/').any(|seg| seg == "..")
+    // NOTE: 拒绝 shell 元字符与路径穿越，避免任何拼接上下文出现命令注入
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || matches!(c, '$' | '`' | '"' | '\'' | '\\' | ';' | '|' | '&' | '<' | '>')
+    }) || trimmed.split('/').any(|seg| seg == "..")
     {
-        return Err("目录路径包含非法控制字符或路径穿越（..）".into());
+        return Err("目录路径包含非法控制字符、Shell 元字符或路径穿越（..）".into());
     }
     Ok(trimmed.to_string())
 }
@@ -377,10 +378,10 @@ pub fn build_action_script(
             let q = sh_quote(&safe_dir);
             let script = format!(
                 "{SUDO_PREFIX_SH}\
-                 echo \"[目录空间占用 Top 12 · {safe_dir}]\"\n\
+                 printf '[目录空间占用 Top 12 · %s]\\n' {q}\n\
                  ($SUDO du -xh -d 2 {q} 2>/dev/null || du -xh -d 2 {q} 2>/dev/null || $SUDO du -sh {q}/* 2>/dev/null) | sort -hr | head -n 12\n\
                  echo \"\"\n\
-                 echo \"[大文件 (>50MB) Top 10 · {safe_dir}]\"\n\
+                 printf '[大文件 (>50MB) Top 10 · %s]\\n' {q}\n\
                  FOUND=$($SUDO find {q} -xdev -type f -size +50M -exec ls -lh {{}} + 2>/dev/null | awk '{{print $5, $9}}' | sort -hr | head -n 10)\n\
                  if [ -n \"$FOUND\" ]; then echo \"$FOUND\"; else echo \"未发现超过 50MB 的单文件\"; fi\n"
             );
@@ -397,7 +398,8 @@ pub fn build_action_script(
             {
                 return Err("目标部署目录不能为系统顶层目录".into());
             }
-            let backups_dir = format!("{normalized}/backups");
+            // NOTE: 与 scripts.rs 保持一致，实际部署备份目录为 $APP_DIR/.backups
+            let backups_dir = format!("{normalized}/.backups");
             let q_backups = sh_quote(&backups_dir);
             let keep_plus_one = keep.saturating_add(1);
             let script = format!(
@@ -407,17 +409,18 @@ pub fn build_action_script(
                    exit 0\n\
                  fi\n\
                  BEFORE=$(du -sh \"$BDIR\" 2>/dev/null | awk '{{print $1}}')\n\
-                 OLD_LIST=$(ls -1t \"$BDIR\" 2>/dev/null | tail -n +{keep_plus_one})\n\
+                 OLD_LIST=$(ls -1r \"$BDIR\" 2>/dev/null | tail -n +{keep_plus_one})\n\
                  if [ -z \"$OLD_LIST\" ]; then\n\
                    echo \"当前备份数未超过保留上限（保留最新 {keep} 份，占用 ${{BEFORE:-0}}），无需清理\"\n\
                    exit 0\n\
                  fi\n\
                  CNT=0\n\
-                 for item in $OLD_LIST; do\n\
+                 printf '%s\\n' \"$OLD_LIST\" | while IFS= read -r item; do\n\
+                   [ -n \"$item\" ] || continue\n\
                    rm -rf \"$BDIR/$item\" && CNT=$((CNT+1))\n\
                  done\n\
                  AFTER=$(du -sh \"$BDIR\" 2>/dev/null | awk '{{print $1}}')\n\
-                 echo \"已清理 $CNT 份历史备份（保留最新 {keep} 份），备份目录占用: ${{BEFORE:-0}} -> ${{AFTER:-0}}\"\n"
+                 echo \"已清理历史备份（保留最新 {keep} 份），备份目录占用: ${{BEFORE:-0}} -> ${{AFTER:-0}}\"\n"
             );
             Ok((format!("清理部署旧备份 ({backups_dir})"), script))
         }
@@ -645,7 +648,7 @@ fi
 echo "===YS_DOCKER==="
 if command -v docker >/dev/null 2>&1; then
   echo "HAS_DOCKER=1"
-  docker ps -a --format '{{.ID}}	{{.Names}}	{{.Image}}	{{.Status}}	{{.Ports}}' 2>/dev/null || true
+  $SUDO docker ps -a --format '{{.ID}}	{{.Names}}	{{.Image}}	{{.Status}}	{{.Ports}}' 2>/dev/null || docker ps -a --format '{{.ID}}	{{.Names}}	{{.Image}}	{{.Status}}	{{.Ports}}' 2>/dev/null || true
 fi
 "#
     .to_string()

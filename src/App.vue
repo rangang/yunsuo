@@ -9,11 +9,11 @@ import TitleBar from "@/components/TitleBar.vue";
 import ActivityRail from "@/components/ActivityRail.vue";
 import ContextSidebar from "@/components/ContextSidebar.vue";
 import ProjectView from "@/views/ProjectView.vue";
-import ProjectModal from "@/components/ProjectModal.vue";
 import AppDialogs from "@/components/AppDialogs.vue";
-import UpdateModal from "@/components/UpdateModal.vue";
 
-// NOTE: 懒加载次级页面，避免首屏加载非常用视图占用 WebView 内存
+// NOTE: 懒加载次级页面与重型弹窗，减小首屏主包体积与初始 WebView 内存占用
+const ProjectModal = defineAsyncComponent(() => import("@/components/ProjectModal.vue"));
+const UpdateModal = defineAsyncComponent(() => import("@/components/UpdateModal.vue"));
 const LocalRunView = defineAsyncComponent(() => import("@/views/LocalRunView.vue"));
 const ServerMonitorView = defineAsyncComponent(() => import("@/views/ServerMonitorView.vue"));
 const HistoryView = defineAsyncComponent(() => import("@/views/HistoryView.vue"));
@@ -35,21 +35,28 @@ async function onProjectCreated(created?: Project) {
 }
 
 let unlistenNotifyAction: (() => void) | null = null;
+let disposed = false;
 
 onMounted(async () => {
   store.refresh();
   deployStore.ensureInit();
   localRun.ensureInit();
   updater.init();
-  unlistenNotifyAction = await onNotificationAction((ev) => {
+  const unlisten = await onNotificationAction((ev) => {
     if (ev.action === "open_project" && typeof ev.project_id === "number") {
       deployStore.markSeen(ev.project_id);
       store.openProject(ev.project_id);
     }
   });
+  if (disposed) {
+    unlisten();
+  } else {
+    unlistenNotifyAction = unlisten;
+  }
 });
 
 onUnmounted(() => {
+  disposed = true;
   if (unlistenNotifyAction) {
     unlistenNotifyAction();
     unlistenNotifyAction = null;

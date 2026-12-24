@@ -129,7 +129,15 @@ impl Ctx {
         // NOTE: 日志统一携带完整年月日时分秒，确保实时展示与历史落盘格式一致
         let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
         let formatted = format!("[{ts}] {line}");
-        self.lines.lock().unwrap().push(formatted.clone());
+        {
+            const MAX_IN_MEMORY_LINES: usize = 20_000;
+            let mut guard = self.lines.lock().unwrap();
+            if guard.len() >= MAX_IN_MEMORY_LINES {
+                let drop_count = guard.len() - MAX_IN_MEMORY_LINES + 1000;
+                guard.drain(0..drop_count);
+            }
+            guard.push(formatted.clone());
+        }
         if let Some(app) = &self.app {
             let _ = app.emit(EVENT, DeployEvent::Log { project_id: self.pid, line: formatted, level: level.into() });
         }
@@ -158,7 +166,15 @@ impl Transport for SshTransport {
         ssh::exec_script(&self.session, script, timeout_secs).await.map_err(|e| e.to_string())
     }
     async fn upload(&self, ctx: &Ctx, local_file: &Path, upload_name: &str, remote_dir: &str, ts: &str, total: u64, cancel: &Arc<AtomicBool>) -> Result<String, String> {
-        upload_sftp(ctx, &self.session, local_file, upload_name, remote_dir, ts, total, cancel).await
+        // NOTE: 优先使用 SSH 通道流式直写（绕过 SFTP 协议分帧与逐包 ACK 往返），仅在远端不支持 exec 时降级 SFTP
+        match upload_ssh_stream(ctx, &self.session, local_file, upload_name, remote_dir, ts, total, cancel).await {
+            Ok(path) => Ok(path),
+            Err(StreamUploadErr::FallbackToSftp(reason)) => {
+                ctx.log(format!("SSH 流式直写不可用（{reason}），自动降级为 SFTP 上传…"), "info");
+                upload_sftp(ctx, &self.session, local_file, upload_name, remote_dir, ts, total, cancel).await
+            }
+            Err(StreamUploadErr::Fatal(e)) => Err(e),
+        }
     }
     async fn close(&self) {
         let _ = self.session.disconnect(russh::Disconnect::ByApplication, "finished", "").await;
@@ -463,7 +479,7 @@ async fn run_with_app(
     let backup_ref = if backup_created { Some(ts.as_str()) } else { None };
     finish(
         &ctx, &db, &log_dir, project.id, &project.name, server.id, &profile.env_name,
-        "deploy", &started_at, start, result, &current_step, &format!("deploy_{ts}"), backup_ref, &profile.remote_dir, None,
+        "deploy", &started_at, start, result, &current_step, &format!("deploy_p{}_{ts}", project.id), backup_ref, &profile.remote_dir, None,
     )
 }
 
@@ -555,7 +571,8 @@ async fn run_inner(
     // ---- 3. package ----
     *current_step = "package".into();
     ctx.step("package", "running", None);
-    let tmp_dir = std::env::temp_dir().join("deploypilot").join(ts);
+    // NOTE: 临时目录带上 project.id，防止多项目同秒并发部署时互相覆盖或误删
+    let tmp_dir = std::env::temp_dir().join("deploypilot").join(format!("p{}_{ts}", project.id));
     std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
     let (proj_c, prof_c, opts_c, tmp_c) = (project.clone(), profile.clone(), options.clone(), tmp_dir.clone());
     let prepared = tokio::task::spawn_blocking(move || {
@@ -710,6 +727,190 @@ async fn run_inner(
     result
 }
 
+enum StreamUploadErr {
+    /// 远端尚未接收数据即拒绝 exec（如 SFTP-only 账号），可安全降级到 SFTP
+    FallbackToSftp(String),
+    /// 传输中断、取消或校验失败，直接上抛（由外层决定是否重试）
+    Fatal(String),
+}
+
+/// 通过 SSH exec 通道直接将文件字节流写入远端 `cat > <path>`，绕过 SFTP 逐包 ACK 往返以跑满带宽。
+async fn upload_ssh_stream(
+    ctx: &Ctx,
+    session: &russh::client::Handle<ssh::TestHandler>,
+    local_file: &Path,
+    upload_name: &str,
+    remote_dir: &str,
+    ts: &str,
+    total: u64,
+    cancel: &Arc<AtomicBool>,
+) -> Result<String, StreamUploadErr> {
+    let base = format!("{}/.deploy_tmp/{}", remote_dir.trim_end_matches('/'), ts);
+    let remote_path = format!("{base}/{upload_name}");
+    let cmd = format!(
+        "mkdir -p {} && cat > {} && wc -c < {}",
+        bt::sh_quote(&base),
+        bt::sh_quote(&remote_path),
+        bt::sh_quote(&remote_path),
+    );
+
+    let mut channel = session
+        .channel_open_session()
+        .await
+        .map_err(|e| StreamUploadErr::FallbackToSftp(e.to_string()))?;
+    if let Err(e) = channel.exec(true, cmd.as_bytes()).await {
+        return Err(StreamUploadErr::FallbackToSftp(e.to_string()));
+    }
+
+    ctx.log(format!("SSH 流式直写 → {remote_path}"), "info");
+
+    // 异步双缓冲预读本地文件（256 KiB/块，最多预读 16 块 = 4 MiB），让磁盘读取与 SSH 加密发送并行
+    let local_path = local_file.to_path_buf();
+    let cancel_reader = cancel.clone();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, String>>(16);
+    let reader_task = tokio::spawn(async move {
+        const CHUNK_SIZE: usize = 256 * 1024;
+        let mut file = match tokio::fs::File::open(&local_path).await {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = tx.send(Err(e.to_string())).await;
+                return;
+            }
+        };
+        loop {
+            if cancel_reader.load(Ordering::Relaxed) {
+                return;
+            }
+            let mut buf = vec![0u8; CHUNK_SIZE];
+            let mut filled = 0;
+            // 尽量填满一个 CHUNK_SIZE 再投递，减少通道调度次数
+            while filled < CHUNK_SIZE {
+                match file.read(&mut buf[filled..]).await {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) => {
+                        let _ = tx.send(Err(e.to_string())).await;
+                        return;
+                    }
+                }
+            }
+            if filled == 0 {
+                break;
+            }
+            buf.truncate(filled);
+            if tx.send(Ok(buf)).await.is_err() {
+                return;
+            }
+        }
+    });
+
+    let mut writer = channel.make_writer();
+    let mut uploaded: u64 = 0;
+    let mut last_emit = Instant::now();
+    let mut last_bytes: u64 = 0;
+
+    let write_res: Result<(), String> = async {
+        while let Some(chunk_res) = tokio::select! {
+            _ = wait_cancel(cancel) => {
+                ctx.step("upload", "failed", Some("已取消".into()));
+                return Err("已取消".into());
+            }
+            item = rx.recv() => item,
+        } {
+            let chunk = chunk_res?;
+            tokio::select! {
+                _ = wait_cancel(cancel) => {
+                    ctx.step("upload", "failed", Some("已取消".into()));
+                    return Err("已取消".into());
+                }
+                res = writer.write_all(&chunk) => {
+                    res.map_err(|e| format!("上传中断: {e}"))?;
+                }
+            }
+            uploaded += chunk.len() as u64;
+            if last_emit.elapsed().as_millis() >= 150 || uploaded == total {
+                let speed = ((uploaded - last_bytes) as f64 / last_emit.elapsed().as_secs_f64().max(0.001)) as u64;
+                ctx.progress(uploaded, total, speed);
+                last_emit = Instant::now();
+                last_bytes = uploaded;
+            }
+        }
+        // shutdown 会发送 SSH EOF，通知远端 cat 结束并执行 wc -c 校验
+        writer.shutdown().await.map_err(|e| format!("发送结束标记失败: {e}"))?;
+        Ok(())
+    }
+    .await;
+
+    drop(writer);
+    drop(rx);
+    let _ = reader_task.await;
+
+    if let Err(e) = write_res {
+        if e == "已取消" {
+            let _ = channel.close().await;
+            return Err(StreamUploadErr::Fatal(e));
+        }
+        // 尝试读取远端 stderr（如磁盘空间不足或权限拒绝），让报错更清晰
+        let mut stderr = Vec::new();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(msg) = channel.wait().await {
+                match msg {
+                    russh::ChannelMsg::ExtendedData { data, ext: 1 } => stderr.extend_from_slice(&data),
+                    russh::ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        let detail = String::from_utf8_lossy(&stderr).trim().to_string();
+        let msg = if detail.is_empty() { e } else { format!("{e}（远端输出: {detail}）") };
+        return Err(StreamUploadErr::Fatal(msg));
+    }
+
+    // 读取远端 wc -c 输出与退出码，确保落盘大小与本地严格一致
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut exit_code: i32 = -1;
+    let wait_res = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                russh::ChannelMsg::Data { data } => stdout.extend_from_slice(&data),
+                russh::ChannelMsg::ExtendedData { data, ext: 1 } => stderr.extend_from_slice(&data),
+                russh::ChannelMsg::ExitStatus { exit_status } => exit_code = exit_status as i32,
+                russh::ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+    })
+    .await;
+
+    if wait_res.is_err() {
+        return Err(StreamUploadErr::Fatal("等待远端落盘校验超时（30 秒）".into()));
+    }
+    if exit_code != 0 {
+        let err_text = String::from_utf8_lossy(&stderr).trim().to_string();
+        // 若远端未成功写入任何字节且拒绝执行命令，降级为 SFTP 以兼容 SFTP-only 账号
+        if uploaded == 0 {
+            return Err(StreamUploadErr::FallbackToSftp(format!("exit {exit_code}: {err_text}")));
+        }
+        let detail = if err_text.is_empty() {
+            format!("远端接收退出码 {exit_code}")
+        } else {
+            format!("远端接收失败（退出码 {exit_code}）: {err_text}")
+        };
+        return Err(StreamUploadErr::Fatal(detail));
+    }
+
+    let remote_size: u64 = String::from_utf8_lossy(&stdout).trim().parse().unwrap_or(0);
+    if remote_size != total {
+        ctx.step("upload", "failed", None);
+        return Err(StreamUploadErr::Fatal(format!(
+            "上传校验失败：本地 {total} 字节，远程 {remote_size} 字节"
+        )));
+    }
+    Ok(remote_path)
+}
+
 async fn upload_sftp(
     ctx: &Ctx,
     session: &russh::client::Handle<ssh::TestHandler>,
@@ -722,7 +923,13 @@ async fn upload_sftp(
 ) -> Result<String, String> {
     let channel = session.channel_open_session().await.map_err(|e| e.to_string())?;
     channel.request_subsystem(true, "sftp").await.map_err(|e| e.to_string())?;
-    let sftp = russh_sftp::client::SftpSession::new(channel.into_stream())
+    // NOTE: 提高 SFTP 并发在途写请求数与单包超时，作为 SSH 流式直写不可用时的高性能降级通道
+    let sftp_cfg = russh_sftp::client::Config {
+        max_concurrent_writes: 32,
+        request_timeout_secs: 30,
+        ..Default::default()
+    };
+    let sftp = russh_sftp::client::SftpSession::new_with_config(channel.into_stream(), sftp_cfg)
         .await.map_err(|e| format!("SFTP 会话建立失败: {e}"))?;
 
     let base = format!("{}/.deploy_tmp/{}", remote_dir.trim_end_matches('/'), ts);
@@ -879,7 +1086,7 @@ async fn run_rollback_with_app(
 
     finish(
         &ctx, &db, &log_dir, project.id, &project.name, server.id, &profile.env_name,
-        "rollback", &started_at, start, result, &current_step, &format!("rollback_{log_ts}"), backup_ts.as_deref(), &profile.remote_dir, None,
+        "rollback", &started_at, start, result, &current_step, &format!("rollback_p{}_{log_ts}", project.id), backup_ts.as_deref(), &profile.remote_dir, None,
     )
 }
 
@@ -942,7 +1149,7 @@ async fn run_package_with_app(
         .unwrap_or_else(|| output_dir.to_string_lossy().to_string());
     finish(
         &ctx, &db, &log_dir, project.id, &project.name, 0, "local",
-        "package", &started_at, start, result, &current_step, &format!("package_{ts}"), None, &record_target, exported_path,
+        "package", &started_at, start, result, &current_step, &format!("package_p{}_{ts}", project.id), None, &record_target, exported_path,
     )
 }
 

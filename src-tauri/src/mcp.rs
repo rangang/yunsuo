@@ -5,17 +5,64 @@
 //! 3. 零额外第三方 MCP 依赖，保持二进制轻量化。
 
 use crate::model::{DeployOptions, DeployProfile, HistoryRecord, Project, Server};
-use crate::{pipeline, store, vault};
+use crate::{pipeline, scripts, store, vault};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+const SUPPORTED_MCP_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+const DEFAULT_MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 const MAX_RETURNED_LOG_LINES: usize = 80;
+
+/// 校验 MCP 传入的 package_override 路径，防止 AI 遭遇提示词注入后上传本机敏感文件
+fn validate_mcp_package_override(project: &Project, pkg_path: &str) -> Result<String, String> {
+    let trimmed = pkg_path.trim();
+    if trimmed.is_empty() {
+        return Err("package_path 不能为空".into());
+    }
+    let canonical_pkg = std::fs::canonicalize(Path::new(trimmed))
+        .map_err(|e| format!("无法访问指定的 package_path（{trimmed}）: {e}"))?;
+
+    // 显式拒绝常见敏感目录或云梭自身数据库文件
+    let pkg_lower = canonical_pkg.to_string_lossy().to_lowercase();
+    if pkg_lower.contains(".ssh")
+        || pkg_lower.contains(".gnupg")
+        || pkg_lower.contains(".aws")
+        || canonical_pkg
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.eq_ignore_ascii_case("data.db"))
+            .unwrap_or(false)
+    {
+        return Err("安全拦截：禁止通过 package_path 上传敏感目录或数据库文件".into());
+    }
+
+    let base_raw = project.local_path.trim();
+    if base_raw.is_empty() {
+        return Err("安全拦截：项目未配置本地路径，不允许通过 MCP 覆盖 package_path".into());
+    }
+    let base_path = Path::new(base_raw);
+    let allowed_root = if base_path.is_file() {
+        base_path.parent().unwrap_or(base_path)
+    } else {
+        base_path
+    };
+    let canonical_root = std::fs::canonicalize(allowed_root)
+        .map_err(|e| format!("无法解析项目根目录（{}）: {e}", allowed_root.display()))?;
+
+    if !canonical_pkg.starts_with(&canonical_root) {
+        return Err(format!(
+            "安全拦截：package_path 必须位于项目目录（{}）内部",
+            canonical_root.display()
+        ));
+    }
+    Ok(canonical_pkg.to_string_lossy().to_string())
+}
 
 /// 无头运行上下文（供 CLI 与 MCP 共用）
 pub struct HeadlessContext {
@@ -239,6 +286,28 @@ impl HeadlessContext {
         confirm_prod: bool,
         options: DeployOptions,
     ) -> Result<HeadlessActionReport, String> {
+        self.deploy_with_cancel(
+            project_selector,
+            server_selector,
+            env_name,
+            confirm_prod,
+            options,
+            Arc::new(AtomicBool::new(false)),
+            false,
+        )
+        .await
+    }
+
+    async fn deploy_with_cancel(
+        &self,
+        project_selector: &str,
+        server_selector: Option<&str>,
+        env_name: Option<&str>,
+        confirm_prod: bool,
+        mut options: DeployOptions,
+        cancel: Arc<AtomicBool>,
+        enforce_package_boundary: bool,
+    ) -> Result<HeadlessActionReport, String> {
         let (project, server, profile) =
             self.resolve_target(project_selector, server_selector, env_name)?;
 
@@ -250,8 +319,16 @@ impl HeadlessContext {
             ));
         }
 
+        if enforce_package_boundary {
+            if let Some(pkg) = options.package_override.as_deref() {
+                if !pkg.trim().is_empty() {
+                    let safe = validate_mcp_package_override(&project, pkg)?;
+                    options.package_override = Some(safe);
+                }
+            }
+        }
+
         let secret = vault::get_secret(server.id)?;
-        let cancel = Arc::new(AtomicBool::new(false));
         let child_pid = Arc::new(Mutex::new(None));
         let outcome = pipeline::run_headless(
             self.db.clone(),
@@ -280,6 +357,30 @@ impl HeadlessContext {
         backup_ts: Option<String>,
         confirm_prod: bool,
     ) -> Result<HeadlessActionReport, String> {
+        self.rollback_with_cancel(
+            project_selector,
+            server_selector,
+            env_name,
+            backup_ts,
+            confirm_prod,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+    }
+
+    async fn rollback_with_cancel(
+        &self,
+        project_selector: &str,
+        server_selector: Option<&str>,
+        env_name: Option<&str>,
+        backup_ts: Option<String>,
+        confirm_prod: bool,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<HeadlessActionReport, String> {
+        let safe_ts = match backup_ts {
+            Some(ts) if !ts.trim().is_empty() => Some(scripts::validate_backup_ts(&ts)?),
+            _ => None,
+        };
         let (project, server, profile) =
             self.resolve_target(project_selector, server_selector, env_name)?;
 
@@ -291,7 +392,6 @@ impl HeadlessContext {
         }
 
         let secret = vault::get_secret(server.id)?;
-        let cancel = Arc::new(AtomicBool::new(false));
         let outcome = pipeline::run_rollback_headless(
             self.db.clone(),
             self.log_dir.clone(),
@@ -299,7 +399,7 @@ impl HeadlessContext {
             server.clone(),
             secret,
             profile.clone(),
-            backup_ts.filter(|s| !s.trim().is_empty()),
+            safe_ts,
             cancel,
         )
         .await;
@@ -394,14 +494,38 @@ struct JsonRpcRequest {
     params: Value,
 }
 
-/// 启动标准 stdio MCP Server，按行读取 JSON-RPC 2.0 请求并写回 stdout
-pub async fn run_mcp_stdio(ctx: HeadlessContext) -> Result<(), String> {
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
+/// 将 JSON-RPC requestId 规范化为哈希键，用于关联 notifications/cancelled
+fn request_id_key(id: &Value) -> String {
+    match id {
+        Value::String(s) => format!("s:{s}"),
+        Value::Number(n) => format!("n:{n}"),
+        other => other.to_string(),
+    }
+}
 
-    for line_res in stdin.lock().lines() {
-        let line = line_res.map_err(|e| format!("读取 stdin 失败: {e}"))?;
+/// 与客户端协商 MCP 协议版本，兼容新旧客户端
+fn negotiate_protocol_version(params: &Value) -> &'static str {
+    if let Some(requested) = params.get("protocolVersion").and_then(Value::as_str) {
+        if let Some(&matched) = SUPPORTED_MCP_VERSIONS.iter().find(|&&v| v == requested) {
+            return matched;
+        }
+    }
+    DEFAULT_MCP_PROTOCOL_VERSION
+}
+
+/// 启动标准 stdio MCP Server（异步非阻塞读写，支持并发响应 ping 与 notifications/cancelled）
+pub async fn run_mcp_stdio(ctx: HeadlessContext) -> Result<(), String> {
+    let ctx = Arc::new(ctx);
+    let stdout = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
+    let in_flight: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+
+    while let Some(line) = lines
+        .next_line()
+        .await
+        .map_err(|e| format!("读取 stdin 失败: {e}"))?
+    {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -415,67 +539,215 @@ pub async fn run_mcp_stdio(ctx: HeadlessContext) -> Result<(), String> {
                     "id": Value::Null,
                     "error": { "code": -32700, "message": format!("Invalid JSON: {e}") }
                 });
-                write_json_line(&mut out, &err)?;
+                write_json_line_async(&stdout, &err).await?;
                 continue;
             }
         };
 
-        // JSON-RPC 通知（无 id）无需响应
+        if req.jsonrpc.as_deref() != Some("2.0") {
+            if let Some(id) = req.id {
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32600, "message": "Invalid Request: jsonrpc must be '2.0'" }
+                });
+                write_json_line_async(&stdout, &err).await?;
+            }
+            continue;
+        }
+
+        // JSON-RPC 通知（无 id）：处理取消通知，其余通知静默确认
         if req.id.is_none() {
+            if req.method == "notifications/cancelled" {
+                if let Some(req_id) = req.params.get("requestId") {
+                    let key = request_id_key(req_id);
+                    if let Ok(map) = in_flight.lock() {
+                        if let Some(flag) = map.get(&key) {
+                            flag.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }
+            }
             continue;
         }
         let id = req.id.unwrap_or(Value::Null);
 
-        let resp = match req.method.as_str() {
-            "initialize" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "protocolVersion": MCP_PROTOCOL_VERSION,
-                    "capabilities": { "tools": {} },
-                    "serverInfo": {
-                        "name": "yunsuo-mcp",
-                        "version": env!("CARGO_PKG_VERSION")
+        match req.method.as_str() {
+            "initialize" => {
+                let version = negotiate_protocol_version(&req.params);
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": version,
+                        "capabilities": { "tools": {} },
+                        "serverInfo": {
+                            "name": "yunsuo-mcp",
+                            "version": env!("CARGO_PKG_VERSION")
+                        }
                     }
-                }
-            }),
-            "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
-            "tools/list" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": { "tools": tool_definitions() }
-            }),
+                });
+                write_json_line_async(&stdout, &resp).await?;
+            }
+            "ping" => {
+                let resp = json!({ "jsonrpc": "2.0", "id": id, "result": {} });
+                write_json_line_async(&stdout, &resp).await?;
+            }
+            "tools/list" => {
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "tools": tool_definitions() }
+                });
+                write_json_line_async(&stdout, &resp).await?;
+            }
             "tools/call" => {
-                let name = req.params.get("name").and_then(Value::as_str).unwrap_or("");
+                let Some(name) = req.params.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                    let err = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": "Invalid params: missing tool name" }
+                    });
+                    write_json_line_async(&stdout, &err).await?;
+                    continue;
+                };
                 let args = req
                     .params
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let call_result = handle_tool_call(&ctx, name, &args).await;
-                json!({
+
+                // 同步校验参数合法性（未知工具 / 缺失必填参数 / 类型错误直接返回 JSON-RPC -32602）
+                if let Err(param_err) = validate_tool_params(name, &args) {
+                    let err = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": param_err }
+                    });
+                    write_json_line_async(&stdout, &err).await?;
+                    continue;
+                }
+
+                // 派发后台任务执行工具调用，主循环立即继续处理 ping 与 notifications/cancelled
+                let ctx_cloned = Arc::clone(&ctx);
+                let stdout_cloned = Arc::clone(&stdout);
+                let in_flight_cloned = Arc::clone(&in_flight);
+                let name_owned = name.to_string();
+                let id_key = request_id_key(&id);
+                let cancel_flag = Arc::new(AtomicBool::new(false));
+                if let Ok(mut map) = in_flight.lock() {
+                    map.insert(id_key.clone(), Arc::clone(&cancel_flag));
+                }
+
+                tokio::spawn(async move {
+                    let call_result =
+                        handle_tool_call(&ctx_cloned, &name_owned, &args, cancel_flag).await;
+                    if let Ok(mut map) = in_flight_cloned.lock() {
+                        map.remove(&id_key);
+                    }
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": call_result
+                    });
+                    let _ = write_json_line_async(&stdout_cloned, &resp).await;
+                });
+            }
+            other => {
+                let resp = json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "result": call_result
-                })
+                    "error": { "code": -32601, "message": format!("Method not found: {other}") }
+                });
+                write_json_line_async(&stdout, &resp).await?;
             }
-            other => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": -32601, "message": format!("Method not found: {other}") }
-            }),
-        };
-
-        write_json_line(&mut out, &resp)?;
+        }
     }
 
     Ok(())
 }
 
-fn write_json_line<W: Write>(out: &mut W, value: &Value) -> Result<(), String> {
-    let serialized = serde_json::to_string(value).map_err(|e| e.to_string())?;
-    writeln!(out, "{serialized}").map_err(|e| format!("写入 stdout 失败: {e}"))?;
-    out.flush().map_err(|e| format!("刷新 stdout 失败: {e}"))
+async fn write_json_line_async(
+    out: &Arc<tokio::sync::Mutex<tokio::io::Stdout>>,
+    value: &Value,
+) -> Result<(), String> {
+    let mut serialized = serde_json::to_string(value).map_err(|e| e.to_string())?;
+    serialized.push('\n');
+    let mut guard = out.lock().await;
+    guard
+        .write_all(serialized.as_bytes())
+        .await
+        .map_err(|e| format!("写入 stdout 失败: {e}"))?;
+    guard
+        .flush()
+        .await
+        .map_err(|e| format!("刷新 stdout 失败: {e}"))
+}
+
+fn check_optional_bool(args: &Value, key: &str) -> Result<(), String> {
+    if let Some(v) = args.get(key) {
+        if !v.is_null() && !v.is_boolean() {
+            return Err(format!("Invalid params: '{key}' must be a boolean"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_tool_params(name: &str, args: &Value) -> Result<(), String> {
+    if !args.is_object() {
+        return Err("Invalid params: arguments must be a JSON object".into());
+    }
+    match name {
+        "list_projects" | "list_servers" => Ok(()),
+        "list_environments" => {
+            if args
+                .get("project")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
+                return Err("Invalid params: 'project' is required".into());
+            }
+            Ok(())
+        }
+        "deploy" => {
+            if args
+                .get("project")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
+                return Err("Invalid params: 'project' is required".into());
+            }
+            check_optional_bool(args, "skip_build")?;
+            check_optional_bool(args, "confirm_prod")?;
+            Ok(())
+        }
+        "rollback" => {
+            if args
+                .get("project")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
+                return Err("Invalid params: 'project' is required".into());
+            }
+            check_optional_bool(args, "confirm_prod")?;
+            Ok(())
+        }
+        "list_history" => {
+            if let Some(v) = args.get("limit") {
+                if !v.is_null() && v.as_u64().is_none() {
+                    return Err("Invalid params: 'limit' must be a non-negative integer".into());
+                }
+            }
+            Ok(())
+        }
+        other => Err(format!("Unknown tool: {other}")),
+    }
 }
 
 fn tool_definitions() -> Value {
@@ -546,7 +818,12 @@ fn tool_definitions() -> Value {
     ])
 }
 
-async fn handle_tool_call(ctx: &HeadlessContext, name: &str, args: &Value) -> Value {
+async fn handle_tool_call(
+    ctx: &HeadlessContext,
+    name: &str,
+    args: &Value,
+    cancel: Arc<AtomicBool>,
+) -> Value {
     let result: Result<Value, String> = match name {
         "list_projects" => ctx
             .list_projects()
@@ -577,7 +854,7 @@ async fn handle_tool_call(ctx: &HeadlessContext, name: &str, args: &Value) -> Va
                     .and_then(Value::as_str)
                     .map(str::to_string),
             };
-            ctx.deploy(project, server, env, confirm_prod, options)
+            ctx.deploy_with_cancel(project, server, env, confirm_prod, options, cancel, true)
                 .await
                 .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
         }
@@ -593,7 +870,7 @@ async fn handle_tool_call(ctx: &HeadlessContext, name: &str, args: &Value) -> Va
                 .get("confirm_prod")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            ctx.rollback(project, server, env, backup, confirm_prod)
+            ctx.rollback_with_cancel(project, server, env, backup, confirm_prod, cancel)
                 .await
                 .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
         }

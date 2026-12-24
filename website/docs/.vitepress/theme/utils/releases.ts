@@ -3,11 +3,12 @@
  * 优先从国内加速通道获取最新版本号，异常或超时时静默降级至内置版本
  */
 
-export const DEFAULT_VERSION = '0.3.4'
+export const DEFAULT_VERSION = '0.4.1'
 export const GITHUB_REPO_URL = 'https://github.com/rangang/yunsuo'
 export const GITHUB_RELEASES_URL = `${GITHUB_REPO_URL}/releases/latest`
 export const ACCELERATED_BASE_URL = 'https://dl.ggbbx.cn'
 export const ACCELERATED_MANIFEST_URL = `${ACCELERATED_BASE_URL}/latest.json`
+export const GITHUB_MANIFEST_URL = `${GITHUB_REPO_URL}/releases/latest/download/latest.json`
 
 export interface DownloadAsset {
   fileName: string
@@ -94,10 +95,31 @@ export function buildDownloadAssets(version: string = DEFAULT_VERSION): Download
 }
 
 /**
- * 异步请求国内加速更新清单以获取最新版本号
- * 发生超时、CORS 或网络错误时静默降级至 DEFAULT_VERSION
+ * 从单个清单地址请求并解析版本号
+ */
+async function fetchVersionFromUrl(
+  fetchImpl: FetchLike,
+  url: string,
+  timeoutMs: number
+): Promise<string | null> {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : undefined
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : undefined
+  try {
+    const response = await fetchImpl(url, { signal: controller?.signal })
+    if (!response.ok) return null
+    const data = await response.json()
+    return parseVersionFromManifest(data)
+  } catch {
+    return null
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+/**
+ * 异步请求更新清单获取最新版本号：优先国内加速通道，失败时二跳回退至 GitHub 直连清单，仍失败则静默降级至 DEFAULT_VERSION
  * @param fetchImpl 可注入的 fetch 实现（便于测试）
- * @param timeoutMs 请求超时毫秒数，默认 3000ms
+ * @param timeoutMs 单次请求超时毫秒数，默认 3000ms
  */
 export async function fetchLatestVersion(
   fetchImpl: FetchLike | undefined = typeof fetch === 'function' ? fetch : undefined,
@@ -107,27 +129,11 @@ export async function fetchLatestVersion(
     return { version: DEFAULT_VERSION, isFallback: true }
   }
 
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : undefined
-  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : undefined
-
-  try {
-    const response = await fetchImpl(ACCELERATED_MANIFEST_URL, {
-      signal: controller?.signal
-    })
-    if (!response.ok) {
-      return { version: DEFAULT_VERSION, isFallback: true }
-    }
-    const data = await response.json()
-    const parsed = parseVersionFromManifest(data)
-    if (!parsed) {
-      return { version: DEFAULT_VERSION, isFallback: true }
-    }
-    return { version: parsed, isFallback: false }
-  } catch {
-    return { version: DEFAULT_VERSION, isFallback: true }
-  } finally {
-    if (timer) {
-      clearTimeout(timer)
+  for (const url of [ACCELERATED_MANIFEST_URL, GITHUB_MANIFEST_URL]) {
+    const parsed = await fetchVersionFromUrl(fetchImpl, url, timeoutMs)
+    if (parsed) {
+      return { version: parsed, isFallback: false }
     }
   }
+  return { version: DEFAULT_VERSION, isFallback: true }
 }

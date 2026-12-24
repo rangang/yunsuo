@@ -24,9 +24,7 @@ pub struct BtTermExecResult {
     pub cwd: String,
 }
 
-fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
+use crate::shell_util::sh_quote;
 
 /// 校验可选初始进入目录（仅允许合法的绝对路径）
 fn sanitize_initial_dir(dir: Option<&str>) -> Option<String> {
@@ -64,9 +62,9 @@ impl Utf8StreamDecoder {
                 Err(err) => {
                     let valid_up_to = err.valid_up_to();
                     if valid_up_to > 0 {
-                        // SAFETY: valid_up_to 之前已被 from_utf8 证明为有效 UTF-8
-                        let valid_slice = unsafe { std::str::from_utf8_unchecked(&self.buf[..valid_up_to]) };
-                        out.push_str(valid_slice);
+                        if let Ok(valid_slice) = std::str::from_utf8(&self.buf[..valid_up_to]) {
+                            out.push_str(valid_slice);
+                        }
                         self.buf.drain(..valid_up_to);
                     }
                     match err.error_len() {

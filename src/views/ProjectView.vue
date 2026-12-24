@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { FolderOpen, Package, Play, Plus, RotateCcw, Server as ServerIcon, Settings2, Sparkles, Square, Upload } from "lucide-vue-next";
 import { useAppStore } from "@/stores/app";
 import { useDeployStore, type StepState } from "@/stores/deploy";
@@ -13,11 +13,11 @@ import {
   type PackageInspectResult,
   type Project,
 } from "@/ipc/types";
-import ProfileModal from "@/components/ProfileModal.vue";
-import ConfirmDeployModal from "@/components/ConfirmDeployModal.vue";
-import PackageExportModal from "@/components/PackageExportModal.vue";
-import RemoteLogDrawer from "@/components/RemoteLogDrawer.vue";
-import ConfigImportModal from "@/components/ConfigImportModal.vue";
+const ProfileModal = defineAsyncComponent(() => import("@/components/ProfileModal.vue"));
+const ConfirmDeployModal = defineAsyncComponent(() => import("@/components/ConfirmDeployModal.vue"));
+const PackageExportModal = defineAsyncComponent(() => import("@/components/PackageExportModal.vue"));
+const RemoteLogDrawer = defineAsyncComponent(() => import("@/components/RemoteLogDrawer.vue"));
+const ConfigImportModal = defineAsyncComponent(() => import("@/components/ConfigImportModal.vue"));
 import BorderBeam from "@/components/ui/BorderBeam.vue";
 import UiSelect, { type SelectOption } from "@/components/ui/UiSelect.vue";
 
@@ -33,6 +33,8 @@ const project = computed(() =>
 const isPkg = computed(() => (project.value ? isPackageProject(project.value) : false));
 
 const showProfile = ref(false);
+const showAllLogs = ref(false);
+const LOG_WINDOW_SIZE = 400;
 const showConfirm = ref(false);
 const showPackageModal = ref(false);
 const showRemoteLog = ref(false);
@@ -444,7 +446,7 @@ async function rollbackLatest(backupTs: string | null = null) {
 
 async function cancel() {
   if (!project.value || isRollbackRemoteExecuting.value) return;
-  try { await api.cancelDeploy(); } catch (e) { deployStore.pushLog(project.value.id, String(e), "error"); }
+  try { await api.cancelDeploy(project.value.id); } catch (e) { deployStore.pushLog(project.value.id, String(e), "error"); }
 }
 
 async function onProjectImported(created: Project, importedServerId: number | null, envName: string) {
@@ -733,7 +735,20 @@ onUnmounted(() => {
       </div>
       <div ref="termRef" class="term-body">
         <div v-if="logs.length === 0" class="ln lv-muted">就绪 · 等待部署指令</div>
-        <div v-for="(l, i) in logs" :key="i" class="ln" :class="'lv-' + l.level">{{ l.line }}</div>
+        <div
+          v-if="!showAllLogs && logs.length > LOG_WINDOW_SIZE"
+          class="ln lv-muted"
+          style="cursor: pointer; text-decoration: underline"
+          @click="showAllLogs = true"
+        >
+          … 已折叠更早的 {{ logs.length - LOG_WINDOW_SIZE }} 行日志（点击展开全部）
+        </div>
+        <div
+          v-for="(l, i) in (showAllLogs || logs.length <= LOG_WINDOW_SIZE ? logs : logs.slice(-LOG_WINDOW_SIZE))"
+          :key="i"
+          class="ln"
+          :class="'lv-' + l.level"
+        >{{ l.line }}</div>
       </div>
     </div>
 

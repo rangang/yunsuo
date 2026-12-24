@@ -90,39 +90,42 @@ impl ServiceManager {
         map.values().map(|r| r.state.clone()).collect()
     }
 
-    /// 启动后台低频自动内存整理循环：每 3 分钟静默整理运行中服务的整棵进程树（空闲时零开销）
+    /// 启动后台低频自动内存整理循环（仅 Windows 生效，避免 macOS / Linux 后台空转）
     pub fn start_auto_memory_trim_loop(&self) {
-        let inner = self.inner.clone();
-        tauri::async_runtime::spawn(async move {
-            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(180));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            // 跳过启动瞬间首次触发
-            ticker.tick().await;
-            loop {
+        #[cfg(windows)]
+        {
+            let inner = self.inner.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(180));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                // 跳过启动瞬间首次触发
                 ticker.tick().await;
-                let pids: Vec<u32> = {
-                    let map = inner.lock().unwrap();
-                    map.values()
-                        .filter_map(|rt| {
-                            if rt.state.status == "running" {
-                                rt.state.pid
-                            } else {
-                                None
-                            }
-                        })
-                        .collect()
-                };
-                if pids.is_empty() {
-                    continue;
-                }
-                let _ = tokio::task::spawn_blocking(move || {
-                    for pid in pids {
-                        let _ = trim_process_tree_working_set(pid);
+                loop {
+                    ticker.tick().await;
+                    let pids: Vec<u32> = {
+                        let map = inner.lock().unwrap();
+                        map.values()
+                            .filter_map(|rt| {
+                                if rt.state.status == "running" {
+                                    rt.state.pid
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect()
+                    };
+                    if pids.is_empty() {
+                        continue;
                     }
-                })
-                .await;
-            }
-        });
+                    let _ = tokio::task::spawn_blocking(move || {
+                        for pid in pids {
+                            let _ = trim_process_tree_working_set(pid);
+                        }
+                    })
+                    .await;
+                }
+            });
+        }
     }
 
     /// 采样所有运行中本地服务（含子进程树）的实时物理内存占用（单位 MB），空闲时零系统调用
@@ -1043,10 +1046,11 @@ fn compose_jvm_args(s: &LocalService) -> String {
         }
     }
     if s.jdwp_port > 0 && !jvm.contains("jdwp") {
+        // NOTE: 默认仅绑定回环地址 127.0.0.1，避免无鉴权 JDWP 暴露到局域网导致远程代码执行
         push_opt(
             &mut jvm,
             &format!(
-                "-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=*:{}",
+                "-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:{}",
                 s.jdwp_port
             ),
         );
@@ -1207,12 +1211,15 @@ async fn pump_local(
     cancel: Arc<AtomicBool>,
     tx: mpsc::UnboundedSender<(String, bool)>,
 ) -> Result<(), String> {
+    use tokio::io::AsyncReadExt;
+    const MAX_LOCAL_LINE_BYTES: u64 = 64 * 1024;
     let mut reader = BufReader::new(reader);
     let mut buf: Vec<u8> = Vec::new();
     loop {
         buf.clear();
+        let mut limited = (&mut reader).take(MAX_LOCAL_LINE_BYTES);
         let n = tokio::select! {
-            r = reader.read_until(b'\n', &mut buf) => r.map_err(|e| e.to_string())?,
+            r = limited.read_until(b'\n', &mut buf) => r.map_err(|e| e.to_string())?,
             _ = tokio::time::sleep(std::time::Duration::from_millis(120)) => {
                 if cancel.load(Ordering::Relaxed) { return Ok(()); }
                 continue;
@@ -1369,7 +1376,11 @@ fn scan_jdk_executables(java_bin: &str) -> Vec<PathBuf> {
         vec![
             PathBuf::from(format!("{home}/.jdks")),
             PathBuf::from(format!("{home}/.sdkman/candidates/java")),
+            PathBuf::from(format!("{home}/.jenv/versions")),
+            PathBuf::from(format!("{home}/Library/Java/JavaVirtualMachines")),
             PathBuf::from("/Library/Java/JavaVirtualMachines"),
+            PathBuf::from("/opt/homebrew/opt"),
+            PathBuf::from("/usr/local/opt"),
             PathBuf::from("/usr/lib/jvm"),
         ]
     };
@@ -1386,6 +1397,12 @@ fn scan_jdk_executables(java_bin: &str) -> Vec<PathBuf> {
             for cand in [
                 dir.join("bin").join(java_bin),
                 dir.join("Contents").join("Home").join("bin").join(java_bin),
+                dir.join("libexec")
+                    .join("openjdk.jdk")
+                    .join("Contents")
+                    .join("Home")
+                    .join("bin")
+                    .join(java_bin),
             ] {
                 if cand.is_file() {
                     found.push(cand);
@@ -1985,13 +2002,9 @@ fn query_process_tree_memory_mb(root_pids: &[u32]) -> HashMap<u32, u64> {
     }
     #[cfg(not(windows))]
     {
-        let pid_arg = root_pids
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
+        // NOTE: 一次采集全量进程父子关系与 RSS，复用 collect_descendant_pids 统计整棵子进程树内存
         let Ok(out) = std::process::Command::new("ps")
-            .args(["-o", "pid=,rss=", "-p", &pid_arg])
+            .args(["-eo", "pid=,ppid=,rss="])
             .output()
         else {
             return HashMap::new();
@@ -2000,13 +2013,28 @@ fn query_process_tree_memory_mb(root_pids: &[u32]) -> HashMap<u32, u64> {
             return HashMap::new();
         }
         let text = String::from_utf8_lossy(&out.stdout);
-        let mut map = HashMap::new();
+        let mut parent_map: HashMap<u32, u32> = HashMap::new();
+        let mut rss_map: HashMap<u32, u64> = HashMap::new();
         for line in text.lines() {
             let mut cols = line.split_whitespace();
-            if let (Some(p), Some(kb)) = (cols.next(), cols.next()) {
-                if let (Ok(pid), Ok(rss_kb)) = (p.parse::<u32>(), kb.parse::<u64>()) {
-                    map.insert(pid, (rss_kb + 512) / 1024);
+            if let (Some(p), Some(pp), Some(kb)) = (cols.next(), cols.next(), cols.next()) {
+                if let (Ok(pid), Ok(ppid), Ok(rss_kb)) =
+                    (p.parse::<u32>(), pp.parse::<u32>(), kb.parse::<u64>())
+                {
+                    parent_map.insert(pid, ppid);
+                    rss_map.insert(pid, rss_kb);
                 }
+            }
+        }
+        let mut map = HashMap::new();
+        for &root in root_pids {
+            if !rss_map.contains_key(&root) {
+                continue;
+            }
+            let tree = collect_descendant_pids(root, &parent_map);
+            let total_kb: u64 = tree.into_iter().filter_map(|p| rss_map.get(&p).copied()).sum();
+            if total_kb > 0 {
+                map.insert(root, (total_kb + 512) / 1024);
             }
         }
         map

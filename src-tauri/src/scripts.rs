@@ -5,13 +5,26 @@
 use crate::model::{DeployProfile, Project};
 use crate::package::{ArchiveKind, PreparedDeployKind};
 
-/// shell 单引号安全转义（仅用于独立 shell 词，如变量赋值）
-fn q(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
+use crate::shell_util::sh_quote as q;
 
 /// 精确匹配 YYYYMMDD_HHMMSS 时间戳，防止同目录下 `app` 与 `app.jar` 备份产生前缀碰撞
 const TS_GLOB: &str = "[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9]";
+
+/// 严格校验回滚时间戳格式（YYYYMMDD_HHMMSS），防止路径穿越（如 `../../`）
+pub fn validate_backup_ts(ts: &str) -> Result<String, String> {
+    let trimmed = ts.trim();
+    let bytes = trimmed.as_bytes();
+    let ok = bytes.len() == 15
+        && bytes[8] == b'_'
+        && bytes[..8].iter().all(|b| b.is_ascii_digit())
+        && bytes[9..].iter().all(|b| b.is_ascii_digit());
+    if !ok {
+        return Err(format!(
+            "非法备份时间戳格式: {trimmed}（应为 YYYYMMDD_HHMMSS）"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
 
 fn cleanup_extract_backups(keep: i64) -> String {
     let n = keep.max(1);
@@ -62,6 +75,17 @@ pub fn deploy_script(
         q(ts)
     ));
     s.push_str("mkdir -p \"$APP_DIR/.backups\"\n");
+    // NOTE: 发布前预检目标分区可用空间（至少保留 20MB 基础余量 + 上传包体积的 2 倍），防止写满磁盘损坏备份或线上站点
+    s.push_str(
+        "PKG_KB=$(du -sk \"$APP_DIR/.deploy_tmp/$TS/$UPLOAD\" 2>/dev/null | awk '{print $1}' || echo 0)\n\
+         AVAIL_KB=$(df -Pk \"$APP_DIR\" 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)\n\
+         NEED_KB=$((PKG_KB * 2 + 20480))\n\
+         if [ \"${AVAIL_KB:-0}\" -gt 0 ] && [ \"$AVAIL_KB\" -lt \"$NEED_KB\" ]; then\n\
+           echo \"[deploy] 远端磁盘剩余空间不足（可用 ${AVAIL_KB}KB，预计需要 ${NEED_KB}KB），已中止发布\" >&2\n\
+           rm -rf \"$APP_DIR/.deploy_tmp/$TS\"\n\
+           exit 1\n\
+         fi\n",
+    );
     match deploy_kind {
         PreparedDeployKind::Extract { archive_kind } => {
             s.push_str(
@@ -76,8 +100,10 @@ pub fn deploy_script(
                            unzip -q \"$APP_DIR/.deploy_tmp/$TS/$UPLOAD\" -d \"$RAW\"\n\
                          elif command -v python3 >/dev/null 2>&1; then\n\
                            python3 -m zipfile -e \"$APP_DIR/.deploy_tmp/$TS/$UPLOAD\" \"$RAW\"\n\
+                         elif command -v jar >/dev/null 2>&1; then\n\
+                           (cd \"$RAW\" && jar xf \"$APP_DIR/.deploy_tmp/$TS/$UPLOAD\")\n\
                          else\n\
-                           echo \"服务器未安装 unzip 或 python3，无法解压 zip 包\" >&2\n\
+                           echo \"服务器未安装 unzip、python3 或 jar，无法解压 zip 包\" >&2\n\
                            exit 1\n\
                          fi\n",
                     );
@@ -101,11 +127,16 @@ pub fn deploy_script(
             } else {
                 s.push_str("SRC_DIR=\"$RAW\"\n");
             }
+            // NOTE: 目录替换失败时自动将 $SITE.old 移回原位，防止线上 404；替换成功后清理 .old 释放磁盘
             s.push_str(
                 "rm -rf \"$APP_DIR/$SITE.old\"\n\
                  if [ -d \"$APP_DIR/$SITE\" ]; then mv \"$APP_DIR/$SITE\" \"$APP_DIR/$SITE.old\"; fi\n\
-                 mv \"$SRC_DIR\" \"$APP_DIR/$SITE\"\n\
-                 rm -rf \"$APP_DIR/.deploy_tmp/$TS\"\n\
+                 if ! mv \"$SRC_DIR\" \"$APP_DIR/$SITE\"; then\n\
+                   if [ -d \"$APP_DIR/$SITE.old\" ]; then mv \"$APP_DIR/$SITE.old\" \"$APP_DIR/$SITE\"; fi\n\
+                   echo \"[deploy] site replace failed, restored previous site\" >&2\n\
+                   exit 1\n\
+                 fi\n\
+                 rm -rf \"$APP_DIR/$SITE.old\" \"$APP_DIR/.deploy_tmp/$TS\"\n\
                  echo \"[deploy] site replaced: $SITE\"\n",
             );
             s.push_str(&cleanup_extract_backups(profile.backup_keep));
@@ -132,6 +163,20 @@ pub fn rollback_script(project: &Project, profile: &DeployProfile, backup_ts: Op
     let dir = q(&profile.remote_dir);
     let site = q(&profile.site_dir);
     let restart = profile.restart_command.trim();
+    // 兜底防线：即便调用方绕过校验，此处也会拒绝含路径穿越的非法时间戳
+    let safe_backup_ts = match backup_ts {
+        Some(ts) => match validate_backup_ts(ts) {
+            Ok(valid) => Some(valid),
+            Err(e) => {
+                return format!(
+                    "echo {} >&2\nexit 1\n",
+                    q(&format!("[rollback] {e}"))
+                );
+            }
+        },
+        None => None,
+    };
+    let backup_ts = safe_backup_ts.as_deref();
     let mut s = String::new();
     s.push_str("set -e\n");
     s.push_str(&format!("APP_DIR={dir}\nSITE={site}\n"));
@@ -230,9 +275,9 @@ pub fn rollback_script(project: &Project, profile: &DeployProfile, backup_ts: Op
 }
 
 pub fn health_check_script(url: &str) -> String {
+    let qu = q(url);
     format!(
-        "curl -s -o /dev/null -w '%{{http_code}}' --max-time 10 {}",
-        q(url)
+        "if command -v curl >/dev/null 2>&1; then curl -s -o /dev/null -w '%{{http_code}}' --max-time 10 {qu}; elif command -v wget >/dev/null 2>&1; then wget -q -S -O /dev/null -T 10 {qu} 2>&1 | awk '/^  HTTP\\// {{code=$2}} END {{print code+0}}'; else echo 000; fi"
     )
 }
 

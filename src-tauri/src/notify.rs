@@ -4,8 +4,11 @@
 //! - macOS / Linux：基于 tauri-plugin-notification 发送结构化系统通知。
 
 use serde::Serialize;
+#[cfg(windows)]
 use std::path::{Path, PathBuf};
-use tauri::{AppHandle, Emitter, Manager, UserAttentionType};
+#[cfg(windows)]
+use tauri::Emitter;
+use tauri::{AppHandle, Manager, UserAttentionType};
 
 pub const APP_USER_MODEL_ID: &str = "com.deploypilot.app";
 pub const NOTIFICATION_ACTION_EVENT: &str = "notification-action";
@@ -101,6 +104,7 @@ pub fn flash_taskbar_if_needed(app: &AppHandle, is_error: bool) {
 }
 
 /// 唤醒并置顶聚焦主窗口
+#[cfg(windows)]
 fn focus_main_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
@@ -110,6 +114,7 @@ fn focus_main_window(app: &AppHandle) {
 }
 
 /// 在系统文件管理器中定位并选中指定文件/目录
+#[cfg(windows)]
 fn reveal_local_path(path: &str) {
     let p = PathBuf::from(path);
     #[cfg(target_os = "windows")]

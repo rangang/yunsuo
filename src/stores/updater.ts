@@ -26,6 +26,8 @@ export interface UpdateInfo {
 let pendingUpdate: Update | null = null;
 // 记录当前 pendingUpdate 已完成下载的版本号，避免重复检查时丢弃已下好的安装包
 let downloadedVersion: string | null = null;
+// 复用进行中的下载 Promise，防止 installAndRestart 与后台静默下载发生竞态
+let downloadPromise: Promise<boolean> | null = null;
 let initialized = false;
 
 /**
@@ -41,7 +43,7 @@ export function formatBytes(bytes: number): string {
 }
 
 export const useUpdaterStore = defineStore("updater", () => {
-  const currentVersion = ref("0.3.5");
+  const currentVersion = ref("0.4.1");
   const status = ref<UpdateStatus>("idle");
   const modalOpen = ref(false);
   const updateInfo = ref<UpdateInfo | null>(null);
@@ -71,6 +73,7 @@ export const useUpdaterStore = defineStore("updater", () => {
     const old = pendingUpdate;
     pendingUpdate = null;
     downloadedVersion = null;
+    downloadPromise = null;
     try {
       await old.close();
     } catch {
@@ -115,7 +118,11 @@ export const useUpdaterStore = defineStore("updater", () => {
    */
   async function downloadUpdate(silent = false): Promise<boolean> {
     if (!pendingUpdate || !updateInfo.value) return false;
-    if (status.value === "downloading" || status.value === "installing") return false;
+    if (status.value === "installing") return false;
+    // 若已有下载任务进行中，直接复用同一 Promise，避免 installAndRestart 误判失败而中止
+    if (downloadPromise) {
+      return downloadPromise;
+    }
     if (status.value === "ready" && downloadedVersion === updateInfo.value.version) {
       return true;
     }
@@ -126,34 +133,41 @@ export const useUpdaterStore = defineStore("updater", () => {
     totalBytes.value = 0;
     errorMessage.value = "";
 
-    try {
-      await pendingUpdate.download((event) => {
-        if (event.event === "Started") {
-          totalBytes.value = event.data.contentLength ?? 0;
-        } else if (event.event === "Progress") {
-          downloadedBytes.value += event.data.chunkLength;
-        } else if (event.event === "Finished") {
-          if (totalBytes.value > 0) {
-            downloadedBytes.value = totalBytes.value;
+    const task = (async () => {
+      try {
+        await pendingUpdate!.download((event) => {
+          if (event.event === "Started") {
+            totalBytes.value = event.data.contentLength ?? 0;
+          } else if (event.event === "Progress") {
+            downloadedBytes.value += event.data.chunkLength;
+          } else if (event.event === "Finished") {
+            if (totalBytes.value > 0) {
+              downloadedBytes.value = totalBytes.value;
+            }
           }
-        }
-      });
+        });
 
-      downloadedVersion = targetVersion;
-      status.value = "ready";
-      return true;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (silent) {
-        // 静默下载失败不强制弹窗，但保留可用更新信息，供用户手动点击下载
-        status.value = "available";
-        errorMessage.value = "";
-      } else {
-        status.value = "error";
-        errorMessage.value = `下载更新包失败：${msg}`;
+        downloadedVersion = targetVersion;
+        status.value = "ready";
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (silent) {
+          // 静默下载失败不强制弹窗，但保留可用更新信息，供用户手动点击下载
+          status.value = "available";
+          errorMessage.value = "";
+        } else {
+          status.value = "error";
+          errorMessage.value = `下载更新包失败：${msg}`;
+        }
+        return false;
+      } finally {
+        downloadPromise = null;
       }
-      return false;
-    }
+    })();
+
+    downloadPromise = task;
+    return task;
   }
 
   /**

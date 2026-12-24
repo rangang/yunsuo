@@ -25,9 +25,10 @@ const assets = computed(() => buildDownloadAssets(currentVersion.value))
 onMounted(async () => {
   // 仅在浏览器端检测访客系统与拉取最新版本，避免影响 VitePress SSR
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent.toLowerCase() : ''
+  const isIos = /iphone|ipad|ipod/.test(ua)
   if (ua.includes('win')) {
     detectedOs.value = 'windows'
-  } else if (ua.includes('mac')) {
+  } else if (ua.includes('mac') && !isIos) {
     detectedOs.value = 'macos'
   }
 

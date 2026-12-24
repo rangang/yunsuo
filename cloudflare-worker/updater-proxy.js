@@ -11,9 +11,17 @@
 const GITHUB_OWNER = "rangang";
 const GITHUB_REPO = "yunsuo";
 const RELEASE_PREFIX = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/releases/`;
+const CORS_HEADERS = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET, HEAD, OPTIONS",
+  "access-control-allow-headers": "Content-Type, Range",
+};
 
 export default {
   async fetch(request) {
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
     if (request.method !== "GET" && request.method !== "HEAD") {
       return new Response("Method Not Allowed", { status: 405 });
     }
@@ -21,8 +29,14 @@ export default {
     const reqUrl = new URL(request.url);
     const pathname = reqUrl.pathname;
 
-    // 拦截路径穿越，防止绕过白名单
-    if (pathname.includes("..")) {
+    // 解码后拦截路径穿越（包括 %2e%2e），防止绕过白名单
+    let decodedPath = pathname;
+    try {
+      decodedPath = decodeURIComponent(pathname);
+    } catch {
+      return new Response("Bad Request", { status: 400 });
+    }
+    if (pathname.includes("..") || decodedPath.includes("..")) {
       return new Response("Bad Request", { status: 400 });
     }
 
@@ -38,102 +52,126 @@ export default {
           headers: {
             "content-type": "application/json; charset=utf-8",
             "cache-control": "no-store",
+            ...CORS_HEADERS,
           },
         }
       );
     }
 
-    // 2. latest.json：拉取最新清单并将安装包下载链接改写为当前加速域名
-    if (
-      pathname === "/latest.json" ||
-      pathname === "/releases/latest/download/latest.json"
-    ) {
-      const upstreamUrl = `${RELEASE_PREFIX}latest/download/latest.json`;
-      const upstreamResp = await fetch(upstreamUrl, {
-        method: "GET",
-        redirect: "follow",
-        headers: {
-          "user-agent": "YunSuo-Updater-Proxy/1.0",
-          accept: "application/json",
-        },
-      });
+    try {
+      // 2. latest.json：拉取最新清单并将安装包下载链接改写为当前加速域名
+      if (
+        pathname === "/latest.json" ||
+        pathname === "/releases/latest/download/latest.json"
+      ) {
+        const upstreamUrl = `${RELEASE_PREFIX}latest/download/latest.json`;
+        const upstreamResp = await fetch(upstreamUrl, {
+          method: "GET",
+          redirect: "follow",
+          signal: AbortSignal.timeout(10000),
+          headers: {
+            "user-agent": "YunSuo-Updater-Proxy/1.0",
+            accept: "application/json",
+          },
+          cf: { cacheTtl: 180, cacheEverything: true },
+        });
 
-      if (!upstreamResp.ok) {
-        return new Response(`Upstream error: ${upstreamResp.status}`, {
-          status: upstreamResp.status,
+        if (!upstreamResp.ok) {
+          return new Response(`Upstream error: ${upstreamResp.status}`, {
+            status: upstreamResp.status,
+            headers: CORS_HEADERS,
+          });
+        }
+
+        let manifest;
+        try {
+          manifest = await upstreamResp.json();
+        } catch {
+          return new Response("Bad Gateway: invalid upstream JSON", {
+            status: 502,
+            headers: CORS_HEADERS,
+          });
+        }
+
+        if (manifest && typeof manifest === "object" && manifest.platforms) {
+          for (const key of Object.keys(manifest.platforms)) {
+            const item = manifest.platforms[key];
+            if (item && typeof item.url === "string" && item.url.startsWith(RELEASE_PREFIX)) {
+              const relPath = item.url.slice(RELEASE_PREFIX.length);
+              item.url = `${reqUrl.origin}/releases/${relPath}`;
+            }
+          }
+        }
+
+        return new Response(JSON.stringify(manifest, null, 2), {
+          status: 200,
+          headers: {
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": "public, max-age=300",
+            ...CORS_HEADERS,
+          },
         });
       }
 
-      const manifest = await upstreamResp.json();
-      if (manifest && typeof manifest === "object" && manifest.platforms) {
-        for (const key of Object.keys(manifest.platforms)) {
-          const item = manifest.platforms[key];
-          if (item && typeof item.url === "string" && item.url.startsWith(RELEASE_PREFIX)) {
-            const relPath = item.url.slice(RELEASE_PREFIX.length);
-            item.url = `${reqUrl.origin}/releases/${relPath}`;
-          }
-        }
+      // 3. Release 资产流式代理：仅放行 /releases/download/<tag>/<file> 与 /releases/latest/download/<file>
+      const isTaggedReleasePath = /^\/releases\/download\/[^/]+\/[^/]+$/.test(pathname);
+      const isLatestReleasePath = /^\/releases\/latest\/download\/[^/]+$/.test(pathname);
+
+      if (!isTaggedReleasePath && !isLatestReleasePath) {
+        return new Response("Not Found", { status: 404 });
       }
 
-      return new Response(JSON.stringify(manifest, null, 2), {
-        status: 200,
-        headers: {
-          "content-type": "application/json; charset=utf-8",
-          "cache-control": "public, max-age=300",
-          "access-control-allow-origin": "*",
-        },
+      const targetUrl = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}${pathname}`;
+      const proxyHeaders = new Headers({
+        "user-agent": "YunSuo-Updater-Proxy/1.0",
       });
-    }
+      const rangeHeader = request.headers.get("range");
+      if (rangeHeader) {
+        proxyHeaders.set("range", rangeHeader);
+      }
 
-    // 3. Release 资产流式代理：仅放行 /releases/download/<tag>/<file> 与 /releases/latest/download/<file>
-    const isAllowedReleasePath =
-      /^\/releases\/download\/[^/]+\/[^/]+$/.test(pathname) ||
-      /^\/releases\/latest\/download\/[^/]+$/.test(pathname);
+      const upstreamResp = await fetch(targetUrl, {
+        method: request.method,
+        redirect: "follow",
+        signal: AbortSignal.timeout(30000),
+        headers: proxyHeaders,
+      });
 
-    if (!isAllowedReleasePath) {
-      return new Response("Not Found", { status: 404 });
-    }
+      if (!upstreamResp.ok && upstreamResp.status !== 206) {
+        return new Response(`Upstream error: ${upstreamResp.status}`, {
+          status: upstreamResp.status,
+          headers: CORS_HEADERS,
+        });
+      }
 
-    const targetUrl = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}${pathname}`;
-    const proxyHeaders = new Headers({
-      "user-agent": "YunSuo-Updater-Proxy/1.0",
-    });
-    const rangeHeader = request.headers.get("range");
-    if (rangeHeader) {
-      proxyHeaders.set("range", rangeHeader);
-    }
+      const respHeaders = new Headers();
+      for (const h of [
+        "content-type",
+        "content-length",
+        "content-range",
+        "accept-ranges",
+        "content-disposition",
+        "etag",
+        "last-modified",
+      ]) {
+        const v = upstreamResp.headers.get(h);
+        if (v) respHeaders.set(h, v);
+      }
+      // 固定 tag 资产不可变可长缓存；latest 浮动路径仅短缓存 5 分钟，避免发版后下到旧安装包
+      respHeaders.set(
+        "cache-control",
+        isTaggedReleasePath ? "public, max-age=86400, immutable" : "public, max-age=300"
+      );
+      respHeaders.set("access-control-allow-origin", "*");
 
-    const upstreamResp = await fetch(targetUrl, {
-      method: request.method,
-      redirect: "follow",
-      headers: proxyHeaders,
-    });
-
-    if (!upstreamResp.ok && upstreamResp.status !== 206) {
-      return new Response(`Upstream error: ${upstreamResp.status}`, {
+      return new Response(upstreamResp.body, {
         status: upstreamResp.status,
+        headers: respHeaders,
       });
+    } catch (err) {
+      const msg = err && err.name === "TimeoutError" ? "Gateway Timeout" : "Bad Gateway";
+      const code = err && err.name === "TimeoutError" ? 504 : 502;
+      return new Response(msg, { status: code, headers: CORS_HEADERS });
     }
-
-    const respHeaders = new Headers();
-    for (const h of [
-      "content-type",
-      "content-length",
-      "content-range",
-      "accept-ranges",
-      "content-disposition",
-      "etag",
-      "last-modified",
-    ]) {
-      const v = upstreamResp.headers.get(h);
-      if (v) respHeaders.set(h, v);
-    }
-    respHeaders.set("cache-control", "public, max-age=86400");
-    respHeaders.set("access-control-allow-origin", "*");
-
-    return new Response(upstreamResp.body, {
-      status: upstreamResp.status,
-      headers: respHeaders,
-    });
   },
 };

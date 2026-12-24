@@ -3,6 +3,7 @@ node_modules/
 
 # Build output
 dist/
+dist-cli/
 src-tauri/target/
 yunsuo-cli/target/
 website/docs/.vitepress/dist/
@@ -11,7 +12,15 @@ website/docs/.vitepress/cache/
 # Tauri generated
 src-tauri/gen/schemas/
 
-# Logs & temp
+# Secrets & local env
+.env
+.env.*
+*.key
+*.pem
+*.p12
+
+# Agent & temp
+.superpowers/
 *.log
 .DS_Store
 Thumbs.db

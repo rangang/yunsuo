@@ -141,6 +141,29 @@ export function maskSensitiveEnvVars(envVars: string): string {
     .join("\n");
 }
 
+/**
+ * 对命令行、JVM 参数与 URL 中常见的内联凭据做脱敏，防止配置分享时意外泄露密码或 Token
+ */
+export function maskSensitiveCommandText(text: string): string {
+  if (!text) return text;
+  let masked = text;
+  // 1. URL Basic Auth: https://user:pass@host -> https://user:<请填写>@host
+  masked = masked.replace(/(https?:\/\/[^/\s:@]+:)([^@\s/]+)(@)/gi, "$1<请填写>$3");
+  // 2. Bearer / Basic Authorization 头
+  masked = masked.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, "$1 <请填写>");
+  // 3. -Dxxx.password=val / --password=val / --token=val / KEY=val 形式
+  masked = masked.replace(
+    /((?:-D|--?)[A-Za-z0-9._-]*(?:pass(?:word)?|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)[A-Za-z0-9._-]*=)("[^"]*"|'[^']*'|\S+)/gi,
+    "$1<请填写>"
+  );
+  // 4. --password val / -p val（不含 -p 8080 这种纯数字端口）
+  masked = masked.replace(
+    /(--(?:pass(?:word)?|secret|token|api[_-]?key)\s+)("[^"]*"|'[^']*'|\S+)/gi,
+    "$1<请填写>"
+  );
+  return masked;
+}
+
 function toSharedProfile(
   profile: DeployProfile,
   servers: Server[]
@@ -152,8 +175,8 @@ function toSharedProfile(
     remote_dir: profile.remote_dir,
     site_dir: profile.site_dir || "current",
     jar_name: profile.jar_name,
-    restart_command: profile.restart_command,
-    health_check_url: profile.health_check_url,
+    restart_command: maskSensitiveCommandText(profile.restart_command),
+    health_check_url: maskSensitiveCommandText(profile.health_check_url),
     backup_keep: Number(profile.backup_keep) || 3,
     is_prod: !!profile.is_prod,
     strip_root: profile.strip_root !== false,
@@ -181,9 +204,11 @@ export function buildProjectShareBundle(
       ...(options.includeLocalPath && project.local_path.trim()
         ? { local_path: project.local_path.trim() }
         : {}),
-      build_command: project.build_command,
+      build_command: maskSensitiveCommandText(project.build_command),
       artifact_path: project.artifact_path,
-      pre_build_command: project.pre_build_command,
+      pre_build_command: project.pre_build_command
+        ? maskSensitiveCommandText(project.pre_build_command)
+        : project.pre_build_command,
     },
     profiles: profiles.map((p) => toSharedProfile(p, servers)),
   };
@@ -233,10 +258,16 @@ export function buildLocalServicesShareBundle(
           : {}),
         module_path: s.module_path,
         run_mode: s.run_mode,
-        build_command: s.build_command,
-        run_command: s.run_command,
+        build_command: options.maskSecrets
+          ? maskSensitiveCommandText(s.build_command)
+          : s.build_command,
+        run_command: options.maskSecrets
+          ? maskSensitiveCommandText(s.run_command)
+          : s.run_command,
         spring_profile: s.spring_profile,
-        jvm_args: s.jvm_args,
+        jvm_args: options.maskSecrets
+          ? maskSensitiveCommandText(s.jvm_args)
+          : s.jvm_args,
         env_vars: envVars,
         port: Number(s.port) || 0,
         jdwp_port: Number(s.jdwp_port) || 0,

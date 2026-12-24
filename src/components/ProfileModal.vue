@@ -128,7 +128,6 @@ async function autoDetectProfile() {
     form.restart_command = res.restart_command;
     form.health_check_url = res.health_check_url;
     form.backup_keep = res.backup_keep;
-    form.is_prod = res.is_prod;
     form.strip_root = res.strip_root;
     form.log_path = res.log_path;
   } catch (e) {

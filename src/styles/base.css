@@ -1,14 +1,18 @@
-/* 云梭 DeployPilot 全局设计令牌 — shadcn-vue + Cursor 黑曜石电光冰蓝体系 */
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+/* 云梭 DeployPilot 全局设计令牌 — 黑曜石电光冰蓝体系 */
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
 
-@layer base {
-  * {
-    margin: 0;
-    padding: 0;
-    box-sizing: border-box;
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
   }
+}
+
+.animate-spin {
+  animation: spin 1s linear infinite;
 }
 
 :root {
@@ -66,8 +70,8 @@
   --specular: rgba(56, 189, 248, 0.085);
   --shadow-card: 0 6px 24px rgba(0, 0, 0, 0.34);
 
-  --mono: "JetBrains Mono", "Fira Code", "Cascadia Code", Consolas, "Courier New", monospace;
-  --sans: "Inter", "Segoe UI", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
+  --mono: "SF Mono", Menlo, Monaco, "JetBrains Mono", "Fira Code", "Cascadia Code", Consolas, "Courier New", monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Inter", "Segoe UI", "Microsoft YaHei", sans-serif;
 
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
 }

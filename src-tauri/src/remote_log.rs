@@ -21,9 +21,7 @@ const SUDO_PREFIX_SH: &str = "if [ \"$(id -u)\" -eq 0 ]; then SUDO=\"\"; elif co
 const MAX_GREP_SCAN_LINES: u32 = 20_000;
 const MAX_JOURNAL_GREP_LINES: u32 = 5_000;
 
-fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
+use crate::shell_util::sh_quote;
 
 /// 校验远程日志绝对路径安全性（禁止相对路径、路径穿越 `..` 及控制字符）
 pub fn validate_log_path(path: &str) -> Result<String, String> {
@@ -722,12 +720,18 @@ pub fn build_stream_script(source: &LogSource, tail_lines: u32) -> Result<String
         LogSource::File { path } => {
             let safe_path = validate_log_path(path)?;
             let q_path = sh_quote(&safe_path);
+            // NOTE: 支持免密 sudo 读 root 日志，并在 BusyBox 等精简环境不支持 tail -F 时自动回退 tail -f
             Ok(format!(
-                "F={q_path}\n\
-                 if [ ! -e \"$F\" ]; then echo \"日志文件不存在: $F\"; exit 2; fi\n\
-                 if [ ! -f \"$F\" ]; then echo \"目标路径不是常规日志文件: $F\"; exit 4; fi\n\
-                 if [ ! -r \"$F\" ]; then echo \"没有读取权限: $F\"; exit 3; fi\n\
-                 exec tail -n {n} -F -- {q_path}\n"
+                "{SUDO_PREFIX_SH}\
+                 F={q_path}\n\
+                 if ! $SUDO test -e \"$F\" 2>/dev/null && [ ! -e \"$F\" ]; then echo \"日志文件不存在: $F\"; exit 2; fi\n\
+                 if ! $SUDO test -f \"$F\" 2>/dev/null && [ ! -f \"$F\" ]; then echo \"目标路径不是常规日志文件: $F\"; exit 4; fi\n\
+                 if [ ! -r \"$F\" ] && [ -z \"$SUDO\" ]; then echo \"没有读取权限: $F\"; exit 3; fi\n\
+                 if tail -n 0 -F -- /dev/null >/dev/null 2>&1 </dev/null; then\n\
+                   exec $SUDO tail -n {n} -F -- {q_path}\n\
+                 else\n\
+                   exec $SUDO tail -n {n} -f -- {q_path}\n\
+                 fi\n"
             ))
         }
         LogSource::Systemd { unit } => {

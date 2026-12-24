@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Copy, Download, Minus, Moon, PanelLeft, RotateCw, Square, Sun, X } from "lucide-vue-next";
 import { api, isTauri } from "@/ipc";
+import { isMac } from "@/platform";
 import { applyThemeWithTransition } from "@/theme";
 import { useAppStore } from "@/stores/app";
 import { useDeployStore } from "@/stores/deploy";
@@ -190,7 +191,7 @@ onUnmounted(() => {
         type="button"
         class="tb-tool-btn"
         :class="{ active: !store.sidebarCollapsed }"
-        :title="store.sidebarCollapsed ? '展开左侧菜单 (Ctrl+B)' : '折叠左侧菜单 (Ctrl+B)'"
+        :title="store.sidebarCollapsed ? `展开左侧菜单 (${isMac ? '⌘B' : 'Ctrl+B'})` : `折叠左侧菜单 (${isMac ? '⌘B' : 'Ctrl+B'})`"
         :aria-label="store.sidebarCollapsed ? '展开左侧菜单' : '折叠左侧菜单'"
         @click="store.toggleSidebar()"
       >

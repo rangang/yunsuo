@@ -9,6 +9,7 @@ use crate::model::{
 use crate::pipeline::DeployControl;
 use crate::{bt, builder, monitor, package, remote_log, remote_term, runner, ssh, store, vault};
 use rusqlite::Connection;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,7 +18,8 @@ use tauri::{AppHandle, State};
 
 pub struct AppState {
     pub db: Arc<Mutex<Connection>>,
-    pub deploy: Arc<Mutex<Option<DeployControl>>>,
+    /// 按 project_id 隔离的运行中部署/回滚/打包任务表，支持多项目同时并发执行
+    pub deploy: Arc<Mutex<HashMap<i64, DeployControl>>>,
     pub runner: Arc<runner::ServiceManager>,
     pub ssh_pool: Arc<monitor::SshPool>,
     pub remote_logs: Arc<remote_log::RemoteLogManager>,
@@ -355,15 +357,49 @@ pub fn send_test_notification(
     crate::notify::send_desktop_notification(&app, payload)
 }
 
+/// 校验 IPC 文本文件读写路径：禁止路径穿越、敏感密钥目录及非纯文本扩展名
+fn validate_text_file_path(path: &str) -> Result<PathBuf, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("文件路径不能为空".into());
+    }
+    let pb = PathBuf::from(trimmed);
+    for comp in pb.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err("文件路径不允许包含路径穿越（..）".into());
+        }
+        if let std::path::Component::Normal(seg) = comp {
+            let lower = seg.to_string_lossy().to_lowercase();
+            if lower == ".ssh" || lower == ".gnupg" || lower == ".aws" {
+                return Err("禁止读写系统敏感凭据目录".into());
+            }
+        }
+    }
+    let ext = pb
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default();
+    if !matches!(
+        ext.as_str(),
+        "json" | "txt" | "log" | "md" | "yml" | "yaml" | "conf" | "ini" | "properties" | "xml" | "sh" | "env"
+    ) {
+        return Err(format!("仅允许读写纯文本/配置文件，不支持的扩展名: .{ext}"));
+    }
+    Ok(pb)
+}
+
 #[tauri::command]
 pub fn save_text_file(path: String, content: String) -> Result<(), String> {
-    std::fs::write(&path, content).map_err(|e| format!("写入文件失败: {e}"))
+    let safe_path = validate_text_file_path(&path)?;
+    std::fs::write(&safe_path, content).map_err(|e| format!("写入文件失败: {e}"))
 }
 
 #[tauri::command]
 pub fn read_text_file(path: String) -> Result<String, String> {
     const MAX_BYTES: u64 = 5 * 1024 * 1024;
-    let meta = std::fs::metadata(&path).map_err(|e| format!("读取文件信息失败: {e}"))?;
+    let safe_path = validate_text_file_path(&path)?;
+    let meta = std::fs::metadata(&safe_path).map_err(|e| format!("读取文件信息失败: {e}"))?;
     if !meta.is_file() {
         return Err("所选路径不是有效文件".into());
     }
@@ -488,6 +524,14 @@ pub fn get_history_log(state: State<AppState>, id: i64) -> Result<String, String
         store::get_record(&db, id)?
     };
     let file = record.log_file.ok_or("该记录没有日志文件")?;
+    // NOTE: 校验日志文件名，禁止包含路径分隔符或穿越片段
+    if file.is_empty()
+        || file.contains('/')
+        || file.contains('\\')
+        || file.contains("..")
+    {
+        return Err("非法日志文件名".into());
+    }
     std::fs::read_to_string(state.log_dir.join(file)).map_err(|e| format!("读取日志失败: {e}"))
 }
 
@@ -507,17 +551,17 @@ fn load_deploy_context(
     Ok((project, server, secret, profile))
 }
 
-fn acquire_control(state: &State<AppState>) -> Result<DeployControl, String> {
+fn acquire_control(state: &State<AppState>, project_id: i64) -> Result<DeployControl, String> {
     let mut active = state.deploy.lock().unwrap();
-    if active.is_some() {
-        return Err("已有部署/回滚任务进行中，请等待完成或先取消".into());
+    if active.contains_key(&project_id) {
+        return Err("该项目已有部署/回滚/打包任务进行中，请等待完成或先取消".into());
     }
     let c = DeployControl {
         cancel: Arc::new(AtomicBool::new(false)),
         cancel_locked: Arc::new(AtomicBool::new(false)),
         child_pid: Arc::new(Mutex::new(None)),
     };
-    *active = Some(c.clone());
+    active.insert(project_id, c.clone());
     Ok(c)
 }
 
@@ -554,7 +598,7 @@ pub async fn start_deploy(
             log_path: profile.log_path.clone(),
         })?;
     }
-    let control = acquire_control(&state)?;
+    let control = acquire_control(&state, project_id)?;
     let slot = state.deploy.clone();
     let db = state.db.clone();
     let log_dir = state.log_dir.clone();
@@ -564,7 +608,7 @@ pub async fn start_deploy(
             app, db, log_dir, project, server, secret, profile, deploy_options,
             control.cancel, control.child_pid,
         ).await;
-        *slot.lock().unwrap() = None;
+        slot.lock().unwrap().remove(&project_id);
     });
     Ok(())
 }
@@ -591,7 +635,7 @@ pub async fn start_package(
         let _ = store::set_setting(&db, "package_output_dir", &output_dir);
         proj
     };
-    let control = acquire_control(&state)?;
+    let control = acquire_control(&state, project_id)?;
     let slot = state.deploy.clone();
     let db = state.db.clone();
     let log_dir = state.log_dir.clone();
@@ -608,7 +652,7 @@ pub async fn start_package(
             control.child_pid,
         )
         .await;
-        *slot.lock().unwrap() = None;
+        slot.lock().unwrap().remove(&project_id);
     });
     Ok(())
 }
@@ -622,8 +666,12 @@ pub async fn rollback(
     env_name: String,
     backup_ts: Option<String>,
 ) -> Result<(), String> {
+    let backup_ts = match backup_ts {
+        Some(ts) if !ts.trim().is_empty() => Some(crate::scripts::validate_backup_ts(&ts)?),
+        _ => None,
+    };
     let (project, server, secret, profile) = load_deploy_context(&state, project_id, server_id, &env_name)?;
-    let control = acquire_control(&state)?;
+    let control = acquire_control(&state, project_id)?;
     let slot = state.deploy.clone();
     let db = state.db.clone();
     let log_dir = state.log_dir.clone();
@@ -632,26 +680,49 @@ pub async fn rollback(
             app, db, log_dir, project, server, secret, profile,
             backup_ts, control.cancel, control.cancel_locked,
         ).await;
-        *slot.lock().unwrap() = None;
+        slot.lock().unwrap().remove(&project_id);
     });
     Ok(())
 }
 
 #[tauri::command]
-pub fn cancel_deploy(state: State<AppState>) -> Result<(), String> {
+pub fn cancel_deploy(state: State<AppState>, project_id: Option<i64>) -> Result<(), String> {
     let active = state.deploy.lock().unwrap();
-    match active.as_ref() {
-        Some(c) => {
+    if let Some(pid) = project_id {
+        match active.get(&pid) {
+            Some(c) => {
+                if c.cancel_locked.load(Ordering::SeqCst) {
+                    return Err("回滚正在远端恢复备份与重启服务，为防止线上状态损坏，当前阶段不可取消".into());
+                }
+                c.cancel.store(true, Ordering::SeqCst);
+                if let Some(child_pid) = *c.child_pid.lock().unwrap() {
+                    builder::kill_tree(child_pid);
+                }
+                Ok(())
+            }
+            None => Err("该项目当前没有进行中的部署任务".into()),
+        }
+    } else {
+        if active.is_empty() {
+            return Err("当前没有进行中的部署任务".into());
+        }
+        let mut locked_count = 0usize;
+        let mut cancelled_count = 0usize;
+        for c in active.values() {
             if c.cancel_locked.load(Ordering::SeqCst) {
-                return Err("回滚正在远端恢复备份与重启服务，为防止线上状态损坏，当前阶段不可取消".into());
+                locked_count += 1;
+                continue;
             }
             c.cancel.store(true, Ordering::SeqCst);
-            if let Some(pid) = *c.child_pid.lock().unwrap() {
-                builder::kill_tree(pid);
+            if let Some(child_pid) = *c.child_pid.lock().unwrap() {
+                builder::kill_tree(child_pid);
             }
-            Ok(())
+            cancelled_count += 1;
         }
-        None => Err("当前没有进行中的部署任务".into()),
+        if cancelled_count == 0 && locked_count > 0 {
+            return Err("回滚正在远端恢复备份与重启服务，为防止线上状态损坏，当前阶段不可取消".into());
+        }
+        Ok(())
     }
 }
 
@@ -795,27 +866,48 @@ pub fn kill_local_port(
 #[tauri::command]
 pub fn open_local_url(url: String) -> Result<(), String> {
     let url = url.trim();
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
+    let parsed = reqwest::Url::parse(url).map_err(|_| "链接格式无效".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
         return Err("仅支持打开 http/https 链接".into());
+    }
+    // 禁止控制字符及可能被 shell 解释的危险字符
+    let safe_url = parsed.as_str();
+    if safe_url
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '"' | '\'' | '`' | '|' | '>' | '<' | '^'))
+    {
+        return Err("链接包含非法字符".into());
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| e.to_string())?;
+        // NOTE: 直接使用 Win32 ShellExecuteW 打开浏览器，彻底绕过 cmd.exe，消除命令注入风险
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = safe_url.encode_utf16().chain(std::iter::once(0)).collect();
+        // SW_SHOWNORMAL = 1
+        let ret = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(op.as_ptr()),
+                PCWSTR(target.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+            )
+        };
+        if (ret.0 as isize) <= 32 {
+            return Err(format!("打开浏览器失败 (code={})", ret.0 as isize));
+        }
     }
     #[cfg(target_os = "macos")]
     std::process::Command::new("open")
-        .arg(url)
+        .arg(safe_url)
         .spawn()
         .map_err(|e| e.to_string())?;
     #[cfg(all(not(windows), not(target_os = "macos")))]
     std::process::Command::new("xdg-open")
-        .arg(url)
+        .arg(safe_url)
         .spawn()
         .map_err(|e| e.to_string())?;
     Ok(())

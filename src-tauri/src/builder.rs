@@ -188,7 +188,7 @@ pub fn decode_line(bytes: &[u8]) -> String {
     }
 }
 
-/// 结束进程树：Windows 用 taskkill /T；unix 杀整个进程组（spawn 时已设 process_group）
+/// 结束进程树：Windows 用 taskkill /T；unix 先 SIGTERM 等待优雅退出，超时再 SIGKILL 兜底
 pub fn kill_tree(pid: u32) {
     #[cfg(windows)]
     let _ = std::process::Command::new("taskkill")
@@ -198,12 +198,37 @@ pub fn kill_tree(pid: u32) {
         .creation_flags(CREATE_NO_WINDOW)
         .status();
     #[cfg(not(windows))]
-    let _ = std::process::Command::new("kill")
-        .args(["-KILL", &format!("-{pid}")])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    {
+        let pg = format!("-{pid}");
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pg])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        // 最多等待 1.5s 让 Spring Boot 等服务触发 ShutdownHook 优雅下线
+        for _ in 0..15 {
+            let alive = std::process::Command::new("kill")
+                .args(["-0", &pg])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !alive {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &pg])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 }
+
+/// 单行最大读取字节数（64KB），防止子进程输出超长无换行内容导致 OOM
+const MAX_LINE_BYTES: usize = 64 * 1024;
 
 async fn pump(
     reader: impl tokio::io::AsyncRead + Unpin,
@@ -211,12 +236,14 @@ async fn pump(
     cancel: Arc<AtomicBool>,
     tx: mpsc::UnboundedSender<(String, bool)>,
 ) -> Result<(), String> {
+    use tokio::io::AsyncReadExt;
     let mut reader = BufReader::new(reader);
     let mut buf: Vec<u8> = Vec::new();
     loop {
         buf.clear();
+        let mut limited = (&mut reader).take(MAX_LINE_BYTES as u64);
         let n = tokio::select! {
-            r = reader.read_until(b'\n', &mut buf) => r.map_err(|e| e.to_string())?,
+            r = limited.read_until(b'\n', &mut buf) => r.map_err(|e| e.to_string())?,
             _ = tokio::time::sleep(std::time::Duration::from_millis(120)) => {
                 if cancel.load(Ordering::Relaxed) { return Err("已取消".into()); }
                 continue;

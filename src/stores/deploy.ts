@@ -1,5 +1,5 @@
 import { acceptHMRUpdate, defineStore } from "pinia";
-import { reactive, ref } from "vue";
+import { markRaw, reactive, ref } from "vue";
 import { api, onDeployEvent } from "@/ipc";
 import type { DeployEvent } from "@/ipc/types";
 import { useAppStore } from "@/stores/app";
@@ -204,7 +204,8 @@ export const useDeployStore = defineStore("deploy", () => {
 
   function pushLog(projectId: number, line: string, level: string) {
     const st = ensureState(projectId);
-    st.logs.push({ line: ensureDeployLogTimestamp(line), level });
+    // NOTE: 日志行对象为不可变快照，使用 markRaw 跳过 Vue 深度响应式代理以降低大日志内存与 GC 开销
+    st.logs.push(markRaw({ line: ensureDeployLogTimestamp(line), level }));
     if (st.logs.length > MAX_DEPLOY_LOGS) {
       st.logs.splice(0, st.logs.length - MAX_DEPLOY_LOGS);
     }

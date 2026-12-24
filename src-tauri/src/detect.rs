@@ -139,7 +139,11 @@ fn scan_local_jdk() -> Option<(PathBuf, String)> {
         vec![
             PathBuf::from(format!("{home}/.jdks")),
             PathBuf::from(format!("{home}/.sdkman/candidates/java")),
+            PathBuf::from(format!("{home}/.jenv/versions")),
+            PathBuf::from(format!("{home}/Library/Java/JavaVirtualMachines")),
             PathBuf::from("/Library/Java/JavaVirtualMachines"),
+            PathBuf::from("/opt/homebrew/opt"),
+            PathBuf::from("/usr/local/opt"),
             PathBuf::from("/usr/lib/jvm"),
             PathBuf::from("/opt/java"),
         ]
@@ -154,10 +158,16 @@ fn scan_local_jdk() -> Option<(PathBuf, String)> {
             if !dir.is_dir() {
                 continue;
             }
-            // 常规目录：<jdk>/bin/java[.exe]；macOS Bundle：<jdk>/Contents/Home/bin/java
+            // 常规目录：<jdk>/bin/java[.exe]；macOS Bundle：<jdk>/Contents/Home/bin/java；Homebrew：<formula>/libexec/openjdk.jdk/Contents/Home/bin/java
             let candidates = [
                 dir.join("bin").join(JAVA_BIN),
                 dir.join("Contents").join("Home").join("bin").join(JAVA_BIN),
+                dir.join("libexec")
+                    .join("openjdk.jdk")
+                    .join("Contents")
+                    .join("Home")
+                    .join("bin")
+                    .join(JAVA_BIN),
             ];
             for exe in candidates {
                 if let Some(ver) = probe_executable_first_line(&exe, &["-version"]) {
@@ -1331,11 +1341,8 @@ pub fn build_suggested_profile(
         }
     };
 
-    let server_name_lower = server.name.to_ascii_lowercase();
-    let is_prod = server.name.contains("生产")
-        || server.name.contains("线上")
-        || server.name.contains("正式")
-        || server_name_lower.contains("prod");
+    // NOTE: 生产环境标记默认不开启，需由用户按需手动开启
+    let is_prod = false;
 
     let probed_remote = remote_output.is_some();
     let scan = remote_output.map(parse_remote_scan);
@@ -1834,7 +1841,7 @@ yjl-auth.service
         let res = build_suggested_profile(&server, &req, 3, Some(remote_out), None);
         assert!(res.probed_remote);
         assert!(res.matched_existing);
-        assert!(res.is_prod);
+        assert!(!res.is_prod);
         assert_eq!(res.remote_dir, "/opt/yjl");
         assert_eq!(res.jar_name, "yjl-auth.jar");
         assert_eq!(res.restart_command, "systemctl restart yjl-auth");

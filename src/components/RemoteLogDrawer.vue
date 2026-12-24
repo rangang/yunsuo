@@ -716,7 +716,8 @@ onUnmounted(() => {
           :class="'lv-' + l.level"
         >
           <span class="ln-no">{{ idx + 1 }}</span>
-          <span class="ln-txt">
+          <span v-if="!localSearch.trim()" class="ln-txt">{{ l.text }}</span>
+          <span v-else class="ln-txt">
             <template v-for="(seg, si) in splitHighlight(l.text, localSearch)" :key="si">
               <mark v-if="seg.hit" class="hl">{{ seg.text }}</mark>
               <template v-else>{{ seg.text }}</template>

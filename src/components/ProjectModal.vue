@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { api, onFileDrop, pickDirectory, pickFile } from "@/ipc";
+import { isMac } from "@/platform";
 import { useAppStore } from "@/stores/app";
 import {
   effectiveDeployMode,
@@ -174,7 +175,6 @@ async function runServerSuggest(force = false) {
     deployForm.restart_command = res.restart_command;
     deployForm.health_check_url = res.health_check_url;
     deployForm.backup_keep = res.backup_keep;
-    deployForm.is_prod = res.is_prod;
     deployForm.strip_root = res.strip_root;
     deployForm.log_path = res.log_path;
   } catch {
@@ -499,11 +499,13 @@ function onPackageKindChange(kind: ProjectType) {
   }
 }
 
+let modalDisposed = false;
+
 onMounted(async () => {
   if (isEdit.value && selectedServerId.value !== null) {
     void loadOrSuggestForServer(selectedServerId.value);
   }
-  unlistenDrop = await onFileDrop((ev) => {
+  const unlisten = await onFileDrop((ev) => {
     if (ev.kind === "over") {
       draggingOver.value = true;
     } else if (ev.kind === "leave") {
@@ -520,9 +522,16 @@ onMounted(async () => {
       }
     }
   });
+  // 防止弹窗在 await 期间已关闭导致原生拖拽监听永久泄漏
+  if (modalDisposed) {
+    unlisten();
+  } else {
+    unlistenDrop = unlisten;
+  }
 });
 
 onBeforeUnmount(() => {
+  modalDisposed = true;
   if (pathDebounceTimer) clearTimeout(pathDebounceTimer);
   if (profileDebounceTimer) clearTimeout(profileDebounceTimer);
   if (unlistenDrop) unlistenDrop();
@@ -653,7 +662,7 @@ async function save() {
             <input
               v-model="form.local_path"
               class="input mono"
-              placeholder="选择、粘贴或直接拖入项目文件夹，如 D:\projects\my-app"
+              :placeholder="isMac ? '选择、粘贴或直接拖入项目文件夹，如 /Users/you/projects/my-app' : '选择、粘贴或直接拖入项目文件夹，如 D:\\projects\\my-app'"
               @input="onLocalPathInput"
               @blur="onLocalPathBlur"
             />

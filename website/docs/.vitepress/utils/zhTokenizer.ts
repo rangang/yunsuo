@@ -26,5 +26,5 @@ export function tokenizeZh(text: string): string[] {
     }
   }
 
-  return tokens
+  return Array.from(new Set(tokens))
 }

@@ -11,7 +11,69 @@ pub enum Auth<'a> {
     },
 }
 
-pub struct TestHandler;
+pub struct TestHandler {
+    host_key_id: String,
+    mismatch_reason: Option<String>,
+}
+
+impl TestHandler {
+    fn new(host: &str, port: u16) -> Self {
+        Self {
+            host_key_id: format!("[{}]:{}", host.trim().to_lowercase(), port),
+            mismatch_reason: None,
+        }
+    }
+}
+
+/// 返回云梭本地 known_hosts 文件路径（与 data.db 同目录）
+fn known_hosts_path() -> std::path::PathBuf {
+    crate::default_data_dir()
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join("known_hosts")
+}
+
+/// 基于 TOFU（首次信任并持久化）校验 SSH 主机公钥指纹，防范 MITM 中间人攻击
+fn verify_or_record_host_key(host_key_id: &str, key_type: &str, fingerprint: &str) -> Result<(), String> {
+    let path = known_hosts_path();
+    if let Ok(content) = std::fs::read_to_string(&path) {
+        for line in content.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 3 && parts[0] == host_key_id && parts[1] == key_type {
+                if parts[2] == fingerprint {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "SSH 主机密钥指纹不匹配（可能存在中间人攻击或服务器已重装）！\n目标: {host_key_id}\n已记录: {}\n当前: {fingerprint}\n如确认服务器已合法重建，请删除 {} 中对应记录后重试。",
+                    parts[2],
+                    path.display()
+                ));
+            }
+        }
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        use std::io::Write;
+        let _ = writeln!(f, "{host_key_id} {key_type} {fingerprint}");
+    }
+    Ok(())
+}
+
+/// 展开私钥路径中的 `~/` 前缀（适配 macOS / Linux 常见写法）
+fn expand_tilde_path(raw: &str) -> std::path::PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+            return std::path::PathBuf::from(home).join(rest);
+        }
+    }
+    std::path::PathBuf::from(trimmed)
+}
 
 #[async_trait::async_trait]
 impl russh::client::Handler for TestHandler {
@@ -19,10 +81,17 @@ impl russh::client::Handler for TestHandler {
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &russh_keys::key::PublicKey,
+        server_public_key: &russh_keys::key::PublicKey,
     ) -> Result<bool, Self::Error> {
-        // M1：信任首次连接的主机密钥；后续版本实现 known_hosts 校验与指纹确认
-        Ok(true)
+        let key_type = server_public_key.name();
+        let fingerprint = server_public_key.fingerprint();
+        match verify_or_record_host_key(&self.host_key_id, key_type, &fingerprint) {
+            Ok(()) => Ok(true),
+            Err(reason) => {
+                self.mismatch_reason = Some(reason);
+                Ok(false)
+            }
+        }
     }
 }
 
@@ -56,12 +125,33 @@ pub async fn connect_and_auth(
     username: &str,
     auth: Auth<'_>,
 ) -> Result<russh::client::Handle<TestHandler>, BoxError> {
-    let config = Arc::new(russh::client::Config::default());
-    let mut session = russh::client::connect(config, (host, port), TestHandler).await?;
+    // NOTE: 显式开启 TCP_NODELAY 并增大通道流控窗口，避免 Nagle/Delayed ACK 与小窗口拖慢大文件上传
+    let stream = tokio::net::TcpStream::connect((host, port)).await?;
+    let _ = stream.set_nodelay(true);
+    let config = Arc::new(russh::client::Config {
+        window_size: 16 * 1024 * 1024,
+        maximum_packet_size: 32768,
+        keepalive_interval: Some(Duration::from_secs(30)),
+        keepalive_max: 3,
+        ..russh::client::Config::default()
+    });
+    let mut session = russh::client::connect_stream(config, stream, TestHandler::new(host, port))
+        .await
+        .map_err(|e| -> BoxError {
+            if matches!(e, russh::Error::UnknownKey) {
+                return format!(
+                    "SSH 主机密钥指纹校验失败（目标 [{host}]:{port}），可能存在中间人攻击或服务器已重装；如确认合法，请清理 {} 中的旧指纹记录后重试",
+                    known_hosts_path().display()
+                )
+                .into();
+            }
+            Box::new(e)
+        })?;
     let authed = match auth {
         Auth::Password(pw) => session.authenticate_password(username, pw).await?,
         Auth::Key { path, passphrase } => {
-            let key = russh_keys::load_secret_key(std::path::Path::new(path), passphrase)?;
+            let expanded = expand_tilde_path(path);
+            let key = russh_keys::load_secret_key(&expanded, passphrase)?;
             session
                 .authenticate_publickey(username, Arc::new(key))
                 .await?
