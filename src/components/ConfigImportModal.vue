@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
-import { ClipboardPaste, FolderOpen, Upload } from "lucide-vue-next";
+import { ClipboardPaste, FolderOpen, ShieldAlert, Upload } from "lucide-vue-next";
 import { api, pickDirectory, pickJsonFileContent } from "@/ipc";
 import type { LocalService, Project, Server } from "@/ipc/types";
 import {
@@ -64,6 +64,47 @@ const profileOptions = computed<SelectOption[]>(() => {
     value: idx,
     sub: p.remote_dir,
   }));
+});
+
+const DANGEROUS_ENV_RE =
+  /^(LD_PRELOAD|LD_AUDIT|LD_LIBRARY_PATH|DYLD_INSERT_LIBRARIES|DYLD_LIBRARY_PATH|DYLD_FRAMEWORK_PATH|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|JDK_JAVA_OPTIONS|NODE_OPTIONS|PYTHONPATH|RUBYOPT)$/i;
+
+/** 检测本地服务环境变量中是否包含可能导致代码或动态库注入的高危键 */
+function findRiskyEnvKeys(envVars: string): string[] {
+  if (!envVars.trim()) return [];
+  const hits = new Set<string>();
+  for (const line of envVars.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const key = trimmed.slice(0, eqIdx).trim();
+    if (DANGEROUS_ENV_RE.test(key)) hits.add(key);
+  }
+  return Array.from(hits);
+}
+
+const importRiskSummary = computed<{ commands: string[]; riskyEnvKeys: string[] }>(() => {
+  const b = bundle.value;
+  if (!b) return { commands: [], riskyEnvKeys: [] };
+  const commands: string[] = [];
+  const riskySet = new Set<string>();
+
+  if (b.kind === "project_bundle" && props.mode === "project") {
+    if (b.project.pre_build_command?.trim()) commands.push("构建前命令");
+    if (b.project.build_command.trim()) commands.push("构建命令");
+    if (b.profiles.some((p) => p.restart_command.trim())) commands.push("远程重启命令");
+  } else if (b.kind !== "local_services" && props.mode === "profile") {
+    if (selectedSharedProfile.value?.restart_command.trim()) commands.push("远程重启命令");
+  } else if (b.kind === "local_services" && props.mode === "local") {
+    const selected = b.services.filter((_, i) => selectedServiceIndices.value.includes(i));
+    if (selected.some((s) => s.build_command.trim())) commands.push("本地构建命令");
+    if (selected.some((s) => s.run_command.trim())) commands.push("本地启动命令");
+    for (const s of selected) {
+      for (const k of findRiskyEnvKeys(s.env_vars)) riskySet.add(k);
+    }
+  }
+  return { commands, riskyEnvKeys: Array.from(riskySet) };
 });
 
 const selectedSharedProfile = computed<SharedDeployProfile | null>(() => {
@@ -297,7 +338,31 @@ async function confirmImport() {
         <span v-if="bundle.profiles.length > 0" class="tag purple">含 {{ bundle.profiles.length }} 份部署配置</span>
       </div>
 
-      <div class="form-grid">
+      <div v-if="importRiskSummary.commands.length > 0" class="security-warn">
+        <ShieldAlert :size="14" :stroke-width="2" class="sw-icon" />
+        <span>
+          此配置包含可执行命令（{{ importRiskSummary.commands.join("、") }}）。请仅导入来源可信的配置，并在保存或运行前核对下方命令内容。
+        </span>
+      </div>
+
+      <div class="kv-list cmd-preview">
+        <div v-if="bundle.project.pre_build_command?.trim()" class="kv-row">
+          <span class="k">构建前命令</span>
+          <span class="v mono">{{ bundle.project.pre_build_command }}</span>
+        </div>
+        <div v-if="bundle.project.build_command.trim()" class="kv-row">
+          <span class="k">构建命令</span>
+          <span class="v mono">{{ bundle.project.build_command }}</span>
+        </div>
+        <template v-for="(p, idx) in bundle.profiles" :key="idx">
+          <div v-if="p.restart_command.trim()" class="kv-row">
+            <span class="k">重启命令</span>
+            <span class="v mono">{{ p.restart_command }}</span>
+          </div>
+        </template>
+      </div>
+
+      <div class="form-grid" style="margin-top: 10px">
         <div class="field full">
           <label>项目名称 <span class="req">*</span></label>
           <input v-model="projectName" class="input" placeholder="输入导入后的项目名称" />
@@ -345,6 +410,11 @@ async function confirmImport() {
         />
       </div>
 
+      <div v-if="importRiskSummary.commands.length > 0" class="security-warn">
+        <ShieldAlert :size="14" :stroke-width="2" class="sw-icon" />
+        <span>此部署配置包含远程重启命令，请确认来源可信后再应用到表单。</span>
+      </div>
+
       <div class="kv-list">
         <div class="kv-row"><span class="k">远程目录</span><span class="v mono">{{ selectedSharedProfile.remote_dir }}</span></div>
         <div class="kv-row"><span class="k">目标子目录</span><span class="v mono">{{ selectedSharedProfile.site_dir }}</span></div>
@@ -360,6 +430,19 @@ async function confirmImport() {
       <div class="pc-head">
         <span class="tag green">已解析 {{ bundle.services.length }} 个本地服务</span>
         <span class="tag blue">已选 {{ selectedServiceIndices.length }}</span>
+      </div>
+
+      <div
+        v-if="importRiskSummary.commands.length > 0 || importRiskSummary.riskyEnvKeys.length > 0"
+        class="security-warn"
+      >
+        <ShieldAlert :size="14" :stroke-width="2" class="sw-icon" />
+        <span>
+          请核对即将导入的命令与环境变量。
+          <template v-if="importRiskSummary.riskyEnvKeys.length > 0">
+            检测到高危环境变量：<strong>{{ importRiskSummary.riskyEnvKeys.join("、") }}</strong>（动态库注入类变量在运行时会被自动拦截）。
+          </template>
+        </span>
       </div>
 
       <div class="svc-check-list">
@@ -379,9 +462,11 @@ async function confirmImport() {
               <span v-if="svc.port > 0" class="mono sc-port">:{{ svc.port }}</span>
               <span v-if="svc.group_name" class="sc-grp">{{ svc.group_name }}</span>
             </div>
-            <div v-if="svc.module_path || svc.run_command" class="sc-sub mono">
-              {{ svc.module_path || svc.run_command }}
-            </div>
+            <div v-if="svc.module_path" class="sc-sub mono">模块: {{ svc.module_path }}</div>
+            <div v-if="svc.build_command.trim()" class="sc-detail mono">构建: {{ svc.build_command }}</div>
+            <div v-if="svc.run_command.trim()" class="sc-detail mono">启动: {{ svc.run_command }}</div>
+            <div v-if="svc.jvm_args.trim()" class="sc-detail mono">JVM: {{ svc.jvm_args }}</div>
+            <div v-if="svc.env_vars.trim()" class="sc-detail mono sc-env">ENV: {{ svc.env_vars }}</div>
           </div>
         </label>
       </div>
@@ -569,6 +654,36 @@ async function confirmImport() {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.sc-detail {
+  font-size: 11px;
+  color: var(--text-sub, var(--text));
+  margin-top: 3px;
+  word-break: break-all;
+  white-space: pre-wrap;
+}
+.sc-env {
+  color: var(--faint);
+}
+.cmd-preview {
+  margin-top: 8px;
+}
+.security-warn {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin-bottom: 8px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  background: var(--amber-dim, rgba(245, 158, 11, 0.12));
+  color: var(--amber, #b45309);
+  border: 1px solid rgba(245, 158, 11, 0.25);
+}
+.sw-icon {
+  flex: none;
+  margin-top: 2px;
 }
 .hint-err {
   margin-top: 10px;

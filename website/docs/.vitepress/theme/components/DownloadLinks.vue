@@ -133,13 +133,13 @@ onMounted(async () => {
       </div>
     </div>
 
-    <!-- 可选：CLI & MCP Server 下载区 -->
+    <!-- 可选：CLI 命令行工具下载区 -->
     <div v-if="props.showCli" class="ys-cli-section">
       <div class="ys-cli-header">
         <Terminal :size="18" />
         <div>
-          <h3>yunsuo-cli（命令行工具 &amp; AI Agent MCP Server）</h3>
-          <p>与桌面端共享本地 SQLite 配置库与系统凭据保险箱，供 Cursor / Claude Code / Antigravity 直接调用。</p>
+          <h3>yunsuo-cli（命令行工具）</h3>
+          <p>与桌面端共享本地 SQLite 配置库与系统凭据保险箱，支持脚本与终端直接执行部署、回滚与查询。</p>
         </div>
       </div>
 

@@ -90,6 +90,28 @@ impl ServiceManager {
         map.values().map(|r| r.state.clone()).collect()
     }
 
+    /// 获取所有活跃本地服务的根 PID（用于隐藏托盘整理内存时排除本地服务子进程树）
+    pub fn active_root_pids(&self) -> Vec<u32> {
+        let map = self.inner.lock().unwrap();
+        let mut pids = Vec::new();
+        for rt in map.values() {
+            if rt.state.status == "stopped" {
+                continue;
+            }
+            if let Some(pid) = *rt.child_pid.lock().unwrap() {
+                if !pids.contains(&pid) {
+                    pids.push(pid);
+                }
+            }
+            if let Some(pid) = rt.state.pid {
+                if !pids.contains(&pid) {
+                    pids.push(pid);
+                }
+            }
+        }
+        pids
+    }
+
     /// 启动后台低频自动内存整理循环（仅 Windows 生效，避免 macOS / Linux 后台空转）
     pub fn start_auto_memory_trim_loop(&self) {
         #[cfg(windows)]
@@ -1148,6 +1170,15 @@ fn resolve_jar_path(work_dir: &Path, pattern: &str) -> Result<String, String> {
     Ok(candidates.pop().unwrap().to_string_lossy().into_owned())
 }
 
+/// 判断环境变量名是否属于动态库/代码注入类高危变量
+fn is_blocked_env_key(key: &str) -> bool {
+    let upper = key.trim().to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "LD_PRELOAD" | "LD_AUDIT" | "DYLD_INSERT_LIBRARIES" | "DYLD_FRAMEWORK_PATH"
+    )
+}
+
 fn parse_env_vars(raw: &str) -> Vec<(String, String)> {
     raw.lines()
         .filter_map(|line| {
@@ -1157,7 +1188,7 @@ fn parse_env_vars(raw: &str) -> Vec<(String, String)> {
             }
             let (k, v) = l.split_once('=')?;
             let k = k.trim();
-            if k.is_empty() {
+            if k.is_empty() || is_blocked_env_key(k) {
                 return None;
             }
             Some((k.to_string(), v.trim().to_string()))
@@ -1977,9 +2008,36 @@ async fn stream_child_process(
     Ok(status.code().unwrap_or(-1))
 }
 
-/// 整理云梭主进程及其所有 WebView2 子进程的物理工作集（用于窗口隐藏到托盘时自动瘦身）
-pub fn trim_app_process_tree() -> usize {
-    trim_process_tree_working_set(std::process::id())
+/// 整理云梭主进程及其所有 WebView2 子进程的物理工作集（用于窗口隐藏到托盘时自动瘦身）。
+/// 会自动排除 `excluded_root_pids` 及其后代进程树，避免影响正在运行的本地服务。
+pub fn trim_app_process_tree(excluded_root_pids: &[u32]) -> usize {
+    #[cfg(windows)]
+    {
+        use std::collections::HashSet;
+        let parent_map = snapshot_process_parents_win();
+        let mut excluded: HashSet<u32> = HashSet::new();
+        for &root in excluded_root_pids {
+            for pid in collect_descendant_pids(root, &parent_map) {
+                excluded.insert(pid);
+            }
+        }
+        let pids = collect_descendant_pids(std::process::id(), &parent_map);
+        let mut count = 0usize;
+        for pid in pids {
+            if excluded.contains(&pid) {
+                continue;
+            }
+            if trim_process_working_set(pid) {
+                count += 1;
+            }
+        }
+        count
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = excluded_root_pids;
+        0
+    }
 }
 
 /// 查询指定根 PID 列表（含各自整棵子进程树）的物理内存总占用（MB）
@@ -2620,12 +2678,14 @@ pub fn kill_port(port: u16) -> Result<usize, String> {
             .map_err(|e| format!("执行 netstat 失败: {e}"))?;
         let text = builder::decode_line(&output.stdout);
         let needle = format!(":{port}");
+        let self_pid = std::process::id();
         let mut pids = Vec::new();
         for line in text.lines() {
             let cols: Vec<&str> = line.split_whitespace().collect();
             if cols.len() >= 5 && cols[1].ends_with(&needle) && cols[3].eq_ignore_ascii_case("LISTENING") {
                 if let Ok(pid) = cols[4].parse::<u32>() {
-                    if pid > 0 && !pids.contains(&pid) {
+                    // 排除系统空闲/内核进程（PID 0/4）以及云梭自身进程
+                    if pid > 4 && pid != self_pid && !pids.contains(&pid) {
                         pids.push(pid);
                     }
                 }
@@ -2644,12 +2704,36 @@ pub fn kill_port(port: u16) -> Result<usize, String> {
             .output()
             .map_err(|e| format!("执行 lsof 失败: {e}"))?;
         let text = String::from_utf8_lossy(&output.stdout);
+        let self_pid = std::process::id();
         let mut count = 0;
         for line in text.lines() {
             if let Ok(pid) = line.trim().parse::<u32>() {
+                if pid <= 1 || pid == self_pid {
+                    continue;
+                }
+                // 先发送 SIGTERM 允许服务优雅关闭，超时后再 SIGKILL 兜底
+                let pid_str = pid.to_string();
                 let _ = std::process::Command::new("kill")
-                    .args(["-9", &pid.to_string()])
+                    .args(["-TERM", &pid_str])
                     .status();
+                let mut exited = false;
+                for _ in 0..10 {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    let alive = std::process::Command::new("kill")
+                        .args(["-0", &pid_str])
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    if !alive {
+                        exited = true;
+                        break;
+                    }
+                }
+                if !exited {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-KILL", &pid_str])
+                        .status();
+                }
                 count += 1;
             }
         }

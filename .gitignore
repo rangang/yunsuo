@@ -3,9 +3,7 @@ node_modules/
 
 # Build output
 dist/
-dist-cli/
 src-tauri/target/
-yunsuo-cli/target/
 website/docs/.vitepress/dist/
 website/docs/.vitepress/cache/
 

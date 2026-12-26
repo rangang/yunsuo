@@ -1,12 +1,11 @@
 import { acceptHMRUpdate, defineStore } from "pinia";
 import { ref } from "vue";
 import { api } from "@/ipc";
-import type { Project, Server, ServerNodeMetrics, ServerSnapshot, TestResult } from "@/ipc/types";
+import type { Project, Server, TestResult } from "@/ipc/types";
 
 export type View =
   | { kind: "project"; id: number | null }
   | { kind: "local-run" }
-  | { kind: "monitor" }
   | { kind: "servers" }
   | { kind: "history" }
   | { kind: "settings"; section?: string };
@@ -24,41 +23,10 @@ export interface PendingProjectAction {
   nonce: number;
 }
 
-export interface TelemetrySummary {
-  serverId: number;
-  serverName: string;
-  host: string;
-  protocol: string;
-  latencyMs: number | null;
-  sampledAt: string;
-  live: boolean;
-  cpuPercent: number | null;
-}
-
 export interface PendingTerminalRequest {
   serverId: number;
   initialDir: string | null;
   nonce: number;
-}
-
-/** 侧边栏服务器节点的真实探测状态（不含任何本地虚构数值） */
-export interface ServerNodeState {
-  status: "probing" | "online" | "offline";
-  online: boolean;
-  latencyMs: number | null;
-  sampledAt: string;
-  hostname: string;
-  osName: string;
-  cpuCores: number | null;
-  cpuPercent: number | null;
-  memTotalMb: number | null;
-  memUsedMb: number | null;
-  memPercent: number | null;
-  diskPercent: number | null;
-  diskAvailGb: number | null;
-  load1m: number | null;
-  uptimeSecs: number | null;
-  error: string | null;
 }
 
 const TARGET_STORAGE_KEY = "yunsuo_project_targets";
@@ -113,27 +81,13 @@ export const useAppStore = defineStore("app", () => {
   const projectTargets = ref<Record<number, ProjectTarget>>(loadSavedTargets());
   /** 服务器连接测试结果（跨页面保留） */
   const serverTests = ref<Record<number, { status: "testing" | "done"; result?: TestResult }>>({});
-  /** 服务器监控页当前选中的服务器 ID */
-  const monitorServerId = ref<number | null>(null);
   /** 上次选中的项目 ID，便于从图标轨一键回到部署页 */
   const lastProjectId = ref<number | null>(null);
   /** 左侧主导航菜单栏是否折叠为仅图标态 */
   const sidebarCollapsed = ref(loadSavedSidebarCollapsed());
-  /** 供底部状态栏与节点列表复用的最新遥测摘要 */
-  const telemetrySummary = ref<TelemetrySummary | null>(null);
-  /** 各节点最近一次采样 CPU%（保留兼容） */
-  const serverCpuCache = ref<Record<number, number | null>>({});
-  /** 各服务器节点的真实实时探测结果（按 server_id 隔离） */
-  const serverNodes = ref<Record<number, ServerNodeState>>({});
-  /** 是否正在批量探测所有服务器节点 */
-  const probingAllNodes = ref(false);
-  /** 正在探测中的节点集合，避免同一节点并发重复触发 */
-  const probingNodeIds = new Set<number>();
-  /** 递增序号，防止过期探测回包覆盖最新真实采样 */
-  const nodeProbeSeq = new Map<number, number>();
   /** 由侧边栏「更多操作」发起、需在 ProjectView 中执行的待处理动作 */
   const pendingProjectAction = ref<PendingProjectAction | null>(null);
-  /** 由侧边栏或部署页发起、在服务器排障工作台自动打开 SSH 终端的请求 */
+  /** 由部署页等位置发起、在服务器管理页自动打开 SSH 终端的请求 */
   const pendingTerminalRequest = ref<PendingTerminalRequest | null>(null);
   let pendingActionSeq = 0;
 
@@ -172,19 +126,15 @@ export const useAppStore = defineStore("app", () => {
     projectStatus.value = statuses;
     loaded.value = true;
 
-    // 清理已删除服务器的节点探测缓存
+    // 清理已删除服务器的测试缓存
     const validServerIds = new Set(s.map((item) => item.id));
-    for (const key of Object.keys(serverNodes.value)) {
+    for (const key of Object.keys(serverTests.value)) {
       const sid = Number(key);
       if (!validServerIds.has(sid)) {
-        delete serverNodes.value[sid];
-        delete serverCpuCache.value[sid];
+        delete serverTests.value[sid];
       }
     }
 
-    if (!monitorServerId.value || !s.some((x) => x.id === monitorServerId.value)) {
-      monitorServerId.value = s.length > 0 ? s[0].id : null;
-    }
     if (!lastProjectId.value && p.length > 0) {
       lastProjectId.value = p[0].id;
     }
@@ -228,18 +178,12 @@ export const useAppStore = defineStore("app", () => {
     view.value = { kind: "project", id };
   }
 
-  function openServerMonitor(serverId?: number | null) {
-    if (serverId) {
-      monitorServerId.value = serverId;
-    } else if (!monitorServerId.value && servers.value.length > 0) {
-      monitorServerId.value = servers.value[0].id;
-    }
-    view.value = { kind: "monitor" };
+  function openServersView() {
+    view.value = { kind: "servers" };
   }
 
   function requestServerTerminal(serverId: number, initialDir: string | null = null) {
-    monitorServerId.value = serverId;
-    view.value = { kind: "monitor" };
+    view.value = { kind: "servers" };
     pendingTerminalRequest.value = {
       serverId,
       initialDir,
@@ -257,149 +201,6 @@ export const useAppStore = defineStore("app", () => {
   function toggleSidebar() {
     sidebarCollapsed.value = !sidebarCollapsed.value;
     persistSidebarCollapsed(sidebarCollapsed.value);
-  }
-
-  function updateTelemetrySummary(summary: TelemetrySummary | null) {
-    telemetrySummary.value = summary;
-    if (summary) {
-      serverCpuCache.value[summary.serverId] = summary.cpuPercent;
-    }
-  }
-
-  function applyNodeMetrics(metrics: ServerNodeMetrics) {
-    const sid = metrics.server_id;
-    serverNodes.value[sid] = {
-      status: metrics.online ? "online" : "offline",
-      online: metrics.online,
-      latencyMs: metrics.online ? metrics.latency_ms : null,
-      sampledAt: metrics.sampled_at,
-      hostname: metrics.hostname,
-      osName: metrics.os_name,
-      cpuCores: metrics.cpu_cores,
-      cpuPercent: metrics.cpu_percent,
-      memTotalMb: metrics.mem_total_mb,
-      memUsedMb: metrics.mem_used_mb,
-      memPercent: metrics.mem_percent,
-      diskPercent: metrics.disk_percent,
-      diskAvailGb: metrics.disk_avail_gb,
-      load1m: metrics.load_1m,
-      uptimeSecs: metrics.uptime_secs,
-      error: metrics.error,
-    };
-    serverCpuCache.value[sid] = metrics.online ? metrics.cpu_percent : null;
-  }
-
-  /** 将监控页完整真实快照同步至侧边栏服务器节点，避免重复采样 */
-  function updateServerNodeFromSnapshot(snap: ServerSnapshot) {
-    const sid = snap.server_id;
-    nodeProbeSeq.set(sid, (nodeProbeSeq.get(sid) ?? 0) + 1);
-    const shortTs = snap.sampled_at.includes(" ")
-      ? snap.sampled_at.split(" ").pop() || snap.sampled_at
-      : snap.sampled_at;
-    const rootDisk =
-      snap.system.disks.find((d) => d.mount === "/") ?? snap.system.disks[0] ?? null;
-    const diskAvailGb = rootDisk
-      ? rootDisk.avail_gb
-      : snap.system.disk_total_gb > 0
-        ? Math.max(0, Number((snap.system.disk_total_gb - snap.system.disk_used_gb).toFixed(1)))
-        : null;
-    serverNodes.value[sid] = {
-      status: "online",
-      online: true,
-      latencyMs: snap.latency_ms,
-      sampledAt: shortTs,
-      hostname: snap.system.hostname,
-      osName: snap.system.os_name,
-      cpuCores: snap.system.cpu_cores > 0 ? snap.system.cpu_cores : null,
-      cpuPercent: snap.system.cpu_percent,
-      memTotalMb: snap.system.mem_total_mb > 0 ? snap.system.mem_total_mb : null,
-      memUsedMb: snap.system.mem_total_mb > 0 ? snap.system.mem_used_mb : null,
-      memPercent: snap.system.mem_total_mb > 0 ? snap.system.mem_percent : null,
-      diskPercent: snap.system.disk_total_gb > 0 ? snap.system.disk_percent : null,
-      diskAvailGb,
-      load1m: Number.isFinite(snap.system.load_avg[0]) ? snap.system.load_avg[0] : null,
-      uptimeSecs: snap.system.uptime_secs > 0 ? snap.system.uptime_secs : null,
-      error: null,
-    };
-    serverCpuCache.value[sid] = snap.system.cpu_percent;
-  }
-
-  /** 采样失败时立即标记节点离线并清空旧资源读数，避免展示过期假象 */
-  function markServerNodeOffline(serverId: number, errorMessage: string) {
-    nodeProbeSeq.set(serverId, (nodeProbeSeq.get(serverId) ?? 0) + 1);
-    const nowTs = new Date().toTimeString().slice(0, 8);
-    serverNodes.value[serverId] = {
-      status: "offline",
-      online: false,
-      latencyMs: null,
-      sampledAt: nowTs,
-      hostname: "",
-      osName: "",
-      cpuCores: null,
-      cpuPercent: null,
-      memTotalMb: null,
-      memUsedMb: null,
-      memPercent: null,
-      diskPercent: null,
-      diskAvailGb: null,
-      load1m: null,
-      uptimeSecs: null,
-      error: errorMessage,
-    };
-    serverCpuCache.value[serverId] = null;
-  }
-
-  /** 轻量探测单个服务器节点的真实状态与资源占用 */
-  async function probeServerNode(serverId: number) {
-    if (probingNodeIds.has(serverId)) return;
-    probingNodeIds.add(serverId);
-    const seq = (nodeProbeSeq.get(serverId) ?? 0) + 1;
-    nodeProbeSeq.set(serverId, seq);
-
-    // 仅首次尚无记录时展示“探测中”，后续后台刷新保持静默更新不闪烁
-    if (!serverNodes.value[serverId]) {
-      serverNodes.value[serverId] = {
-        status: "probing",
-        online: false,
-        latencyMs: null,
-        sampledAt: "",
-        hostname: "",
-        osName: "",
-        cpuCores: null,
-        cpuPercent: null,
-        memTotalMb: null,
-        memUsedMb: null,
-        memPercent: null,
-        diskPercent: null,
-        diskAvailGb: null,
-        load1m: null,
-        uptimeSecs: null,
-        error: null,
-      };
-    }
-
-    try {
-      const metrics = await api.probeServerNode(serverId);
-      if (nodeProbeSeq.get(serverId) !== seq) return;
-      applyNodeMetrics(metrics);
-    } catch (e) {
-      if (nodeProbeSeq.get(serverId) !== seq) return;
-      markServerNodeOffline(serverId, String(e));
-    } finally {
-      probingNodeIds.delete(serverId);
-    }
-  }
-
-  /** 并发探测所有服务器节点（可跳过当前监控页正在实时采样的节点） */
-  async function probeAllServerNodes(options?: { skipServerId?: number | null }) {
-    const targets = servers.value.filter((s) => s.id !== options?.skipServerId);
-    if (targets.length === 0) return;
-    probingAllNodes.value = true;
-    try {
-      await Promise.allSettled(targets.map((s) => probeServerNode(s.id)));
-    } finally {
-      probingAllNodes.value = false;
-    }
   }
 
   /** 切换服务器节点置顶状态并同步列表顺序 */
@@ -472,13 +273,8 @@ export const useAppStore = defineStore("app", () => {
     projectStatus,
     projectTargets,
     serverTests,
-    monitorServerId,
     lastProjectId,
     sidebarCollapsed,
-    telemetrySummary,
-    serverCpuCache,
-    serverNodes,
-    probingAllNodes,
     pendingProjectAction,
     pendingTerminalRequest,
     getProjectTarget,
@@ -492,13 +288,8 @@ export const useAppStore = defineStore("app", () => {
     refresh,
     openProject,
     openDeployView,
-    openServerMonitor,
+    openServersView,
     toggleSidebar,
-    updateTelemetrySummary,
-    updateServerNodeFromSnapshot,
-    markServerNodeOffline,
-    probeServerNode,
-    probeAllServerNodes,
     toggleServerPin,
     reorderServers,
     toggleProjectPin,

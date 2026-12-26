@@ -627,7 +627,7 @@ onUnmounted(() => {
           v-else
           type="button"
           class="btn ghost sm"
-          @click="store.openServerMonitor()"
+          @click="store.openServersView()"
         >
           去添加服务器
         </button>

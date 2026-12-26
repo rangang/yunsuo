@@ -47,10 +47,10 @@ const isExpanded = computed(() => !store.sidebarCollapsed);
     <button
       type="button"
       class="rail-btn"
-      :class="{ active: store.view.kind === 'monitor' || store.view.kind === 'servers' }"
-      :title="isExpanded ? undefined : '服务器与排障'"
-      aria-label="服务器与排障"
-      @click="store.openServerMonitor()"
+      :class="{ active: store.view.kind === 'servers' }"
+      :title="isExpanded ? undefined : '服务器'"
+      aria-label="服务器"
+      @click="store.openServersView()"
     >
       <Server class="rail-icon" :size="19" :stroke-width="1.9" />
       <span v-if="isExpanded" class="rail-label">服务器</span>

@@ -1,6 +1,6 @@
 {
   "name": "yunsuo-website",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "private": true,
   "type": "module",
   "description": "云梭（YunSuo）官方网站与在线使用文档",

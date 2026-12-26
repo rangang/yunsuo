@@ -26,10 +26,6 @@ const currentBreadcrumb = computed(() => {
     const p = v.id !== null ? store.projects.find((x) => x.id === v.id) : null;
     return p ? `一键部署 · ${p.name}` : "一键部署";
   }
-  if (v.kind === "monitor") {
-    const srv = store.servers.find((s) => s.id === store.monitorServerId);
-    return srv ? `实时监控 · ${srv.name}` : "实时监控";
-  }
   const map: Record<string, string> = {
     "local-run": "本地运行",
     servers: "服务器",
@@ -126,7 +122,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <header class="titlebar" data-tauri-drag-region>
+  <header class="titlebar" :class="{ 'is-mac': isMac }" data-tauri-drag-region>
     <div class="tb-left" data-tauri-drag-region @mousedown="onDragMouseDown">
       <div class="tb-brand">
         <img class="tb-logo" :src="logoUrl" alt="云梭" />
@@ -209,26 +205,29 @@ onUnmounted(() => {
         <Moon v-else :size="17" :stroke-width="1.9" />
       </button>
 
-      <span class="tb-divider" aria-hidden="true"></span>
+      <!-- NOTE: macOS 使用系统原生 Overlay 红绿灯，仅在非 macOS 平台渲染 Windows 风格窗口按钮 -->
+      <template v-if="!isMac">
+        <span class="tb-divider" aria-hidden="true"></span>
 
-      <button type="button" class="win-btn" title="最小化" aria-label="最小化" @click="onMinimize">
-        <Minus :size="15" :stroke-width="1.8" />
-      </button>
+        <button type="button" class="win-btn" title="最小化" aria-label="最小化" @click="onMinimize">
+          <Minus :size="15" :stroke-width="1.8" />
+        </button>
 
-      <button
-        type="button"
-        class="win-btn"
-        :title="isMaximized ? '向下还原' : '最大化'"
-        :aria-label="isMaximized ? '向下还原' : '最大化'"
-        @click="onToggleMaximize"
-      >
-        <Copy v-if="isMaximized" :size="13" :stroke-width="1.8" />
-        <Square v-else :size="13" :stroke-width="1.8" />
-      </button>
+        <button
+          type="button"
+          class="win-btn"
+          :title="isMaximized ? '向下还原' : '最大化'"
+          :aria-label="isMaximized ? '向下还原' : '最大化'"
+          @click="onToggleMaximize"
+        >
+          <Copy v-if="isMaximized" :size="13" :stroke-width="1.8" />
+          <Square v-else :size="13" :stroke-width="1.8" />
+        </button>
 
-      <button type="button" class="win-btn close" title="关闭" aria-label="关闭" @click="onClose">
-        <X :size="16" :stroke-width="1.8" />
-      </button>
+        <button type="button" class="win-btn close" title="关闭" aria-label="关闭" @click="onClose">
+          <X :size="16" :stroke-width="1.8" />
+        </button>
+      </template>
     </div>
   </header>
 </template>
@@ -254,6 +253,13 @@ onUnmounted(() => {
   padding-left: 12px;
   height: 100%;
   flex: none;
+}
+/* 为 macOS 原生红绿灯预留左侧空间，并给右侧工具按钮增加贴边留白 */
+.titlebar.is-mac .tb-left {
+  padding-left: 78px;
+}
+.titlebar.is-mac .tb-right {
+  padding-right: 10px;
 }
 .tb-brand {
   display: flex;

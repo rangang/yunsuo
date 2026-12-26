@@ -3,7 +3,7 @@
  * 优先从国内加速通道获取最新版本号，异常或超时时静默降级至内置版本
  */
 
-export const DEFAULT_VERSION = '0.4.1'
+export const DEFAULT_VERSION = '0.5.0'
 export const GITHUB_REPO_URL = 'https://github.com/rangang/yunsuo'
 export const GITHUB_RELEASES_URL = `${GITHUB_REPO_URL}/releases/latest`
 export const ACCELERATED_BASE_URL = 'https://dl.ggbbx.cn'

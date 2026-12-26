@@ -1,7 +1,10 @@
 //! SSH 连接测试（russh，纯 Rust 实现）。
 use crate::model::TestResult;
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+static KNOWN_HOSTS_LOCK: Mutex<()> = Mutex::new(());
 
 pub enum Auth<'a> {
     Password(&'a str),
@@ -13,14 +16,14 @@ pub enum Auth<'a> {
 
 pub struct TestHandler {
     host_key_id: String,
-    mismatch_reason: Option<String>,
+    mismatch_reason: Arc<Mutex<Option<String>>>,
 }
 
 impl TestHandler {
-    fn new(host: &str, port: u16) -> Self {
+    fn new(host: &str, port: u16, mismatch_reason: Arc<Mutex<Option<String>>>) -> Self {
         Self {
             host_key_id: format!("[{}]:{}", host.trim().to_lowercase(), port),
-            mismatch_reason: None,
+            mismatch_reason,
         }
     }
 }
@@ -32,18 +35,24 @@ fn known_hosts_path() -> std::path::PathBuf {
         .join("known_hosts")
 }
 
-/// 基于 TOFU（首次信任并持久化）校验 SSH 主机公钥指纹，防范 MITM 中间人攻击
-fn verify_or_record_host_key(host_key_id: &str, key_type: &str, fingerprint: &str) -> Result<(), String> {
-    let path = known_hosts_path();
-    if let Ok(content) = std::fs::read_to_string(&path) {
+/// 基于 TOFU（首次信任并持久化）校验 SSH 主机公钥算法与指纹，防范 MITM 与算法更换绕过
+fn verify_or_record_host_key_at(
+    path: &Path,
+    host_key_id: &str,
+    key_type: &str,
+    fingerprint: &str,
+) -> Result<(), String> {
+    let _guard = KNOWN_HOSTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Ok(content) = std::fs::read_to_string(path) {
         for line in content.lines() {
             let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 3 && parts[0] == host_key_id && parts[1] == key_type {
-                if parts[2] == fingerprint {
+            if parts.len() >= 3 && parts[0] == host_key_id {
+                if parts[1] == key_type && parts[2] == fingerprint {
                     return Ok(());
                 }
                 return Err(format!(
-                    "SSH 主机密钥指纹不匹配（可能存在中间人攻击或服务器已重装）！\n目标: {host_key_id}\n已记录: {}\n当前: {fingerprint}\n如确认服务器已合法重建，请删除 {} 中对应记录后重试。",
+                    "SSH 主机密钥不匹配（可能存在中间人攻击、算法变更或服务器已重装）！\n目标: {host_key_id}\n已记录: {} {}\n当前: {key_type} {fingerprint}\n如确认服务器已合法重建，请删除 {} 中对应记录后重试。",
+                    parts[1],
                     parts[2],
                     path.display()
                 ));
@@ -51,17 +60,22 @@ fn verify_or_record_host_key(host_key_id: &str, key_type: &str, fingerprint: &st
         }
     }
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("创建 known_hosts 目录失败: {e}"))?;
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
+    let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&path)
-    {
-        use std::io::Write;
-        let _ = writeln!(f, "{host_key_id} {key_type} {fingerprint}");
-    }
+        .open(path)
+        .map_err(|e| format!("打开 known_hosts 失败: {e}"))?;
+    use std::io::Write;
+    writeln!(f, "{host_key_id} {key_type} {fingerprint}")
+        .map_err(|e| format!("写入 known_hosts 失败: {e}"))?;
     Ok(())
+}
+
+fn verify_or_record_host_key(host_key_id: &str, key_type: &str, fingerprint: &str) -> Result<(), String> {
+    verify_or_record_host_key_at(&known_hosts_path(), host_key_id, key_type, fingerprint)
 }
 
 /// 展开私钥路径中的 `~/` 前缀（适配 macOS / Linux 常见写法）
@@ -88,7 +102,9 @@ impl russh::client::Handler for TestHandler {
         match verify_or_record_host_key(&self.host_key_id, key_type, &fingerprint) {
             Ok(()) => Ok(true),
             Err(reason) => {
-                self.mismatch_reason = Some(reason);
+                if let Ok(mut guard) = self.mismatch_reason.lock() {
+                    *guard = Some(reason);
+                }
                 Ok(false)
             }
         }
@@ -135,18 +151,28 @@ pub async fn connect_and_auth(
         keepalive_max: 3,
         ..russh::client::Config::default()
     });
-    let mut session = russh::client::connect_stream(config, stream, TestHandler::new(host, port))
-        .await
-        .map_err(|e| -> BoxError {
-            if matches!(e, russh::Error::UnknownKey) {
-                return format!(
-                    "SSH 主机密钥指纹校验失败（目标 [{host}]:{port}），可能存在中间人攻击或服务器已重装；如确认合法，请清理 {} 中的旧指纹记录后重试",
-                    known_hosts_path().display()
-                )
-                .into();
+    let mismatch_reason = Arc::new(Mutex::new(None));
+    let mut session = russh::client::connect_stream(
+        config,
+        stream,
+        TestHandler::new(host, port, Arc::clone(&mismatch_reason)),
+    )
+    .await
+    .map_err(|e| -> BoxError {
+        if let Ok(guard) = mismatch_reason.lock() {
+            if let Some(reason) = guard.as_ref() {
+                return reason.clone().into();
             }
-            Box::new(e)
-        })?;
+        }
+        if matches!(e, russh::Error::UnknownKey) {
+            return format!(
+                "SSH 主机密钥指纹校验失败（目标 [{host}]:{port}），可能存在中间人攻击或服务器已重装；如确认合法，请清理 {} 中的旧指纹记录后重试",
+                known_hosts_path().display()
+            )
+            .into();
+        }
+        Box::new(e)
+    })?;
     let authed = match auth {
         Auth::Password(pw) => session.authenticate_password(username, pw).await?,
         Auth::Key { path, passphrase } => {
@@ -274,5 +300,30 @@ pub async fn test_connection(host: &str, port: u16, username: &str, auth: Auth<'
             os_info: None,
             message: "连接超时（15 秒）：请检查主机地址、端口与网络".into(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn known_hosts_rejects_fingerprint_or_algorithm_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "ys_known_hosts_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let path = dir.join("known_hosts");
+
+        assert!(verify_or_record_host_key_at(&path, "[10.0.0.1]:22", "ssh-ed25519", "SHA256:aaa").is_ok());
+        assert!(verify_or_record_host_key_at(&path, "[10.0.0.1]:22", "ssh-ed25519", "SHA256:aaa").is_ok());
+        // 相同算法但指纹变更必须拦截
+        assert!(verify_or_record_host_key_at(&path, "[10.0.0.1]:22", "ssh-ed25519", "SHA256:bbb").is_err());
+        // 相同主机但更换密钥算法也必须拦截（防算法降级/更换绕过）
+        let alg_err = verify_or_record_host_key_at(&path, "[10.0.0.1]:22", "ssh-rsa", "SHA256:ccc").unwrap_err();
+        assert!(alg_err.contains("ssh-ed25519") && alg_err.contains("ssh-rsa"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

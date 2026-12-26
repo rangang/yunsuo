@@ -3,8 +3,7 @@ use crate::model::{
     LocalLogLine, LocalService, LocalServiceInput, LocalServiceState, LogDiscoverRequest,
     LogSource, PackageInspectResult, PackageOptions, ProfileInput, Project, ProjectInput,
     RemoteLogSnapshot, RemoteService, RemoteServiceInput, ScannedMavenModule, Server,
-    ServerActionRequest, ServerActionResult, ServerInput, ServerNodeMetrics, ServerSnapshot,
-    SuggestProfileRequest, SuggestedProfileResult, TestResult,
+    ServerInput, SuggestProfileRequest, SuggestedProfileResult, TestResult,
 };
 use crate::pipeline::DeployControl;
 use crate::{bt, builder, monitor, package, remote_log, remote_term, runner, ssh, store, vault};
@@ -13,7 +12,6 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 use tauri::{AppHandle, State};
 
 pub struct AppState {
@@ -357,8 +355,31 @@ pub fn send_test_notification(
     crate::notify::send_desktop_notification(&app, payload)
 }
 
-/// 校验 IPC 文本文件读写路径：禁止路径穿越、敏感密钥目录及非纯文本扩展名
-fn validate_text_file_path(path: &str) -> Result<PathBuf, String> {
+fn has_sensitive_dir(path: &std::path::Path) -> bool {
+    path.components().any(|comp| {
+        if let std::path::Component::Normal(seg) = comp {
+            let lower = seg.to_string_lossy().to_lowercase();
+            lower == ".ssh" || lower == ".gnupg" || lower == ".aws"
+        } else {
+            false
+        }
+    })
+}
+
+fn has_allowed_text_ext(path: &std::path::Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "json" | "txt" | "log" | "md" | "yml" | "yaml" | "conf" | "ini" | "properties" | "xml" | "sh" | "env"
+    )
+}
+
+/// 校验 IPC 文本文件读写路径：禁止路径穿越、敏感密钥目录（含符号链接目标复核）及非纯文本扩展名
+fn validate_text_file_path(path: &str, must_exist: bool) -> Result<PathBuf, String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err("文件路径不能为空".into());
@@ -368,37 +389,56 @@ fn validate_text_file_path(path: &str) -> Result<PathBuf, String> {
         if matches!(comp, std::path::Component::ParentDir) {
             return Err("文件路径不允许包含路径穿越（..）".into());
         }
-        if let std::path::Component::Normal(seg) = comp {
-            let lower = seg.to_string_lossy().to_lowercase();
-            if lower == ".ssh" || lower == ".gnupg" || lower == ".aws" {
-                return Err("禁止读写系统敏感凭据目录".into());
+    }
+    if has_sensitive_dir(&pb) {
+        return Err("禁止读写系统敏感凭据目录".into());
+    }
+    if !has_allowed_text_ext(&pb) {
+        let ext = pb
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_lowercase())
+            .unwrap_or_default();
+        return Err(format!("仅允许读写纯文本/配置文件，不支持的扩展名: .{ext}"));
+    }
+
+    // 解析真实路径，防止通过软链接绕过敏感目录与扩展名校验
+    if must_exist || pb.exists() {
+        let real = std::fs::canonicalize(&pb).map_err(|e| format!("解析文件路径失败: {e}"))?;
+        if has_sensitive_dir(&real) {
+            return Err("禁止读写系统敏感凭据目录（符号链接目标受限）".into());
+        }
+        if must_exist && !has_allowed_text_ext(&real) {
+            return Err("符号链接指向非纯文本/配置文件，已拒绝读取".into());
+        }
+        return Ok(real);
+    }
+
+    if let Some(parent) = pb.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if parent.exists() {
+            let real_parent =
+                std::fs::canonicalize(parent).map_err(|e| format!("解析目标目录失败: {e}"))?;
+            if has_sensitive_dir(&real_parent) {
+                return Err("禁止写入系统敏感凭据目录（符号链接目标受限）".into());
+            }
+            if let Some(file_name) = pb.file_name() {
+                return Ok(real_parent.join(file_name));
             }
         }
-    }
-    let ext = pb
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_lowercase())
-        .unwrap_or_default();
-    if !matches!(
-        ext.as_str(),
-        "json" | "txt" | "log" | "md" | "yml" | "yaml" | "conf" | "ini" | "properties" | "xml" | "sh" | "env"
-    ) {
-        return Err(format!("仅允许读写纯文本/配置文件，不支持的扩展名: .{ext}"));
     }
     Ok(pb)
 }
 
 #[tauri::command]
 pub fn save_text_file(path: String, content: String) -> Result<(), String> {
-    let safe_path = validate_text_file_path(&path)?;
+    let safe_path = validate_text_file_path(&path, false)?;
     std::fs::write(&safe_path, content).map_err(|e| format!("写入文件失败: {e}"))
 }
 
 #[tauri::command]
 pub fn read_text_file(path: String) -> Result<String, String> {
     const MAX_BYTES: u64 = 5 * 1024 * 1024;
-    let safe_path = validate_text_file_path(&path)?;
+    let safe_path = validate_text_file_path(&path, true)?;
     let meta = std::fs::metadata(&safe_path).map_err(|e| format!("读取文件信息失败: {e}"))?;
     if !meta.is_file() {
         return Err("所选路径不是有效文件".into());
@@ -406,7 +446,7 @@ pub fn read_text_file(path: String) -> Result<String, String> {
     if meta.len() > MAX_BYTES {
         return Err("配置文件体积超过 5 MB 上限，无法读取".into());
     }
-    std::fs::read_to_string(&path).map_err(|e| format!("读取文件失败: {e}"))
+    std::fs::read_to_string(&safe_path).map_err(|e| format!("读取文件失败: {e}"))
 }
 
 #[tauri::command]
@@ -578,6 +618,18 @@ pub async fn start_deploy(
     let remote_dir = remote_dir.trim().to_string();
     if !remote_dir.starts_with('/') || remote_dir.len() < 2 {
         return Err("远程目录必须是绝对路径（以 / 开头）".into());
+    }
+    if remote_dir.chars().any(|c| c.is_control())
+        || remote_dir.split('/').any(|seg| seg == "..")
+    {
+        return Err("远程目录包含非法控制字符或路径穿越（..）".into());
+    }
+    let normalized_remote = remote_dir.trim_end_matches('/');
+    if matches!(
+        normalized_remote,
+        "" | "/etc" | "/usr" | "/bin" | "/sbin" | "/boot" | "/proc" | "/sys" | "/dev" | "/lib" | "/lib64"
+    ) {
+        return Err("出于安全考虑，禁止将系统关键目录作为部署目标目录".into());
     }
     let (project, server, secret, mut profile) = load_deploy_context(&state, project_id, server_id, &env_name)?;
     profile.remote_dir = remote_dir;
@@ -951,295 +1003,6 @@ pub fn save_remote_service(
 pub fn delete_remote_service(state: State<AppState>, id: i64) -> Result<(), String> {
     let db = state.db.lock().unwrap();
     store::delete_remote_service(&db, id)
-}
-
-#[tauri::command]
-pub async fn probe_server_node(
-    state: State<'_, AppState>,
-    server_id: i64,
-) -> Result<ServerNodeMetrics, String> {
-    let (server, secret) = {
-        let db = state.db.lock().unwrap();
-        let server = store::get_server(&db, server_id)?;
-        let secret = vault::get_secret(server_id)?;
-        (server, secret)
-    };
-
-    if server.server_type == "bt" {
-        let sampled_at = chrono::Local::now().format("%H:%M:%S").to_string();
-        let url = match server.panel_url.as_deref().filter(|s| !s.trim().is_empty()) {
-            Some(u) => u,
-            None => {
-                return Ok(ServerNodeMetrics {
-                    server_id,
-                    online: false,
-                    latency_ms: 0,
-                    sampled_at,
-                    hostname: String::new(),
-                    os_name: String::new(),
-                    cpu_cores: None,
-                    cpu_percent: None,
-                    mem_total_mb: None,
-                    mem_used_mb: None,
-                    mem_percent: None,
-                    disk_percent: None,
-                    disk_avail_gb: None,
-                    load_1m: None,
-                    uptime_secs: None,
-                    error: Some("未配置宝塔面板地址".into()),
-                });
-            }
-        };
-        let sk = match secret.as_deref().filter(|s| !s.is_empty()) {
-            Some(k) => k,
-            None => {
-                return Ok(ServerNodeMetrics {
-                    server_id,
-                    online: false,
-                    latency_ms: 0,
-                    sampled_at,
-                    hostname: String::new(),
-                    os_name: String::new(),
-                    cpu_cores: None,
-                    cpu_percent: None,
-                    mem_total_mb: None,
-                    mem_used_mb: None,
-                    mem_percent: None,
-                    disk_percent: None,
-                    disk_avail_gb: None,
-                    load_1m: None,
-                    uptime_secs: None,
-                    error: Some("未保存宝塔 API 密钥".into()),
-                });
-            }
-        };
-        let client = match bt::BtClient::new(url, sk, server.tls_insecure) {
-            Ok(c) => c,
-            Err(e) => {
-                return Ok(ServerNodeMetrics {
-                    server_id,
-                    online: false,
-                    latency_ms: 0,
-                    sampled_at,
-                    hostname: String::new(),
-                    os_name: String::new(),
-                    cpu_cores: None,
-                    cpu_percent: None,
-                    mem_total_mb: None,
-                    mem_used_mb: None,
-                    mem_percent: None,
-                    disk_percent: None,
-                    disk_avail_gb: None,
-                    load_1m: None,
-                    uptime_secs: None,
-                    error: Some(e),
-                });
-            }
-        };
-        return Ok(client.probe_node_metrics(server_id).await);
-    }
-
-    let start = Instant::now();
-    let script = monitor::build_node_probe_script();
-    let exec_res = state
-        .ssh_pool
-        .exec(&server, secret.as_deref(), &script, 12, true)
-        .await;
-    let latency_ms = start.elapsed().as_millis() as u64;
-    let sampled_at = chrono::Local::now().format("%H:%M:%S").to_string();
-
-    match exec_res {
-        Ok((code, output)) => {
-            if !output.contains("===YS_SYS===") {
-                let snippet: String = output.trim().chars().take(160).collect();
-                let msg = if snippet.is_empty() {
-                    format!("节点探测失败（退出码 {code}）")
-                } else {
-                    format!("节点探测失败（退出码 {code}）: {snippet}")
-                };
-                return Ok(ServerNodeMetrics {
-                    server_id,
-                    online: false,
-                    latency_ms,
-                    sampled_at,
-                    hostname: String::new(),
-                    os_name: String::new(),
-                    cpu_cores: None,
-                    cpu_percent: None,
-                    mem_total_mb: None,
-                    mem_used_mb: None,
-                    mem_percent: None,
-                    disk_percent: None,
-                    disk_avail_gb: None,
-                    load_1m: None,
-                    uptime_secs: None,
-                    error: Some(msg),
-                });
-            }
-            match monitor::parse_node_probe(server_id, &output, sampled_at.clone(), latency_ms) {
-                Ok(metrics) => Ok(metrics),
-                Err(e) => Ok(ServerNodeMetrics {
-                    server_id,
-                    online: false,
-                    latency_ms,
-                    sampled_at,
-                    hostname: String::new(),
-                    os_name: String::new(),
-                    cpu_cores: None,
-                    cpu_percent: None,
-                    mem_total_mb: None,
-                    mem_used_mb: None,
-                    mem_percent: None,
-                    disk_percent: None,
-                    disk_avail_gb: None,
-                    load_1m: None,
-                    uptime_secs: None,
-                    error: Some(e),
-                }),
-            }
-        }
-        Err(e) => Ok(ServerNodeMetrics {
-            server_id,
-            online: false,
-            latency_ms,
-            sampled_at,
-            hostname: String::new(),
-            os_name: String::new(),
-            cpu_cores: None,
-            cpu_percent: None,
-            mem_total_mb: None,
-            mem_used_mb: None,
-            mem_percent: None,
-            disk_percent: None,
-            disk_avail_gb: None,
-            load_1m: None,
-            uptime_secs: None,
-            error: Some(e),
-        }),
-    }
-}
-
-#[tauri::command]
-pub async fn get_server_snapshot(
-    state: State<'_, AppState>,
-    server_id: i64,
-) -> Result<ServerSnapshot, String> {
-    let (server, secret, remote_services, linked_profiles) = {
-        let db = state.db.lock().unwrap();
-        let server = store::get_server(&db, server_id)?;
-        let secret = vault::get_secret(server_id)?;
-        let remote_services = store::list_remote_services(&db, server_id)?;
-        let profiles = store::list_profiles_by_server(&db, server_id)?;
-        let mut linked = Vec::with_capacity(profiles.len());
-        for prof in profiles {
-            if let Ok(proj) = store::get_project(&db, prof.project_id) {
-                linked.push((prof, proj));
-            }
-        }
-        (server, secret, remote_services, linked)
-    };
-
-    let start = Instant::now();
-    let script = monitor::build_probe_script();
-    let (code, output) = monitor::exec_on_server(
-        &state.ssh_pool,
-        &server,
-        secret.as_deref(),
-        &script,
-        25,
-        true,
-    )
-    .await?;
-    let latency_ms = start.elapsed().as_millis() as u64;
-    if !output.contains("===YS_SYS===") {
-        let snippet: String = output.trim().chars().take(240).collect();
-        return Err(format!("服务器采集失败（退出码 {code}）: {snippet}"));
-    }
-
-    let probe = monitor::parse_probe(&output);
-    let sampled_at = chrono::Local::now().format("%H:%M:%S").to_string();
-    Ok(monitor::assemble_snapshot(
-        &server,
-        sampled_at,
-        latency_ms,
-        probe,
-        remote_services,
-        linked_profiles,
-    ))
-}
-
-#[tauri::command]
-pub async fn execute_server_action(
-    state: State<'_, AppState>,
-    server_id: i64,
-    action: ServerActionRequest,
-) -> Result<ServerActionResult, String> {
-    let (server, secret, remote_service, linked_profile, mask_secret) = {
-        let db = state.db.lock().unwrap();
-        let server = store::get_server(&db, server_id)?;
-        let secret = vault::get_secret(server_id)?;
-        let mask_secret = store::get_setting(&db, "log_masking", "1") == "1";
-        let remote_service = match &action {
-            ServerActionRequest::RemoteServiceOp { service_id, .. } => {
-                let svc = store::get_remote_service(&db, *service_id)?;
-                if svc.server_id != server_id {
-                    return Err("目标固定服务不属于当前服务器".into());
-                }
-                Some(svc)
-            }
-            _ => None,
-        };
-        let linked_profile = match &action {
-            ServerActionRequest::ProjectRestart {
-                project_id,
-                env_name,
-            } => store::get_profile(&db, *project_id, server_id, env_name)?,
-            _ => None,
-        };
-        (server, secret, remote_service, linked_profile, mask_secret)
-    };
-
-    let (summary, script) =
-        monitor::build_action_script(&action, remote_service.as_ref(), linked_profile.as_ref())?;
-    let start = Instant::now();
-    let (code, mut output) = monitor::exec_on_server(
-        &state.ssh_pool,
-        &server,
-        secret.as_deref(),
-        &script,
-        30,
-        false,
-    )
-    .await?;
-    let duration_ms = start.elapsed().as_millis() as u64;
-
-    if mask_secret {
-        if let Some(sec) = secret.as_deref().filter(|s| !s.is_empty()) {
-            output = output.replace(sec, "***");
-        }
-    }
-
-    if output.contains("PROTECTED_PROCESS") {
-        return Ok(ServerActionResult {
-            ok: false,
-            exit_code: if code == 0 { 1 } else { code },
-            output: output.trim().to_string(),
-            duration_ms,
-            summary: format!("{summary} 被安全拦截：禁止终止系统或面板关键进程"),
-        });
-    }
-
-    Ok(ServerActionResult {
-        ok: code == 0,
-        exit_code: code,
-        output: output.trim().to_string(),
-        duration_ms,
-        summary: if code == 0 {
-            format!("{summary} 成功")
-        } else {
-            format!("{summary} 失败（退出码 {code}）")
-        },
-    })
 }
 
 /* ==================== 远程项目与服务日志查看 ==================== */

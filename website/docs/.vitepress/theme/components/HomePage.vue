@@ -33,15 +33,6 @@ onMounted(async () => {
   latestVersion.value = res.version
 })
 
-const MCP_SNIPPET = `{
-  "mcpServers": {
-    "yunsuo": {
-      "command": "/path/to/yunsuo-cli",
-      "args": ["mcp"]
-    }
-  }
-}`
-
 const DEPLOY_MODES = [
   {
     tag: 'SSH / SFTP',
@@ -128,25 +119,12 @@ const QUICK_GUIDES = [
     link: '/guide/server-setup'
   },
   {
-    icon: Bot,
-    title: 'AI Agent MCP 配置',
-    desc: '接入 Cursor / Claude Code / Antigravity，了解生产环境护栏。',
-    link: '/features/cli-and-mcp'
+    icon: Package,
+    title: '成品包直传与离线导出',
+    desc: '支持拖放 .zip / .tar.gz / .jar 成品包免构建直发，或导出离线部署包。',
+    link: '/features/package-and-export'
   }
 ]
-
-async function copyMcpConfig() {
-  if (typeof navigator === 'undefined' || !navigator.clipboard) return
-  try {
-    await navigator.clipboard.writeText(MCP_SNIPPET)
-    copied.value = true
-    setTimeout(() => {
-      copied.value = false
-    }, 1800)
-  } catch {
-    copied.value = false
-  }
-}
 
 function scrollCarousel(direction: -1 | 1) {
   if (!carouselRef.value) return
@@ -174,7 +152,7 @@ function scrollCarousel(direction: -1 | 1) {
         </h1>
 
         <p class="ys-hero-sub">
-          配置一次，从此点一个按钮（或让 AI Agent 通过 MCP 调用），自动完成
+          配置一次，从此点一个按钮，自动完成
           <strong>构建 → 打包 → 上传 → 备份 → 原子替换 → 重启 → 健康检查</strong>，失败一键回滚。
         </p>
 
@@ -218,7 +196,7 @@ function scrollCarousel(direction: -1 | 1) {
             </div>
             <div class="ys-float-chip">
               <Bot :size="14" />
-              <span>MCP · AI 顺手发版</span>
+              <span>成品包直传 · 免构建</span>
             </div>
           </div>
         </div>
@@ -254,52 +232,6 @@ function scrollCarousel(direction: -1 | 1) {
               <p>{{ mode.desc }}</p>
               <span class="ys-card-link">查看配置说明 <ArrowRight :size="14" /></span>
             </a>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- ==================== 3. 核心板块二：AI Agent 协同（中轴大留白） ==================== -->
-    <section class="ys-pillar">
-      <div class="ys-container">
-        <div class="ys-pillar-head">
-          <div class="ys-pillar-badge">
-            <span class="ys-circle-icon"><Bot :size="16" /></span>
-            <span>AI 协同</span>
-          </div>
-          <h2>
-            写完代码，顺手让<span class="ys-kw-pill">AI Agent</span>帮你上线
-          </h2>
-          <p>
-            独立控制台 <code>yunsuo-cli</code> 与桌面端共享配置库和系统凭据保险箱，不向大模型暴露任何密码。Cursor、Claude Code、Antigravity 接入即用。
-          </p>
-        </div>
-
-        <div class="ys-stage-canvas canvas-mist">
-          <div class="ys-mcp-panel">
-            <div class="ys-mcp-info">
-              <h3>内置 6 个标准 MCP 工具与双层护栏</h3>
-              <ul>
-                <li><strong>全链路覆盖</strong>：支持 <code>list_projects</code>、<code>list_servers</code>、<code>list_environments</code>、<code>deploy</code>、<code>rollback</code>、<code>list_history</code>。</li>
-                <li><strong>生产环境默认拦截</strong>：命中 <code>is_prod=true</code> 的目标必须经你二次确认并显式传入 <code>confirm_prod: true</code>。</li>
-                <li><strong>同名歧义保护</strong>：存在同名项目或服务器时自动拒绝模糊匹配，杜绝发错环境。</li>
-              </ul>
-              <a :href="withBase('/features/cli-and-mcp')" class="ys-card-link">
-                阅读完整 CLI &amp; MCP 指南 <ArrowRight :size="15" />
-              </a>
-            </div>
-
-            <div class="ys-code-box">
-              <div class="ys-code-head">
-                <span>mcp.json · Cursor / Claude Code / Antigravity</span>
-                <button type="button" class="ys-copy-btn" @click="copyMcpConfig">
-                  <Check v-if="copied" :size="14" />
-                  <Copy v-else :size="14" />
-                  <span>{{ copied ? '已复制' : '复制配置' }}</span>
-                </button>
-              </div>
-              <pre><code>{{ MCP_SNIPPET }}</code></pre>
-            </div>
           </div>
         </div>
       </div>

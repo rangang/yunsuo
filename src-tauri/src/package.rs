@@ -149,11 +149,26 @@ pub fn prepare_artifact(
     }
 }
 
-fn resolve_source_extract_path(project: &Project) -> Result<PathBuf, String> {
-    let artifact_rel = project.artifact_path.trim();
-    if artifact_rel.is_empty() {
+/// 校验源码模式下的相对产物路径，禁止绝对路径或 `..` 路径穿越出项目目录
+fn validate_source_artifact_rel(artifact_rel: &str) -> Result<(), String> {
+    let trimmed = artifact_rel.trim();
+    if trimmed.is_empty() {
         return Err("产物路径未配置，请在「编辑项目」中填写产物路径".into());
     }
+    let rel = Path::new(trimmed);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_)))
+    {
+        return Err("源码模式下的产物路径必须为项目目录内的相对路径，禁止使用绝对路径或 ..".into());
+    }
+    Ok(())
+}
+
+fn resolve_source_extract_path(project: &Project) -> Result<PathBuf, String> {
+    let artifact_rel = project.artifact_path.trim();
+    validate_source_artifact_rel(artifact_rel)?;
     let local_dir = PathBuf::from(&project.local_path);
     let direct = local_dir.join(artifact_rel);
     if direct.exists() {
@@ -169,9 +184,7 @@ fn resolve_source_extract_path(project: &Project) -> Result<PathBuf, String> {
 
 fn resolve_source_file_path(project: &Project) -> Result<PathBuf, String> {
     let artifact_rel = project.artifact_path.trim();
-    if artifact_rel.is_empty() {
-        return Err("产物路径未配置，请在「编辑项目」中填写产物路径".into());
-    }
+    validate_source_artifact_rel(artifact_rel)?;
     let local_dir = PathBuf::from(&project.local_path);
     let direct = local_dir.join(artifact_rel);
     if direct.is_file() {
@@ -538,10 +551,15 @@ pub fn zip_dir(src: &Path, dest: &Path) -> Result<u64, String> {
         let entries = std::fs::read_dir(&dir).map_err(|e| e.to_string())?;
         for entry in entries {
             let entry = entry.map_err(|e| e.to_string())?;
+            let ft = entry.file_type().map_err(|e| e.to_string())?;
+            // NOTE: 跳过符号链接，防止循环引用死循环或将目录外的敏感文件打入制品包
+            if ft.is_symlink() {
+                continue;
+            }
             let path = entry.path();
-            if path.is_dir() {
+            if ft.is_dir() {
                 stack.push(path);
-            } else {
+            } else if ft.is_file() {
                 let rel = path
                     .strip_prefix(src)
                     .unwrap()

@@ -12,19 +12,14 @@ import {
   Loader2,
   MoreVertical,
   Package,
-  PanelTop,
   Pencil,
   Pin,
   PinOff,
-  PlugZap,
   Plus,
-  RefreshCw,
   Rocket,
   ScrollText,
-  Server as ServerIcon,
   Settings2,
   Share2,
-  Terminal,
   Trash2,
   Upload,
   X,
@@ -39,12 +34,11 @@ import {
   DropdownMenuTrigger,
 } from "reka-ui";
 import { api } from "@/ipc";
-import type { Project, Server } from "@/ipc/types";
-import { useAppStore, type ServerNodeState } from "@/stores/app";
+import type { Project } from "@/ipc/types";
+import { useAppStore } from "@/stores/app";
 import { useDeployStore } from "@/stores/deploy";
 import { useDialogs } from "@/stores/dialogs";
 const ProjectModal = defineAsyncComponent(() => import("@/components/ProjectModal.vue"));
-const ServerModal = defineAsyncComponent(() => import("@/components/ServerModal.vue"));
 const ConfigShareModal = defineAsyncComponent(() => import("@/components/ConfigShareModal.vue"));
 const ConfigImportModal = defineAsyncComponent(() => import("@/components/ConfigImportModal.vue"));
 const BatchDeployModal = defineAsyncComponent(() => import("@/components/BatchDeployModal.vue"));
@@ -54,8 +48,7 @@ const deployStore = useDeployStore();
 const dialogs = useDialogs();
 const emit = defineEmits<{ (e: "add-project"): void }>();
 
-const mode = computed<"monitor" | "project" | null>(() => {
-  if (store.view.kind === "monitor" || store.view.kind === "servers") return "monitor";
+const mode = computed<"project" | null>(() => {
   if (store.view.kind === "project") return "project";
   return null;
 });
@@ -77,27 +70,6 @@ const projectGroups = computed<ProjectGroup[]>(() => {
   }
   if (unpinnedProjects.value.length > 0) {
     groups.push({ key: "normal", pinned: false, items: unpinnedProjects.value });
-  }
-  return groups;
-});
-
-/** 将服务器节点拆分为置顶区与普通区，各组内独立排序 */
-const pinnedServers = computed(() => store.servers.filter((s) => s.pinned));
-const unpinnedServers = computed(() => store.servers.filter((s) => !s.pinned));
-
-interface ServerGroup {
-  key: "pinned" | "normal";
-  pinned: boolean;
-  items: Server[];
-}
-
-const serverGroups = computed<ServerGroup[]>(() => {
-  const groups: ServerGroup[] = [];
-  if (pinnedServers.value.length > 0) {
-    groups.push({ key: "pinned", pinned: true, items: pinnedServers.value });
-  }
-  if (unpinnedServers.value.length > 0) {
-    groups.push({ key: "normal", pinned: false, items: unpinnedServers.value });
   }
   return groups;
 });
@@ -162,197 +134,6 @@ function projectActivityStatus(id: number): ProjectActivityStatus | null {
     return { kind: "cancelled", title: `${actionLabel}已取消 · 点击查看` };
   }
   return { kind: "failed", title: `${actionLabel}失败 · 点击查看` };
-}
-
-function serverNode(id: number): ServerNodeState | null {
-  return store.serverNodes[id] ?? null;
-}
-
-function serverCpu(id: number): number | null {
-  const node = serverNode(id);
-  if (node) return node.online ? node.cpuPercent : null;
-  return null;
-}
-
-function serverAddressLabel(s: Server): string {
-  if (s.server_type === "bt") {
-    const raw = (s.panel_url || "").trim();
-    if (!raw) return "未配置面板地址";
-    try {
-      const u = new URL(raw);
-      return u.host || raw;
-    } catch {
-      return raw.replace(/^https?:\/\//i, "");
-    }
-  }
-  return `${s.host}:${s.port}`;
-}
-
-function serverDotClass(id: number): string {
-  const node = serverNode(id);
-  if (node) {
-    if (node.status === "probing") return "blue pulse";
-    if (!node.online) return "red";
-    const cpu = node.cpuPercent ?? 0;
-    const mem = node.memPercent ?? 0;
-    const peak = Math.max(cpu, mem);
-    if (peak >= 85) return "red pulse";
-    if (peak >= 70) return "yellow pulse";
-    return "green pulse";
-  }
-  const t = store.serverTests[id]?.result;
-  if (t?.ok) return "green";
-  if (t && !t.ok) return "red";
-  return store.monitorServerId === id ? "blue" : "gray";
-}
-
-/** 生成节点卡片真实遥测摘要行（全部来自远端真实采集，缺项不伪造） */
-function serverTelemetryLine(id: number): string {
-  const node = serverNode(id);
-  if (!node) return "";
-  if (node.status === "probing") return "正在探测真实状态…";
-  if (!node.online) return node.error ? `离线 · ${node.error}` : "节点离线";
-  const parts: string[] = [];
-  if (node.memPercent !== null) parts.push(`内存 ${Math.round(node.memPercent)}%`);
-  if (node.diskPercent !== null) parts.push(`磁盘 ${Math.round(node.diskPercent)}%`);
-  if (node.cpuCores !== null) parts.push(`${node.cpuCores}核`);
-  if (node.latencyMs !== null) parts.push(`${node.latencyMs}ms`);
-  return parts.join(" · ");
-}
-
-/** 节点悬浮详情：完整展示远端真实主机名、系统、资源与采样时间 */
-function serverNodeTooltip(s: Server): string {
-  const addr = serverAddressLabel(s);
-  const node = serverNode(s.id);
-  if (!node) return `${s.name}（${addr}）\n尚未完成真实探测`;
-  if (node.status === "probing") return `${s.name}（${addr}）\n正在连接服务器采集真实信息…`;
-  if (!node.online) {
-    return `${s.name}（${addr}）\n状态：离线${node.sampledAt ? `（${node.sampledAt}）` : ""}\n原因：${node.error || "连接失败"}`;
-  }
-  const lines = [`${s.name}（${addr}）`];
-  if (node.hostname) lines.push(`主机名：${node.hostname}`);
-  if (node.osName) lines.push(`系统：${node.osName}`);
-  const res: string[] = [];
-  if (node.cpuPercent !== null) res.push(`CPU ${node.cpuPercent.toFixed(1)}%`);
-  if (node.cpuCores !== null) res.push(`${node.cpuCores} 核`);
-  if (node.memPercent !== null) res.push(`内存 ${node.memPercent.toFixed(1)}%`);
-  if (node.diskPercent !== null) res.push(`磁盘 ${node.diskPercent.toFixed(1)}%`);
-  if (res.length) lines.push(res.join(" · "));
-  if (node.latencyMs !== null || node.sampledAt) {
-    lines.push(
-      `延迟：${node.latencyMs !== null ? `${node.latencyMs}ms` : "-"}${node.sampledAt ? ` · 采样于 ${node.sampledAt}` : ""}`
-    );
-  }
-  return lines.join("\n");
-}
-
-/* ==================== 服务器节点后台真实探测 ==================== */
-const NODE_POLL_INTERVAL_MS = 30_000;
-let nodePollTimer: ReturnType<typeof setInterval> | null = null;
-
-function stopNodePolling() {
-  if (nodePollTimer) {
-    clearInterval(nodePollTimer);
-    nodePollTimer = null;
-  }
-}
-
-function startNodePolling() {
-  stopNodePolling();
-  if (mode.value !== "monitor" || store.servers.length === 0) return;
-  // 进入监控视图时立即并发探测其他非当前选中节点（当前节点由右侧监控页实时采样同步）
-  void store.probeAllServerNodes({ skipServerId: store.monitorServerId });
-  nodePollTimer = setInterval(() => {
-    if (mode.value === "monitor" && store.servers.length > 0) {
-      void store.probeAllServerNodes({ skipServerId: store.monitorServerId });
-    }
-  }, NODE_POLL_INTERVAL_MS);
-}
-
-watch(
-  [mode, () => store.servers.map((s) => s.id).join(",")],
-  ([nextMode]) => {
-    if (nextMode === "monitor") {
-      startNodePolling();
-    } else {
-      stopNodePolling();
-    }
-  },
-  { immediate: true }
-);
-
-function onRefreshAllNodes() {
-  void store.probeAllServerNodes();
-}
-
-/* ==================== 服务器节点更多操作（弹窗与菜单状态） ==================== */
-const openMenuServerId = ref<number | null>(null);
-const serverModalState = ref<{ mode: "add" } | { mode: "edit"; server: Server } | null>(null);
-
-function onServerMenuOpenChange(serverId: number, open: boolean) {
-  if (open) {
-    openMenuServerId.value = serverId;
-  } else if (openMenuServerId.value === serverId) {
-    openMenuServerId.value = null;
-  }
-}
-
-function isServerTesting(id: number): boolean {
-  return store.serverTests[id]?.status === "testing";
-}
-
-async function onToggleServerPin(id: number) {
-  await store.toggleServerPin(id);
-}
-
-async function onTestServer(s: Server) {
-  store.serverTests[s.id] = { status: "testing" };
-  try {
-    const result = await api.testServer(s.id);
-    store.serverTests[s.id] = { status: "done", result };
-    if (result.ok) {
-      void store.probeServerNode(s.id);
-    } else {
-      store.markServerNodeOffline(s.id, result.message);
-    }
-  } catch (e) {
-    store.serverTests[s.id] = {
-      status: "done",
-      result: { ok: false, latency_ms: 0, os_info: null, message: String(e) },
-    };
-    store.markServerNodeOffline(s.id, String(e));
-  }
-}
-
-async function onRemoveServer(s: Server) {
-  const ok = await dialogs.confirm(
-    `确定删除服务器「${s.name}」？\n保存的凭据将一并删除，关联的部署配置也会失效。`,
-    {
-      title: "删除服务器",
-      danger: true,
-    }
-  );
-  if (!ok) return;
-  await api.deleteServer(s.id);
-  delete store.serverTests[s.id];
-  delete store.serverCpuCache[s.id];
-  delete store.serverNodes[s.id];
-  await store.refresh();
-}
-
-async function onServerSaved() {
-  const editedId = serverModalState.value?.mode === "edit" ? serverModalState.value.server.id : null;
-  await store.refresh();
-  if (editedId !== null) {
-    void store.probeServerNode(editedId);
-  } else if (mode.value === "monitor") {
-    void store.probeAllServerNodes({ skipServerId: store.monitorServerId });
-  }
-}
-
-function onServerClick(id: number) {
-  if (suppressNextClick) return;
-  store.openServerMonitor(id);
 }
 
 /* ==================== 项目更多操作（弹窗与菜单状态） ==================== */
@@ -496,7 +277,6 @@ const isReordering = ref(false);
 let suppressNextClick = false;
 
 const sortableMap = new Map<"pinned" | "normal", { el: HTMLElement; instance: Sortable }>();
-const serverSortableMap = new Map<"pinned" | "normal", { el: HTMLElement; instance: Sortable }>();
 
 function destroySortable(key: "pinned" | "normal") {
   const entry = sortableMap.get(key);
@@ -504,74 +284,6 @@ function destroySortable(key: "pinned" | "normal") {
     entry.instance.destroy();
     sortableMap.delete(key);
   }
-}
-
-function destroyServerSortable(key: "pinned" | "normal") {
-  const entry = serverSortableMap.get(key);
-  if (entry) {
-    entry.instance.destroy();
-    serverSortableMap.delete(key);
-  }
-}
-
-function setServerGroupContainerEl(key: "pinned" | "normal", el: unknown) {
-  if (!(el instanceof HTMLElement)) {
-    destroyServerSortable(key);
-    return;
-  }
-  const existing = serverSortableMap.get(key);
-  if (existing && existing.el === el) return;
-  destroyServerSortable(key);
-
-  const isPinned = key === "pinned";
-  const instance = Sortable.create(el, {
-    group: `server-nodes-${key}`,
-    animation: 180,
-    easing: "cubic-bezier(0.22, 1, 0.36, 1)",
-    forceFallback: true,
-    fallbackOnBody: true,
-    fallbackTolerance: 4,
-    draggable: ".ctx-server-item",
-    filter: ".ctx-more-btn",
-    preventOnFilter: false,
-    disabled: openMenuServerId.value !== null,
-    ghostClass: "ctx-drag-ghost",
-    chosenClass: "ctx-drag-chosen",
-    fallbackClass: "ctx-drag-fallback",
-    onStart() {
-      isReordering.value = true;
-      document.body.style.cursor = "grabbing";
-    },
-    onEnd(evt) {
-      isReordering.value = false;
-      document.body.style.cursor = "";
-      suppressNextClick = true;
-      setTimeout(() => {
-        suppressNextClick = false;
-      }, 60);
-
-      const { oldIndex, newIndex, item, from } = evt;
-      if (oldIndex == null || newIndex == null || oldIndex === newIndex) return;
-
-      // 还原 SortableJS 对 DOM 的直接移动，交由 Vue 响应式列表统一重排，避免 VDOM 错位
-      from.removeChild(item);
-      const refNode = from.children[oldIndex] ?? null;
-      from.insertBefore(item, refNode);
-
-      const groupIds = (isPinned ? pinnedServers.value : unpinnedServers.value).map((s) => s.id);
-      const [moved] = groupIds.splice(oldIndex, 1);
-      if (moved === undefined) return;
-      groupIds.splice(newIndex, 0, moved);
-
-      const orderedIds = isPinned
-        ? [...groupIds, ...unpinnedServers.value.map((s) => s.id)]
-        : [...pinnedServers.value.map((s) => s.id), ...groupIds];
-
-      void store.reorderServers(orderedIds);
-    },
-  });
-
-  serverSortableMap.set(key, { el, instance });
 }
 
 function setGroupContainerEl(key: "pinned" | "normal", el: unknown) {
@@ -647,13 +359,6 @@ watch(mode, (m) => {
   }
 });
 
-watch(openMenuServerId, (id) => {
-  const disabled = id !== null;
-  for (const entry of serverSortableMap.values()) {
-    entry.instance.option("disabled", disabled);
-  }
-});
-
 function onProjectClick(id: number) {
   if (suppressNextClick) return;
   if (batchMode.value) {
@@ -669,13 +374,9 @@ function onProjectClick(id: number) {
 }
 
 onUnmounted(() => {
-  stopNodePolling();
   document.body.style.cursor = "";
   for (const key of Array.from(sortableMap.keys())) {
     destroySortable(key);
-  }
-  for (const key of Array.from(serverSortableMap.keys())) {
-    destroyServerSortable(key);
   }
 });
 </script>
@@ -686,200 +387,8 @@ onUnmounted(() => {
     class="context-pane"
     aria-label="上下文列表"
   >
-    <!-- 实时监控模式：服务器节点列表 -->
-    <template v-if="mode === 'monitor'">
-      <div class="ctx-head">
-        <span class="ctx-head-title">
-          <span>服务器节点</span>
-          <span v-if="store.servers.length > 0" class="ctx-head-count mono">
-            {{ store.servers.length }}
-          </span>
-        </span>
-        <div class="ctx-head-actions">
-          <button
-            v-if="store.servers.length > 0"
-            type="button"
-            class="ctx-add"
-            :disabled="store.probingAllNodes"
-            title="刷新全部节点真实状态"
-            aria-label="刷新全部节点真实状态"
-            @click="onRefreshAllNodes"
-          >
-            <RefreshCw :size="14" :stroke-width="2.1" :class="{ 'ctx-spin': store.probingAllNodes }" />
-          </button>
-          <button
-            type="button"
-            class="ctx-add"
-            title="添加服务器"
-            aria-label="添加服务器"
-            @click="serverModalState = { mode: 'add' }"
-          >
-            <Plus :size="16" :stroke-width="2.2" />
-          </button>
-        </div>
-      </div>
-      <div class="ctx-list" :class="{ 'is-reordering': isReordering }">
-        <template v-for="(group, groupIdx) in serverGroups" :key="group.key">
-          <div v-if="group.pinned" class="ctx-group-label">
-            <Pin :size="11" :stroke-width="2.2" />
-            <span>已置顶</span>
-          </div>
-          <div v-else-if="groupIdx > 0" class="ctx-divider"></div>
-
-          <div
-            :ref="(el) => setServerGroupContainerEl(group.key, el)"
-            class="ctx-group-items"
-          >
-            <div
-              v-for="s in group.items"
-              :key="s.id"
-              class="ctx-item ctx-server-item"
-              :class="{
-                'is-pinned': s.pinned,
-                active: store.monitorServerId === s.id,
-                'is-menu-open': openMenuServerId === s.id,
-                'is-offline': serverNode(s.id)?.status === 'offline',
-              }"
-              :title="serverNodeTooltip(s)"
-              @click="onServerClick(s.id)"
-            >
-              <span
-                class="ctx-type-icon"
-                :class="s.server_type === 'bt' ? 'is-java' : 'is-web'"
-                aria-hidden="true"
-              >
-                <PanelTop v-if="s.server_type === 'bt'" :size="15" :stroke-width="2" />
-                <ServerIcon v-else :size="15" :stroke-width="2" />
-                <span class="dot ctx-badge-dot" :class="serverDotClass(s.id)"></span>
-              </span>
-              <div class="ctx-info">
-                <div class="ctx-name">{{ s.name }}</div>
-                <div class="ctx-sub-row">
-                  <span
-                    class="ctx-type-badge"
-                    :class="s.server_type === 'bt' ? 'is-java' : 'is-web'"
-                  >
-                    {{ s.server_type === "bt" ? "宝塔" : "SSH" }}
-                  </span>
-                  <span class="ctx-server-name mono">
-                    {{ serverAddressLabel(s) }}
-                  </span>
-                </div>
-                <div
-                  v-if="serverTelemetryLine(s.id)"
-                  class="ctx-node-telemetry mono"
-                  :class="{
-                    'is-offline': serverNode(s.id)?.status === 'offline',
-                    'is-probing': serverNode(s.id)?.status === 'probing',
-                  }"
-                >
-                  {{ serverTelemetryLine(s.id) }}
-                </div>
-              </div>
-
-              <!-- 右侧槽位：常态展示真实 CPU/延迟/离线状态，悬浮或菜单展开时切换为更多操作 -->
-              <div class="ctx-tail ctx-server-tail">
-                <span
-                  v-if="isServerTesting(s.id) || serverNode(s.id)?.status === 'probing'"
-                  class="ctx-status-icon is-running"
-                  title="正在探测服务器真实状态…"
-                >
-                  <Loader2 :size="14" :stroke-width="2.2" class="ctx-spin" />
-                </span>
-                <span
-                  v-else-if="serverNode(s.id)?.status === 'offline'"
-                  class="ctx-metric danger"
-                >
-                  离线
-                </span>
-                <span
-                  v-else-if="serverCpu(s.id) !== null"
-                  class="ctx-metric mono"
-                  :class="{
-                    warn: (serverCpu(s.id) ?? 0) >= 70 && (serverCpu(s.id) ?? 0) < 85,
-                    danger: (serverCpu(s.id) ?? 0) >= 85,
-                  }"
-                  :title="`真实 CPU 使用率 ${(serverCpu(s.id) ?? 0).toFixed(1)}%`"
-                >
-                  {{ Math.round(serverCpu(s.id) ?? 0) }}%
-                </span>
-                <span
-                  v-else-if="serverNode(s.id)?.online && serverNode(s.id)?.latencyMs !== null"
-                  class="ctx-metric mono"
-                >
-                  {{ serverNode(s.id)?.latencyMs }}ms
-                </span>
-
-                <DropdownMenuRoot
-                  :open="openMenuServerId === s.id"
-                  @update:open="(open) => onServerMenuOpenChange(s.id, open)"
-                >
-                  <DropdownMenuTrigger as-child>
-                    <button
-                      type="button"
-                      class="ctx-more-btn"
-                      title="更多操作"
-                      aria-label="更多操作"
-                      @pointerdown.stop
-                      @click.stop
-                    >
-                      <MoreVertical :size="15" :stroke-width="2.1" />
-                    </button>
-                  </DropdownMenuTrigger>
-                  <DropdownMenuPortal>
-                    <DropdownMenuContent class="deploy-more-menu" :side-offset="6" align="end">
-                      <DropdownMenuItem class="deploy-more-item" @select="onToggleServerPin(s.id)">
-                        <PinOff v-if="s.pinned" :size="15" :stroke-width="1.9" />
-                        <Pin v-else :size="15" :stroke-width="1.9" />
-                        <span>{{ s.pinned ? "取消置顶" : "置顶节点" }}</span>
-                      </DropdownMenuItem>
-                      <DropdownMenuSeparator class="deploy-more-sep" />
-                      <DropdownMenuItem
-                        class="deploy-more-item"
-                        :disabled="isServerTesting(s.id)"
-                        @select="onTestServer(s)"
-                      >
-                        <PlugZap :size="15" :stroke-width="1.9" />
-                        <span>{{ isServerTesting(s.id) ? "连接检测中…" : "测试连接" }}</span>
-                      </DropdownMenuItem>
-                      <DropdownMenuItem
-                        class="deploy-more-item"
-                        @select="store.requestServerTerminal(s.id, null)"
-                      >
-                        <Terminal :size="15" :stroke-width="1.9" />
-                        <span>{{ s.server_type === "bt" ? "远程命令控制台" : "打开 SSH 终端" }}</span>
-                      </DropdownMenuItem>
-                      <DropdownMenuItem
-                        class="deploy-more-item"
-                        @select="serverModalState = { mode: 'edit', server: s }"
-                      >
-                        <Pencil :size="15" :stroke-width="1.9" />
-                        <span>编辑服务器</span>
-                      </DropdownMenuItem>
-                      <DropdownMenuSeparator class="deploy-more-sep" />
-                      <DropdownMenuItem
-                        class="deploy-more-item danger"
-                        @select="onRemoveServer(s)"
-                      >
-                        <Trash2 :size="15" :stroke-width="1.9" />
-                        <span>删除服务器</span>
-                      </DropdownMenuItem>
-                    </DropdownMenuContent>
-                  </DropdownMenuPortal>
-                </DropdownMenuRoot>
-              </div>
-            </div>
-          </div>
-        </template>
-
-        <div v-if="store.loaded && store.servers.length === 0" class="ctx-empty">
-          暂无节点
-        </div>
-      </div>
-    </template>
-
     <!-- 一键部署模式：项目列表 -->
-    <template v-else-if="mode === 'project'">
+    <template v-if="mode === 'project'">
       <div class="ctx-head">
         <span class="ctx-head-title">
           <span>项目部署</span>
@@ -1151,12 +660,6 @@ onUnmounted(() => {
       :projects="selectedProjects"
       @close="showBatchModal = false"
       @started="onBatchStarted"
-    />
-    <ServerModal
-      v-if="serverModalState"
-      :server="serverModalState.mode === 'edit' ? serverModalState.server : null"
-      @close="serverModalState = null"
-      @saved="onServerSaved"
     />
   </aside>
 </template>

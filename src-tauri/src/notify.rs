@@ -285,17 +285,9 @@ fn send_windows_toast(app: &AppHandle, payload: DesktopNotifyPayload) -> Result<
         None => "focus".to_string(),
     };
 
-    let audio_xml = match payload.sound_mode.as_str() {
-        "silent" => r#"<audio silent="true" />"#.to_string(),
-        "gentle" => r#"<audio src="ms-winsoundevent:Notification.IM" />"#.to_string(),
-        _ => {
-            if payload.ok {
-                r#"<audio src="ms-winsoundevent:Notification.Default" />"#.to_string()
-            } else {
-                r#"<audio src="ms-winsoundevent:Notification.Reminder" />"#.to_string()
-            }
-        }
-    };
+    // Windows 请勿打扰或通知抑制状态下 Toast <audio> 会被静音，
+    // 因此 Toast XML 显式静音，改由应用进程直接播放对应的系统原生通知音效，避免双响且确保可靠出声。
+    let audio_xml = r#"<audio silent="true" />"#;
 
     let mut actions_xml = String::new();
     if payload.ok && payload.kind == "package" {
@@ -399,7 +391,66 @@ fn send_windows_toast(app: &AppHandle, payload: DesktopNotifyPayload) -> Result<
     notifier
         .Show(&toast)
         .map_err(|e| format!("显示系统桌面通知失败: {e}"))?;
+    play_windows_notify_sound(&payload.sound_mode, payload.ok);
     Ok(())
+}
+
+/// 异步播放 Windows 系统原生通知音效（不受「请勿打扰」模式抑制）
+#[cfg(target_os = "windows")]
+fn play_windows_notify_sound(sound_mode: &str, ok: bool) {
+    let (event_name, fallback_file) = match sound_mode {
+        "silent" => return,
+        "gentle" => ("Notification.IM", "Windows Notify Messaging.wav"),
+        _ if ok => ("Notification.Default", "Windows Notify System Generic.wav"),
+        _ => ("Notification.Reminder", "Windows Notify Calendar.wav"),
+    };
+
+    let Some(wav_path) = resolve_windows_sound_path(event_name, fallback_file) else {
+        return;
+    };
+
+    // NOTE: 在独立线程同步调用 PlaySoundW，保证 UTF-16 路径缓冲区在播放期间始终有效且不阻塞主线程
+    std::thread::spawn(move || {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn PlaySoundW(psz_sound: *const u16, hmod: *mut core::ffi::c_void, fdw_sound: u32) -> i32;
+        }
+        const SND_NODEFAULT: u32 = 0x0002;
+        const SND_FILENAME: u32 = 0x0002_0000;
+
+        let wide: Vec<u16> = wav_path
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let _ = PlaySoundW(wide.as_ptr(), std::ptr::null_mut(), SND_FILENAME | SND_NODEFAULT);
+        }
+    });
+}
+
+/// 解析 Windows 声音方案中指定事件的 WAV 文件路径，找不到时回退到系统默认 Media 目录
+#[cfg(target_os = "windows")]
+fn resolve_windows_sound_path(event_name: &str, fallback_file: &str) -> Option<PathBuf> {
+    let key_path = format!(r"AppEvents\Schemes\Apps\.Default\{event_name}\.Current");
+    if let Ok(key) = windows_registry::CURRENT_USER.open(&key_path) {
+        if let Ok(raw) = key.get_string("") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let candidate = PathBuf::from(trimmed);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
+    let windir = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let fallback = windir.join("Media").join(fallback_file);
+    fallback.is_file().then_some(fallback)
 }
 
 /// 释放云梭应用图标，并生成高分辨率抗锯齿的成功/失败状态圆形徽章 PNG

@@ -100,7 +100,7 @@ pub struct DeployRunOutcome {
     pub logs: Vec<String>,
 }
 
-/// 事件广播 + 日志收集（落盘用，敏感信息脱敏；app 为 None 时以 CLI/MCP 无头模式运行）
+/// 事件广播 + 日志收集（落盘用，敏感信息脱敏；app 为 None 时以 CLI 无头模式运行）
 struct Ctx {
     app: Option<AppHandle>,
     pid: i64,
@@ -338,15 +338,15 @@ fn finish(
         Err(e) => (false, false, e),
     };
     let log_file = format!("{log_name}.log");
-    let _ = std::fs::write(log_dir.join(&log_file), ctx.lines.lock().unwrap().join("\n"));
+    let log_write_err = std::fs::write(log_dir.join(&log_file), ctx.lines.lock().unwrap().join("\n")).err();
     let status = if ok { "success" } else if cancelled { "cancelled" } else { "failed" };
     let failed_step = if ok || cancelled { None } else { Some(current_step) };
-    let (notify_on, desktop_mode, sound_mode, flash_taskbar) = {
+    let (notify_on, desktop_mode, sound_mode, flash_taskbar, record_err) = {
         let conn = db.lock().unwrap();
-        store::insert_record(
+        let rec_err = store::insert_record(
             &conn, project_id, server_id, env_name, kind, status, started_at,
             duration_ms as i64, failed_step, &message, &log_file, backup_ref, remote_dir,
-        ).ok();
+        ).err();
         let key = if ok { "notify_success" } else { "notify_failure" };
         let settings = RunSettings::load(&conn);
         let enabled = !cancelled && !settings.in_quiet_hours() && store::get_setting(&conn, key, "1") == "1";
@@ -355,8 +355,15 @@ fn finish(
             settings.notify_desktop_mode,
             settings.notify_sound_mode,
             settings.notify_flash_taskbar,
+            rec_err,
         )
     };
+    if let Some(err) = log_write_err {
+        ctx.log(format!("警告：部署日志文件写入失败: {err}"), "stderr");
+    }
+    if let Some(err) = record_err {
+        ctx.log(format!("警告：部署历史记录入库失败: {err}"), "stderr");
+    }
     if notify_on {
         if let Some(app) = &ctx.app {
             let focused = notify::is_main_window_focused(app);
@@ -433,22 +440,6 @@ pub async fn run(
     let _ = run_with_app(
         Some(app), db, log_dir, project, server, secret, profile, options, cancel, child_pid,
     ).await;
-}
-
-/// 无头部署入口：供 CLI 与 MCP Server 复用同一套流水线逻辑并返回结构化结果
-#[allow(clippy::too_many_arguments)]
-pub async fn run_headless(
-    db: Arc<Mutex<Connection>>,
-    log_dir: PathBuf,
-    project: Project,
-    server: Server,
-    secret: Option<String>,
-    profile: DeployProfile,
-    options: DeployOptions,
-    cancel: Arc<AtomicBool>,
-    child_pid: Arc<Mutex<Option<u32>>>,
-) -> DeployRunOutcome {
-    run_with_app(None, db, log_dir, project, server, secret, profile, options, cancel, child_pid).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -994,22 +985,6 @@ pub async fn run_rollback(
     ).await;
 }
 
-/// 无头回滚入口：供 CLI 与 MCP Server 复用回滚流程并返回结构化结果
-#[allow(clippy::too_many_arguments)]
-pub async fn run_rollback_headless(
-    db: Arc<Mutex<Connection>>,
-    log_dir: PathBuf,
-    project: Project,
-    server: Server,
-    secret: Option<String>,
-    profile: DeployProfile,
-    backup_ts: Option<String>,
-    cancel: Arc<AtomicBool>,
-) -> DeployRunOutcome {
-    let cancel_locked = Arc::new(AtomicBool::new(false));
-    run_rollback_with_app(None, db, log_dir, project, server, secret, profile, backup_ts, cancel, cancel_locked).await
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn run_rollback_with_app(
     app: Option<AppHandle>,
@@ -1105,20 +1080,6 @@ pub async fn run_package(
     let _ = run_package_with_app(
         Some(app), db, log_dir, project, output_dir, options, cancel, child_pid,
     ).await;
-}
-
-/// 无头「仅打包」入口：供 CLI / MCP 复用
-#[allow(clippy::too_many_arguments)]
-pub async fn run_package_headless(
-    db: Arc<Mutex<Connection>>,
-    log_dir: PathBuf,
-    project: Project,
-    output_dir: PathBuf,
-    options: PackageOptions,
-    cancel: Arc<AtomicBool>,
-    child_pid: Arc<Mutex<Option<u32>>>,
-) -> DeployRunOutcome {
-    run_package_with_app(None, db, log_dir, project, output_dir, options, cancel, child_pid).await
 }
 
 #[allow(clippy::too_many_arguments)]

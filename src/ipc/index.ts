@@ -28,11 +28,7 @@ import type {
   RemoteTermEvent,
   ScannedMavenModule,
   Server,
-  ServerActionRequest,
-  ServerActionResult,
   ServerInput,
-  ServerNodeMetrics,
-  ServerSnapshot,
   SuggestProfileRequest,
   SuggestedProfileResult,
   TestResult,
@@ -154,12 +150,6 @@ export const api = {
   saveRemoteService: (input: RemoteServiceInput) =>
     call<RemoteService>("save_remote_service", { input }),
   deleteRemoteService: (id: number) => call<void>("delete_remote_service", { id }),
-  probeServerNode: (serverId: number) =>
-    call<ServerNodeMetrics>("probe_server_node", { serverId }),
-  getServerSnapshot: (serverId: number) =>
-    call<ServerSnapshot>("get_server_snapshot", { serverId }),
-  executeServerAction: (serverId: number, action: ServerActionRequest) =>
-    call<ServerActionResult>("execute_server_action", { serverId, action }),
   discoverRemoteLogs: (serverId: number, req: LogDiscoverRequest) =>
     call<DiscoveredLogSource[]>("discover_remote_logs", { serverId, req }),
   fetchRemoteLog: (

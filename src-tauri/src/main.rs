@@ -143,21 +143,28 @@ fn main() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let app = window.app_handle();
                 let force_quit = app.state::<QuitFlag>().0.load(Ordering::Relaxed);
-                let to_tray = app
-                    .state::<commands::AppState>()
+                let app_state = app.state::<commands::AppState>();
+                let to_tray = app_state
                     .db
                     .lock()
                     .map(|db| store::get_setting(&db, "close_to_tray", "1") == "1")
                     .unwrap_or(true);
-                if !force_quit && to_tray {
+                // 部署/打包/回滚进行中时，即使设置了“退出应用”，也始终最小化到托盘继续执行
+                let has_active_deploy = app_state
+                    .deploy
+                    .lock()
+                    .map(|m| !m.is_empty())
+                    .unwrap_or(false);
+                if !force_quit && (to_tray || has_active_deploy) {
                     api.prevent_close();
                     let _ = window.hide();
-                    // 隐藏到托盘后主动整理云梭与 WebView2 进程树物理内存
-                    tauri::async_runtime::spawn_blocking(|| {
-                        let _ = runner::trim_app_process_tree();
+                    // 隐藏到托盘后仅整理云梭与 WebView2 进程树物理内存，跳过本地服务子进程
+                    let excluded_pids = app_state.runner.active_root_pids();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let _ = runner::trim_app_process_tree(&excluded_pids);
                     });
                 } else {
-                    app.state::<commands::AppState>().runner.stop_all(None);
+                    app_state.runner.stop_all(None);
                 }
             }
         })
@@ -217,9 +224,6 @@ fn main() {
             commands::list_remote_services,
             commands::save_remote_service,
             commands::delete_remote_service,
-            commands::probe_server_node,
-            commands::get_server_snapshot,
-            commands::execute_server_action,
             commands::discover_remote_logs,
             commands::fetch_remote_log,
             commands::start_remote_log_stream,

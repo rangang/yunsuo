@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { reactive, ref } from "vue";
+import { computed, reactive, ref } from "vue";
 import { api, pickDirectory } from "@/ipc";
 import { credStore } from "@/platform";
 import type { Server, ServerInput, TestResult } from "@/ipc/types";
@@ -25,6 +25,29 @@ const saving = ref(false);
 const testing = ref(false);
 const error = ref("");
 const testResult = ref<TestResult | null>(null);
+
+/** 检测宝塔面板地址是否使用明文 HTTP 连接非本机/内网主机 */
+const isPublicHttpPanel = computed(() => {
+  if (form.server_type !== "bt") return false;
+  try {
+    const u = new URL(form.panel_url.trim());
+    if (u.protocol !== "http:") return false;
+    const h = u.hostname.toLowerCase();
+    if (
+      h === "localhost" ||
+      h === "127.0.0.1" ||
+      h === "::1" ||
+      h.startsWith("10.") ||
+      h.startsWith("192.168.") ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(h)
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+});
 
 function toInput(): ServerInput {
   if (form.server_type === "bt") {
@@ -182,6 +205,9 @@ async function save() {
             <label>面板地址 <span class="req">*</span></label>
             <input v-model="form.panel_url" class="input mono" placeholder="https://1.2.3.4:8888" />
             <div class="hint">需先在 面板设置 → API 接口 开启接口，并将本机公网 IP 加入白名单</div>
+            <div v-if="isPublicHttpPanel" class="http-warn">
+              当前为公网明文 HTTP 连接，API 签名、部署包与脚本可能被窃听或篡改，建议改用 HTTPS。
+            </div>
           </div>
           <div class="field full">
             <UiCheckbox v-model="form.tls_insecure" label="允许自签证书（面板使用自签 HTTPS 证书时勾选）" />
@@ -214,5 +240,15 @@ async function save() {
 .check {
   display: flex; align-items: center; gap: 8px;
   font-size: 12.5px; color: var(--faint); cursor: pointer;
+}
+.http-warn {
+  margin-top: 6px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  background: var(--amber-dim, rgba(245, 158, 11, 0.12));
+  color: var(--amber, #b45309);
+  border: 1px solid rgba(245, 158, 11, 0.25);
 }
 </style>

@@ -1,6 +1,6 @@
 [package]
 name = "deploypilot"
-version = "0.4.1"
+version = "0.5.0"
 description = "云梭 - 一键打包部署工具"
 edition = "2021"
 default-run = "deploypilot"
@@ -32,12 +32,12 @@ russh = "0.45"
 russh-keys = "0.45"
 russh-sftp = "2"
 async-trait = "0.1"
-tokio = { version = "1", features = ["time", "process", "io-util", "io-std", "fs", "net", "sync", "macros", "rt-multi-thread"] }
-zip = "2"
+tokio = { version = "1", features = ["time", "process", "io-util", "fs", "net", "sync", "macros", "rt-multi-thread"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 glob = "0.3"
 encoding_rs = "0.8"
 chrono = "0.4"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "multipart"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "multipart", "form"] }
 md5 = "0.7"
 
 [target.'cfg(windows)'.dependencies]
@@ -54,6 +54,8 @@ windows-registry = "0.6"
 keyring = { version = "3", features = ["sync-secret-service"] }
 
 [profile.release]
+opt-level = "s"
+panic = "abort"
 strip = true
 lto = true
 codegen-units = 1

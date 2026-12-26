@@ -1,7 +1,7 @@
 //! 宝塔面板 HTTP API 客户端。
 //! 认证：request_token = md5(request_time + md5(api_sk))，见 docs.bt.cn/api。
 
-use crate::model::{ServerNodeMetrics, TestResult};
+use crate::model::TestResult;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -114,74 +114,6 @@ impl BtClient {
         }
     }
 
-    /// 轻量探测宝塔服务器真实节点状态与资源占用（直接走面板系统 API，不创建临时计划任务）
-    pub async fn probe_node_metrics(&self, server_id: i64) -> ServerNodeMetrics {
-        let start = Instant::now();
-        let sampled_at = chrono::Local::now().format("%H:%M:%S").to_string();
-        match self.call("system", vec![("action", "GetSystemTotal".into())]).await {
-            Ok(v) => {
-                let latency_ms = start.elapsed().as_millis() as u64;
-                let os_name = v["system"].as_str().unwrap_or("").trim().to_string();
-                let cpu_cores = json_as_u64(&v["cpuNum"]).filter(|&c| c > 0).map(|c| c as u32);
-                let cpu_percent = json_as_f64(&v["cpuRealUsed"]).map(|x| round1(x.clamp(0.0, 100.0)));
-                let mem_total_mb = json_as_u64(&v["memTotal"]).filter(|&m| m > 0);
-                let mem_used_mb = json_as_u64(&v["memRealUsed"])
-                    .or_else(|| json_as_u64(&v["memUsed"]));
-                let mem_percent = match (mem_total_mb, mem_used_mb) {
-                    (Some(total), Some(used)) if total > 0 => {
-                        Some(round1(((used as f64) / (total as f64) * 100.0).clamp(0.0, 100.0)))
-                    }
-                    _ => None,
-                };
-
-                // 附带查询根分区真实磁盘占用与剩余空间（失败不影响在线状态）
-                let (disk_percent, disk_avail_gb) = self
-                    .call("system", vec![("action", "GetDiskInfo".into())])
-                    .await
-                    .ok()
-                    .and_then(|d| parse_bt_root_disk(&d))
-                    .unwrap_or((None, None));
-
-                ServerNodeMetrics {
-                    server_id,
-                    online: true,
-                    latency_ms,
-                    sampled_at,
-                    hostname: String::new(),
-                    os_name,
-                    cpu_cores,
-                    cpu_percent,
-                    mem_total_mb,
-                    mem_used_mb,
-                    mem_percent,
-                    disk_percent,
-                    disk_avail_gb,
-                    load_1m: None,
-                    uptime_secs: None,
-                    error: None,
-                }
-            }
-            Err(e) => ServerNodeMetrics {
-                server_id,
-                online: false,
-                latency_ms: start.elapsed().as_millis() as u64,
-                sampled_at,
-                hostname: String::new(),
-                os_name: String::new(),
-                cpu_cores: None,
-                cpu_percent: None,
-                mem_total_mb: None,
-                mem_used_mb: None,
-                mem_percent: None,
-                disk_percent: None,
-                disk_avail_gb: None,
-                load_1m: None,
-                uptime_secs: None,
-                error: Some(e),
-            },
-        }
-    }
-
     /// 经计划任务执行 shell：AddCrontab → StartTask → 轮询 GetLogs → DelCrontab（必删）
     pub async fn exec_script(
         &self,
@@ -190,8 +122,8 @@ impl BtClient {
         cancel: &AtomicBool,
     ) -> Result<ExecOutcome, String> {
         let ts = chrono::Local::now().format("%Y%m%d_%H%M%S%.3f");
-        // NOTE: 使用每次执行唯一的 nonce 哨兵，防止业务日志恰好包含 YUNSUO_EXIT=0 伪造成功
-        let nonce = format!("{:x}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0));
+        // NOTE: 使用基于 OS 随机种子（RandomState）生成的 128-bit 随机 nonce 哨兵，防止业务日志伪造 YUNSUO_EXIT=0
+        let nonce = generate_nonce();
         // NOTE: 使用 day-n (where1=365) 替代 minute-n (30)，即便客户端断网或崩溃未能及时 DelCrontab，也不会每 30 分钟重复触发线上重启
         let add = self.call("crontab", vec![
             ("action", "AddCrontab".into()),
@@ -302,6 +234,15 @@ impl BtClient {
     }
 }
 
+/// 基于操作系统随机种子生成 128-bit 随机 nonce（零额外依赖）
+fn generate_nonce() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let a = RandomState::new().build_hasher().finish();
+    let b = RandomState::new().build_hasher().finish();
+    format!("{a:016x}{b:016x}")
+}
+
 /// 带随机 nonce 的包装脚本，防止业务输出伪造哨兵
 pub fn wrap_script_with_nonce(script: &str, nonce: &str) -> String {
     format!(
@@ -356,58 +297,6 @@ pub fn parse_exit(log: &str) -> Option<(i32, String)> {
         lines.push(line);
     }
     None
-}
-
-fn json_as_f64(v: &serde_json::Value) -> Option<f64> {
-    v.as_f64()
-        .or_else(|| v.as_i64().map(|n| n as f64))
-        .or_else(|| v.as_u64().map(|n| n as f64))
-        .or_else(|| v.as_str().and_then(|s| s.trim().trim_end_matches('%').parse::<f64>().ok()))
-}
-
-fn json_as_u64(v: &serde_json::Value) -> Option<u64> {
-    v.as_u64()
-        .or_else(|| v.as_i64().filter(|&n| n >= 0).map(|n| n as u64))
-        .or_else(|| v.as_f64().filter(|&n| n >= 0.0).map(|n| n as u64))
-        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()).filter(|&n| n >= 0.0).map(|n| n as u64))
-}
-
-fn parse_bt_size_gb(raw: &str) -> Option<f64> {
-    let s = raw.trim().to_uppercase();
-    if let Some(num) = s.strip_suffix("TB").or_else(|| s.strip_suffix('T')) {
-        return num.trim().parse::<f64>().ok().map(|v| round1(v * 1024.0));
-    }
-    if let Some(num) = s.strip_suffix("GB").or_else(|| s.strip_suffix('G')) {
-        return num.trim().parse::<f64>().ok().map(round1);
-    }
-    if let Some(num) = s.strip_suffix("MB").or_else(|| s.strip_suffix('M')) {
-        return num.trim().parse::<f64>().ok().map(|v| round1(v / 1024.0));
-    }
-    if let Some(num) = s.strip_suffix("KB").or_else(|| s.strip_suffix('K')) {
-        return num.trim().parse::<f64>().ok().map(|v| round1(v / 1_048_576.0));
-    }
-    s.parse::<f64>().ok().map(round1)
-}
-
-fn parse_bt_root_disk(v: &serde_json::Value) -> Option<(Option<f64>, Option<f64>)> {
-    let arr = v.as_array()?;
-    let target = arr
-        .iter()
-        .find(|item| item["path"].as_str() == Some("/"))
-        .or_else(|| arr.first())?;
-    let pct = target["size"]
-        .get(3)
-        .and_then(json_as_f64)
-        .map(|x| round1(x.clamp(0.0, 100.0)));
-    let avail_gb = target["size"]
-        .get(2)
-        .and_then(|x| x.as_str())
-        .and_then(parse_bt_size_gb);
-    Some((pct, avail_gb))
-}
-
-fn round1(v: f64) -> f64 {
-    (v * 10.0).round() / 10.0
 }
 
 pub use crate::shell_util::sh_quote;

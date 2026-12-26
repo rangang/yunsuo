@@ -20,9 +20,8 @@ jobs:
           tauri_ver=$(node -p "require('./src-tauri/tauri.conf.json').version")
           web_ver=$(node -p "require('./website/package.json').version")
           cargo_ver=$(awk -F'"' '/^version *=/{print $2; exit}' src-tauri/Cargo.toml)
-          cli_ver=$(awk -F'"' '/^version *=/{print $2; exit}' yunsuo-cli/Cargo.toml)
-          echo "tag=$tag_ver package=$pkg_ver tauri=$tauri_ver cargo=$cargo_ver cli=$cli_ver website=$web_ver"
-          for v in "$pkg_ver" "$tauri_ver" "$cargo_ver" "$cli_ver" "$web_ver"; do
+          echo "tag=$tag_ver package=$pkg_ver tauri=$tauri_ver cargo=$cargo_ver website=$web_ver"
+          for v in "$pkg_ver" "$tauri_ver" "$cargo_ver" "$web_ver"; do
             if [ "$v" != "$tag_ver" ]; then
               echo "Version mismatch: expected $tag_ver, found $v" >&2
               exit 1
@@ -134,49 +133,13 @@ jobs:
             ## 下载
             - **Windows 10/11 x64**：`YunSuo_*_x64-setup.exe`（NSIS 简体中文安装界面）
             - **macOS 10.15+（Intel / Apple Silicon 通用）**：`YunSuo_*_universal.dmg`
-            - **CLI & MCP Server（AI Agent 接入）**：
-              - Windows：`yunsuo-cli_*_x64.exe`
-              - macOS（通用）：`yunsuo-cli_*_macos-universal.tar.gz`
 
             ## 安装提示
             - Windows：一般已自带 WebView2 运行时；若缺失安装器会自动引导下载
             - macOS：未签名应用首次打开请右键 → 打开，或执行 `xattr -cr /Applications/云梭.app`
             - 目标服务器：Linux + SSH，或宝塔面板 API 模式（前端部署需 unzip，健康检查需 curl）
-            - AI Agent（Cursor / Claude Code）：下载对应平台的 `yunsuo-cli`，在 MCP 配置中以 `yunsuo-cli mcp` 启动即可复用桌面端配置与凭据
           assetNamePattern: "YunSuo_[version]_[arch][setup].[ext]"
           args: ${{ matrix.args }}
-
-      - name: Build and upload yunsuo-cli (Windows)
-        if: matrix.platform == 'windows-latest'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RUSTFLAGS: "-C target-feature=+crt-static"
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          cargo build --manifest-path yunsuo-cli/Cargo.toml --target-dir src-tauri/target --release
-          asset="yunsuo-cli_${version}_x64.exe"
-          cp src-tauri/target/release/yunsuo-cli.exe "$asset"
-          gh release upload "${GITHUB_REF_NAME}" "$asset" --clobber
-
-      - name: Build and upload yunsuo-cli (macOS universal)
-        if: matrix.platform == 'macos-latest'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          cargo build --manifest-path yunsuo-cli/Cargo.toml --target-dir src-tauri/target --release --target aarch64-apple-darwin
-          cargo build --manifest-path yunsuo-cli/Cargo.toml --target-dir src-tauri/target --release --target x86_64-apple-darwin
-          mkdir -p dist-cli
-          lipo -create \
-            src-tauri/target/aarch64-apple-darwin/release/yunsuo-cli \
-            src-tauri/target/x86_64-apple-darwin/release/yunsuo-cli \
-            -output dist-cli/yunsuo-cli
-          chmod +x dist-cli/yunsuo-cli
-          asset="yunsuo-cli_${version}_macos-universal.tar.gz"
-          tar -czf "$asset" -C dist-cli yunsuo-cli
-          gh release upload "${GITHUB_REF_NAME}" "$asset" --clobber
 
   publish:
     name: Publish Draft Release

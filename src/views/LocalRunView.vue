@@ -513,6 +513,28 @@ function svcActivityKind(id: number): "loading" | "error" | null {
   return null;
 }
 
+/** 列表项悬浮提示：补全侧边栏精简掉的 Profile、运行时长、内存等细节 */
+function svcItemTooltip(svc: LocalService): string {
+  const st = store.getState(svc.id);
+  const port = st.detected_port || svc.port;
+  const lines = [svc.name];
+  const meta: string[] = [statusLabel(st.status)];
+  if (port) meta.push(`:${port}${st.port_conflict ? " (占用)" : ""}`);
+  if (svc.spring_profile) meta.push(svc.spring_profile);
+  lines.push(meta.join(" · "));
+  if (st.status === "running") {
+    const runtime: string[] = [];
+    const dur = formatDuration(st.started_at);
+    if (dur) runtime.push(`运行 ${dur}`);
+    const mem = formatMemMb(store.memoryMap[svc.id]);
+    if (mem) runtime.push(`内存 ${mem}`);
+    if (runtime.length > 0) lines.push(runtime.join(" · "));
+  } else if (st.message && (st.status === "error" || st.status === "building" || st.status === "starting")) {
+    lines.push(st.message);
+  }
+  return lines.join("\n");
+}
+
 const currentLogVersion = computed(() =>
   selectedService.value ? (store.logVersions[selectedService.value.id] ?? 0) : 0,
 );
@@ -922,7 +944,9 @@ async function copyErrorForAi() {
                     'is-checked': selectMode && checkedIdSet.has(svc.id),
                     stopped: store.getState(svc.id).status === 'stopped',
                     'is-menu-open': openMenuServiceId === svc.id,
+                    'has-activity': svcActivityKind(svc.id) !== null,
                   }"
+                  :title="svcItemTooltip(svc)"
                   @click="onSelectService(svc.id)"
                 >
                   <button
@@ -941,45 +965,45 @@ async function copyErrorForAi() {
                     :class="svc.run_mode === 'maven' ? 'is-maven' : svc.run_mode === 'jar' ? 'is-jar' : 'is-cmd'"
                     aria-hidden="true"
                   >
-                    <Box v-if="svc.run_mode === 'maven'" :size="16" :stroke-width="1.9" />
-                    <FileArchive v-else-if="svc.run_mode === 'jar'" :size="16" :stroke-width="1.9" />
-                    <Terminal v-else :size="16" :stroke-width="1.9" />
+                    <Box v-if="svc.run_mode === 'maven'" :size="15" :stroke-width="1.9" />
+                    <FileArchive v-else-if="svc.run_mode === 'jar'" :size="15" :stroke-width="1.9" />
+                    <Terminal v-else :size="15" :stroke-width="1.9" />
                     <span class="st-dot svc-badge-dot" :class="store.getState(svc.id).status"></span>
                   </span>
                   <div class="svc-info">
-                    <div class="svc-name-row">
-                      <span class="svc-name" :title="svc.name">{{ svc.name }}</span>
-                      <span
-                        v-if="store.getState(svc.id).detected_port || svc.port"
-                        class="svc-port"
-                        :class="{
-                          err: store.getState(svc.id).port_conflict,
-                          muted: store.getState(svc.id).status === 'stopped' && !store.getState(svc.id).port_conflict,
-                        }"
-                      >
-                        :{{ store.getState(svc.id).detected_port || svc.port }}{{ store.getState(svc.id).port_conflict ? " 占用" : "" }}
-                      </span>
-                    </div>
+                    <div class="svc-name">{{ svc.name }}</div>
                     <div class="svc-sub">
-                      <template v-if="store.getState(svc.id).status === 'running'">
-                        <span v-if="svc.spring_profile">{{ svc.spring_profile }}</span>
-                        <span v-if="svc.spring_profile">·</span>
-                        <span>运行 {{ formatDuration(store.getState(svc.id).started_at) }}</span>
-                        <template v-if="store.memoryMap[svc.id]">
-                          <span>·</span>
-                          <span class="mono" style="color: var(--cyan)">{{ formatMemMb(store.memoryMap[svc.id]) }}</span>
+                      <span class="svc-sub-left">
+                        <template v-if="store.getState(svc.id).status === 'building' || store.getState(svc.id).status === 'starting'">
+                          <span class="svc-sub-status is-starting">{{ store.getState(svc.id).message || "启动中..." }}</span>
                         </template>
-                      </template>
-                      <template v-else-if="store.getState(svc.id).status === 'building' || store.getState(svc.id).status === 'starting'">
-                        <span style="color: var(--blue)">{{ store.getState(svc.id).message || "启动中..." }}</span>
-                      </template>
-                      <template v-else-if="store.getState(svc.id).status === 'error'">
-                        <span style="color: var(--red)">{{ store.getState(svc.id).message || "异常退出" }}</span>
-                      </template>
-                      <template v-else>
-                        <span>已停止</span>
-                        <span v-if="svc.spring_profile">· {{ svc.spring_profile }}</span>
-                      </template>
+                        <template v-else-if="store.getState(svc.id).status === 'error'">
+                          <span class="svc-sub-status is-error">{{ store.getState(svc.id).message || "异常退出" }}</span>
+                        </template>
+                        <template v-else-if="store.getState(svc.id).detected_port || svc.port">
+                          <span
+                            class="svc-port-text mono"
+                            :class="{
+                              err: store.getState(svc.id).port_conflict,
+                              running: store.getState(svc.id).status === 'running' && !store.getState(svc.id).port_conflict,
+                            }"
+                          >
+                            :{{ store.getState(svc.id).detected_port || svc.port }}{{ store.getState(svc.id).port_conflict ? " 占用" : "" }}
+                          </span>
+                        </template>
+                        <template v-else-if="store.getState(svc.id).status === 'running'">
+                          <span>运行 {{ formatDuration(store.getState(svc.id).started_at) }}</span>
+                        </template>
+                        <template v-else>
+                          <span>已停止</span>
+                        </template>
+                      </span>
+                      <span
+                        v-if="store.getState(svc.id).status === 'running' && store.memoryMap[svc.id]"
+                        class="svc-mem mono"
+                      >
+                        {{ formatMemMb(store.memoryMap[svc.id]) }}
+                      </span>
                     </div>
                   </div>
 
@@ -1199,7 +1223,9 @@ async function copyErrorForAi() {
                     'is-checked': selectMode && checkedIdSet.has(svc.id),
                     stopped: store.getState(svc.id).status === 'stopped',
                     'is-menu-open': openMenuServiceId === svc.id,
+                    'has-activity': svcActivityKind(svc.id) !== null,
                   }"
+                  :title="svcItemTooltip(svc)"
                   @click="onSelectService(svc.id)"
                 >
                   <button
@@ -1218,45 +1244,45 @@ async function copyErrorForAi() {
                     :class="svc.run_mode === 'maven' ? 'is-maven' : svc.run_mode === 'jar' ? 'is-jar' : 'is-cmd'"
                     aria-hidden="true"
                   >
-                    <Box v-if="svc.run_mode === 'maven'" :size="16" :stroke-width="1.9" />
-                    <FileArchive v-else-if="svc.run_mode === 'jar'" :size="16" :stroke-width="1.9" />
-                    <Terminal v-else :size="16" :stroke-width="1.9" />
+                    <Box v-if="svc.run_mode === 'maven'" :size="15" :stroke-width="1.9" />
+                    <FileArchive v-else-if="svc.run_mode === 'jar'" :size="15" :stroke-width="1.9" />
+                    <Terminal v-else :size="15" :stroke-width="1.9" />
                     <span class="st-dot svc-badge-dot" :class="store.getState(svc.id).status"></span>
                   </span>
                   <div class="svc-info">
-                    <div class="svc-name-row">
-                      <span class="svc-name" :title="svc.name">{{ svc.name }}</span>
-                      <span
-                        v-if="store.getState(svc.id).detected_port || svc.port"
-                        class="svc-port"
-                        :class="{
-                          err: store.getState(svc.id).port_conflict,
-                          muted: store.getState(svc.id).status === 'stopped' && !store.getState(svc.id).port_conflict,
-                        }"
-                      >
-                        :{{ store.getState(svc.id).detected_port || svc.port }}{{ store.getState(svc.id).port_conflict ? " 占用" : "" }}
-                      </span>
-                    </div>
+                    <div class="svc-name">{{ svc.name }}</div>
                     <div class="svc-sub">
-                      <template v-if="store.getState(svc.id).status === 'running'">
-                        <span v-if="svc.spring_profile">{{ svc.spring_profile }}</span>
-                        <span v-if="svc.spring_profile">·</span>
-                        <span>运行 {{ formatDuration(store.getState(svc.id).started_at) }}</span>
-                        <template v-if="store.memoryMap[svc.id]">
-                          <span>·</span>
-                          <span class="mono" style="color: var(--cyan)">{{ formatMemMb(store.memoryMap[svc.id]) }}</span>
+                      <span class="svc-sub-left">
+                        <template v-if="store.getState(svc.id).status === 'building' || store.getState(svc.id).status === 'starting'">
+                          <span class="svc-sub-status is-starting">{{ store.getState(svc.id).message || "启动中..." }}</span>
                         </template>
-                      </template>
-                      <template v-else-if="store.getState(svc.id).status === 'building' || store.getState(svc.id).status === 'starting'">
-                        <span style="color: var(--blue)">{{ store.getState(svc.id).message || "启动中..." }}</span>
-                      </template>
-                      <template v-else-if="store.getState(svc.id).status === 'error'">
-                        <span style="color: var(--red)">{{ store.getState(svc.id).message || "异常退出" }}</span>
-                      </template>
-                      <template v-else>
-                        <span>已停止</span>
-                        <span v-if="svc.spring_profile">· {{ svc.spring_profile }}</span>
-                      </template>
+                        <template v-else-if="store.getState(svc.id).status === 'error'">
+                          <span class="svc-sub-status is-error">{{ store.getState(svc.id).message || "异常退出" }}</span>
+                        </template>
+                        <template v-else-if="store.getState(svc.id).detected_port || svc.port">
+                          <span
+                            class="svc-port-text mono"
+                            :class="{
+                              err: store.getState(svc.id).port_conflict,
+                              running: store.getState(svc.id).status === 'running' && !store.getState(svc.id).port_conflict,
+                            }"
+                          >
+                            :{{ store.getState(svc.id).detected_port || svc.port }}{{ store.getState(svc.id).port_conflict ? " 占用" : "" }}
+                          </span>
+                        </template>
+                        <template v-else-if="store.getState(svc.id).status === 'running'">
+                          <span>运行 {{ formatDuration(store.getState(svc.id).started_at) }}</span>
+                        </template>
+                        <template v-else>
+                          <span>已停止</span>
+                        </template>
+                      </span>
+                      <span
+                        v-if="store.getState(svc.id).status === 'running' && store.memoryMap[svc.id]"
+                        class="svc-mem mono"
+                      >
+                        {{ formatMemMb(store.memoryMap[svc.id]) }}
+                      </span>
                     </div>
                   </div>
 
@@ -1996,14 +2022,14 @@ async function copyErrorForAi() {
   background: rgba(15, 23, 42, 0.09);
 }
 .svc-group-children {
-  padding-left: 14px;
+  padding-left: 8px;
   margin-top: 3px;
   margin-bottom: 4px;
 }
 
 .svc-item {
   position: relative;
-  display: flex; align-items: center; gap: 8px; padding: 7px 32px 7px 8px;
+  display: flex; align-items: center; gap: 8px; padding: 7px 10px 7px 8px;
   border-radius: 8px; border: 1px solid transparent; cursor: pointer;
   transition: background 0.14s var(--ease), border-color 0.14s var(--ease), opacity 0.14s;
 }
@@ -2119,8 +2145,8 @@ async function copyErrorForAi() {
 
 .svc-type-icon {
   position: relative;
-  width: 28px;
-  height: 28px;
+  width: 26px;
+  height: 26px;
   border-radius: 7px;
   display: inline-flex;
   align-items: center;
@@ -2162,21 +2188,38 @@ async function copyErrorForAi() {
 .st-dot.stopped { background: var(--faint); }
 
 .svc-info { flex: 1; min-width: 0; }
-.svc-name-row { display: flex; align-items: center; gap: 6px; }
+/* 仅在右侧状态图标或悬浮操作按钮可见时淡出右边缘，常态下文字占满全部可用宽度 */
+.svc-item.has-activity .svc-info,
+.svc-list:not(.is-reordering):not(.is-select-mode) .svc-item:hover .svc-info,
+.svc-item.is-menu-open .svc-info {
+  -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 34px), transparent calc(100% - 6px));
+  mask-image: linear-gradient(90deg, #000 calc(100% - 34px), transparent calc(100% - 6px));
+}
 .svc-name {
-  font-size: 13px; font-weight: 600; color: var(--text);
+  font-size: 13px; font-weight: 600; color: var(--text); line-height: 1.3;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .svc-item.stopped .svc-name { color: var(--muted); font-weight: 500; }
 .svc-item.active .svc-name { color: var(--text); font-weight: 600; }
-.svc-sub { font-size: 11px; color: var(--faint); margin-top: 2px; display: flex; align-items: center; gap: 6px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.svc-item.active .svc-sub { color: var(--muted); }
-.svc-port {
-  font-family: var(--mono); font-size: 11px; padding: 1px 5px; border-radius: 4px;
-  background: var(--elev); color: var(--blue); border: 1px solid var(--border); flex: none;
+.svc-sub {
+  font-size: 11px; color: var(--faint); margin-top: 2px; line-height: 1.3;
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
 }
-.svc-port.muted { color: var(--faint); }
-.svc-port.err { color: var(--red); border-color: rgba(244, 63, 94, 0.36); background: var(--red-dim); }
+.svc-item.active .svc-sub { color: var(--muted); }
+.svc-sub-left {
+  min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+}
+.svc-sub-status.is-starting { color: var(--blue); }
+.svc-sub-status.is-error { color: var(--red); }
+.svc-port-text { color: var(--faint); }
+.svc-port-text.running { color: var(--muted); }
+.svc-item.active .svc-port-text.running { color: var(--blue); }
+.svc-port-text.err { color: var(--red); font-weight: 600; }
+.svc-mem {
+  flex: none;
+  color: var(--cyan);
+  font-weight: 500;
+}
 
 /* 右侧控制台：与一键部署页 deploy-main 统一内边距与顶部层级 */
 .console-pane {

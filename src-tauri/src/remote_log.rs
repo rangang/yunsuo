@@ -469,12 +469,11 @@ pub fn build_fetch_script(
                         "{SUDO_PREFIX_SH}\
                          if ! command -v journalctl >/dev/null 2>&1; then echo \"服务器未安装 journalctl\"; exit 127; fi\n\
                          $SUDO journalctl -u {q_unit} -n 0 --no-pager >/dev/null || exit $?\n\
-                         TMP_RC=\"/tmp/.ys_log_rc_$$\"\n\
-                         rm -f \"$TMP_RC\"\n\
+                         TMP_RC=$(mktemp /tmp/.ys_log_rc.XXXXXX 2>/dev/null || echo \"\")\n\
                          echo \"===YS_LOG_BODY===\"\n\
-                         ( $SUDO journalctl -u {q_unit} -n {MAX_JOURNAL_GREP_LINES} --no-pager -o short-iso 2>&1; echo $? > \"$TMP_RC\" ) | grep -iF -- {q_kw} | tail -n {n}\n\
-                         RC=$(cat \"$TMP_RC\" 2>/dev/null || echo 0)\n\
-                         rm -f \"$TMP_RC\"\n\
+                         ( $SUDO journalctl -u {q_unit} -n {MAX_JOURNAL_GREP_LINES} --no-pager -o short-iso 2>&1; [ -n \"$TMP_RC\" ] && echo $? > \"$TMP_RC\" ) | grep -iF -- {q_kw} | tail -n {n}\n\
+                         RC=$([ -n \"$TMP_RC\" ] && cat \"$TMP_RC\" 2>/dev/null || echo 0)\n\
+                         [ -n \"$TMP_RC\" ] && rm -f \"$TMP_RC\"\n\
                          [ \"$RC\" -ne 0 ] && exit \"$RC\"\n\
                          exit 0\n"
                     ))
@@ -497,12 +496,11 @@ pub fn build_fetch_script(
                         "{SUDO_PREFIX_SH}\
                          if ! command -v docker >/dev/null 2>&1; then echo \"服务器未安装 docker\"; exit 127; fi\n\
                          $SUDO docker inspect {q_id} >/dev/null || exit $?\n\
-                         TMP_RC=\"/tmp/.ys_log_rc_$$\"\n\
-                         rm -f \"$TMP_RC\"\n\
+                         TMP_RC=$(mktemp /tmp/.ys_log_rc.XXXXXX 2>/dev/null || echo \"\")\n\
                          echo \"===YS_LOG_BODY===\"\n\
-                         ( $SUDO docker logs --tail {MAX_JOURNAL_GREP_LINES} {q_id} 2>&1; echo $? > \"$TMP_RC\" ) | grep -iF -- {q_kw} | tail -n {n}\n\
-                         RC=$(cat \"$TMP_RC\" 2>/dev/null || echo 0)\n\
-                         rm -f \"$TMP_RC\"\n\
+                         ( $SUDO docker logs --tail {MAX_JOURNAL_GREP_LINES} {q_id} 2>&1; [ -n \"$TMP_RC\" ] && echo $? > \"$TMP_RC\" ) | grep -iF -- {q_kw} | tail -n {n}\n\
+                         RC=$([ -n \"$TMP_RC\" ] && cat \"$TMP_RC\" 2>/dev/null || echo 0)\n\
+                         [ -n \"$TMP_RC\" ] && rm -f \"$TMP_RC\"\n\
                          [ \"$RC\" -ne 0 ] && exit \"$RC\"\n\
                          exit 0\n"
                     ))

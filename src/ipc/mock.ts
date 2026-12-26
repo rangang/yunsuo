@@ -21,17 +21,12 @@ import type {
   ProjectInput,
   RemoteLogEvent,
   RemoteLogSnapshot,
-  RemoteProcess,
   RemoteService,
   RemoteServiceInput,
   RemoteTermEvent,
   ScannedMavenModule,
   Server,
-  ServerActionRequest,
-  ServerActionResult,
   ServerInput,
-  ServerNodeMetrics,
-  ServerSnapshot,
   SuggestProfileRequest,
   SuggestedProfileResult,
   TestResult,
@@ -99,7 +94,6 @@ const mockRemoteServices: RemoteService[] = [
     sort_order: 2, created_at: "2026-12-11 09:05:00",
   },
 ];
-const mockStoppedPids = new Set<number>();
 
 let mockSeq = 3;
 const mockServers: Server[] = [
@@ -911,196 +905,6 @@ export const mockApi = {
   async delete_remote_service({ id }: { id: number }): Promise<void> {
     const idx = mockRemoteServices.findIndex((x) => x.id === id);
     if (idx >= 0) mockRemoteServices.splice(idx, 1);
-  },
-  async probe_server_node({ serverId }: { serverId: number }): Promise<ServerNodeMetrics> {
-    await delay(140);
-    return {
-      server_id: serverId,
-      online: false,
-      latency_ms: 0,
-      sampled_at: new Date().toTimeString().slice(0, 8),
-      hostname: "",
-      os_name: "",
-      cpu_cores: null,
-      cpu_percent: null,
-      mem_total_mb: null,
-      mem_used_mb: null,
-      mem_percent: null,
-      disk_percent: null,
-      disk_avail_gb: null,
-      load_1m: null,
-      uptime_secs: null,
-      error: "当前为纯浏览器调试模式，无法直连真实服务器，请在云梭桌面端运行",
-    };
-  },
-  async get_server_snapshot({ serverId }: { serverId: number }): Promise<ServerSnapshot> {
-    await delay(180);
-    const server = mockServers.find((s) => s.id === serverId) ?? mockServers[0];
-    const baseProcs: RemoteProcess[] = [
-      {
-        pid: 101, ppid: 1, user: "root", category: "nginx", display_name: "Nginx",
-        comm: "nginx", args: "nginx: master process /usr/sbin/nginx -g daemon on;",
-        cpu_percent: 0.8, mem_percent: 0.6, rss_kb: 48200, uptime_secs: 432000,
-        ports: [80, 443], cwd: "/etc/nginx", systemd_unit: "nginx.service",
-        worker_count: 4, is_system: false, protected: false,
-      },
-      {
-        pid: 201, ppid: 1, user: "root", category: "nacos", display_name: "Nacos",
-        comm: "java", args: "/usr/bin/java -Dnacos.home=/opt/nacos -Xmx512m -jar /opt/nacos/target/nacos-server.jar",
-        cpu_percent: 2.1, mem_percent: 9.8, rss_kb: 802400, uptime_secs: 259200,
-        ports: [8848, 9848], cwd: "/opt/nacos", systemd_unit: null,
-        worker_count: 0, is_system: false, protected: false,
-      },
-      {
-        pid: 202, ppid: 1, user: "root", category: "java", display_name: "order-service.jar",
-        comm: "java", args: "/usr/bin/java -Xmx1g -jar /opt/order-service/app.jar --spring.profiles.active=prod",
-        cpu_percent: 3.4, mem_percent: 12.6, rss_kb: 1032000, uptime_secs: 18420,
-        ports: [8080], cwd: "/opt/order-service", systemd_unit: "order-service.service",
-        worker_count: 0, is_system: false, protected: false,
-      },
-      {
-        pid: 301, ppid: 1, user: "deploy", category: "python", display_name: "uvicorn main:app",
-        comm: "python3", args: "/opt/ai-api/.venv/bin/python3 -m uvicorn main:app --host 0.0.0.0 --port 8000",
-        cpu_percent: 1.5, mem_percent: 3.2, rss_kb: 262000, uptime_secs: 54000,
-        ports: [8000], cwd: "/opt/ai-api", systemd_unit: "ai-api.service",
-        worker_count: 0, is_system: false, protected: false,
-      },
-      {
-        pid: 401, ppid: 1, user: "deploy", category: "node", display_name: "PM2",
-        comm: "node", args: "PM2 v5.4.2: God Daemon (/root/.pm2)",
-        cpu_percent: 0.4, mem_percent: 1.1, rss_kb: 91000, uptime_secs: 86400,
-        ports: [3000], cwd: "/var/www/ssr-portal", systemd_unit: null,
-        worker_count: 0, is_system: false, protected: false,
-      },
-      {
-        pid: 501, ppid: 1, user: "mysql", category: "database", display_name: "MySQL",
-        comm: "mysqld", args: "/usr/sbin/mysqld --daemonize",
-        cpu_percent: 1.9, mem_percent: 14.5, rss_kb: 1188000, uptime_secs: 864000,
-        ports: [3306], cwd: "/var/lib/mysql", systemd_unit: "mysql.service",
-        worker_count: 0, is_system: false, protected: false,
-      },
-      {
-        pid: 80, ppid: 1, user: "root", category: "other", display_name: "sshd",
-        comm: "sshd", args: "sshd: /usr/sbin/sshd -D",
-        cpu_percent: 0.0, mem_percent: 0.1, rss_kb: 9200, uptime_secs: 864000,
-        ports: [22], cwd: "/", systemd_unit: "sshd.service",
-        worker_count: 0, is_system: true, protected: true,
-      },
-    ];
-    const processes = baseProcs.filter((p) => !mockStoppedPids.has(p.pid));
-    const svcs = mockRemoteServices.filter((s) => s.server_id === server.id);
-    const remoteServices = svcs.map((service) => {
-      const hit = processes.filter((p) =>
-        service.match_type === "port"
-          ? p.ports.includes(Number(service.match_value))
-          : service.match_type === "systemd"
-            ? p.systemd_unit === service.match_value
-            : p.args.toLowerCase().includes(service.match_value.toLowerCase())
-      );
-      return {
-        service: { ...service },
-        status: hit.length ? "running" : "stopped",
-        pids: hit.map((p) => p.pid),
-        ports: Array.from(new Set(hit.flatMap((p) => p.ports))),
-        cpu_percent: hit.reduce((a, b) => a + b.cpu_percent, 0),
-        rss_kb: hit.reduce((a, b) => a + b.rss_kb, 0),
-        matched_unit: hit[0]?.systemd_unit ?? null,
-      };
-    });
-    const orderRunning = processes.some((p) => p.pid === 202);
-    const nginxRunning = processes.some((p) => p.pid === 101);
-    return {
-      server_id: server.id,
-      server_name: server.name,
-      server_type: server.server_type,
-      is_prod_server: server.id === 1 || server.id === 3,
-      sampled_at: new Date().toTimeString().slice(0, 8),
-      latency_ms: server.server_type === "bt" ? 1680 : 128,
-      system: {
-        hostname: server.id === 1 ? "prod-ecs-01" : "test-ecs-02",
-        os_name: "Ubuntu 22.04.4 LTS",
-        uptime_secs: 864200,
-        load_avg: [0.48, 0.36, 0.29],
-        cpu_cores: 4,
-        cpu_percent: 24.6,
-        mem_total_mb: 8192,
-        mem_used_mb: 4410,
-        mem_percent: 53.8,
-        swap_total_mb: 2048,
-        swap_used_mb: 128,
-        swap_percent: 6.3,
-        net_rx_kbps: 142.5,
-        net_tx_kbps: 68.2,
-        tcp: { established: 28, time_wait: 12, close_wait: 0, listen: 9 },
-        disk_mount: "/",
-        disk_total_gb: 100.0,
-        disk_used_gb: 42.5,
-        disk_percent: 42.5,
-        disks: [
-          { filesystem: "/dev/vda1", mount: "/", total_gb: 100.0, used_gb: 42.5, avail_gb: 57.5, percent: 42.5 },
-        ],
-      },
-      processes,
-      systemd_services: [
-        { unit: "nginx.service", load_state: "loaded", active_state: nginxRunning ? "active" : "inactive", sub_state: nginxRunning ? "running" : "dead", description: "A high performance web server", category: "nginx", is_system: false },
-        { unit: "order-service.service", load_state: "loaded", active_state: orderRunning ? "active" : "inactive", sub_state: orderRunning ? "running" : "dead", description: "Order Microservice", category: "java", is_system: false },
-        { unit: "ai-api.service", load_state: "loaded", active_state: "active", sub_state: "running", description: "Python FastAPI Service", category: "python", is_system: false },
-        { unit: "mysql.service", load_state: "loaded", active_state: "active", sub_state: "running", description: "MySQL Community Server", category: "database", is_system: false },
-      ],
-      has_systemd: true,
-      docker_containers: [
-        { id: "a1b2c3d4e5f6", name: "redis-cache", image: "redis:7-alpine", status: "Up 10 days", running: true, ports: "0.0.0.0:6379->6379/tcp" },
-      ],
-      has_docker: true,
-      remote_services: remoteServices,
-      linked_projects: [
-        {
-          project_id: 2, project_name: "order-service", project_type: "java", deploy_mode: "file",
-          env_name: "生产", remote_dir: "/opt/order-service", site_dir: "current", jar_name: "app.jar",
-          restart_command: "sudo systemctl restart order-service", log_path: "/opt/order-service/logs/app.log", is_prod: true,
-          status: orderRunning ? "running" : "stopped", pids: orderRunning ? [202] : [], ports: orderRunning ? [8080] : [],
-          detail: orderRunning ? "匹配进程 1 个（PID: 202）" : "未检测到运行中的匹配进程",
-        },
-        {
-          project_id: 1, project_name: "my-vue-app", project_type: "frontend", deploy_mode: "extract",
-          env_name: "生产", remote_dir: "/var/www/myapp", site_dir: "current", jar_name: "",
-          restart_command: "sudo systemctl reload nginx", log_path: "/var/log/nginx/access.log", is_prod: true,
-          status: nginxRunning ? "nginx_running" : "unknown", pids: nginxRunning ? [101] : [], ports: nginxRunning ? [80, 443] : [],
-          detail: "静态站点由 Nginx 托管 · /var/www/myapp/current",
-        },
-      ],
-      total_listening_ports: 9,
-      listening_ports: processes.flatMap((p) =>
-        p.ports.map((port) => ({
-          proto: "tcp",
-          listen_addr: `0.0.0.0:${port}`,
-          port,
-          pid: p.pid,
-          process_name: p.display_name,
-          category: p.category,
-          user: p.user,
-          cwd: p.cwd,
-          args: p.args,
-          systemd_unit: p.systemd_unit,
-          protected: p.protected,
-        }))
-      ),
-      active_business_procs: processes.filter((p) => !p.is_system).length,
-    };
-  },
-  async execute_server_action({ action }: { serverId: number; action: ServerActionRequest }): Promise<ServerActionResult> {
-    await delay(320);
-    if (action.kind === "process_signal") {
-      mockStoppedPids.add(action.pid);
-      return { ok: true, exit_code: 0, output: `已向 PID ${action.pid} 发送 ${action.signal}（mock）`, duration_ms: 320, summary: `已停止 PID ${action.pid}` };
-    }
-    if (action.kind === "nginx_reload") {
-      return { ok: true, exit_code: 0, output: "nginx: the configuration file /etc/nginx/nginx.conf syntax is ok\nnginx: configuration file /etc/nginx/nginx.conf test is successful", duration_ms: 320, summary: "校验并重载 Nginx 配置 成功" };
-    }
-    if (action.kind === "systemd" && action.op === "start") {
-      mockStoppedPids.clear();
-    }
-    return { ok: true, exit_code: 0, output: "命令执行完成（mock）", duration_ms: 320, summary: "操作执行成功" };
   },
   async discover_remote_logs({ req }: { serverId: number; req: LogDiscoverRequest }): Promise<DiscoveredLogSource[]> {
     await delay(140);

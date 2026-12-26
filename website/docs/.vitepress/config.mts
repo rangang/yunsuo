@@ -30,7 +30,6 @@ const featuresSidebar = generateSidebarItems({
   dirName: 'features',
   preferredOrder: [
     'local-runner',
-    'cli-and-mcp',
     'package-and-export',
     'monitor-and-logs',
     'config-sharing'

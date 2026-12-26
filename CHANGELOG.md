@@ -4,6 +4,28 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.5.0] - 2026-12-26
+
+### 变更与精简
+
+- **移除 `yunsuo-cli` 与内置 MCP Server**：
+  - 移除独立命令行工具 `yunsuo-cli`、`src-tauri/src/mcp.rs` 及对应官网文档、发布流水线构建步骤与版本校验逻辑，聚焦桌面端核心打包部署体验
+- **重构服务器管理视图**：
+  - 使用轻量的 `ServersView` 替代原 `ServerMonitorView`，精简后端 `monitor.rs` 与冗余监控/节点探测 IPC 命令，降低常驻资源开销
+- **macOS 原生窗口标题栏优化**：
+  - 新增 `src-tauri/tauri.macos.conf.json`，macOS 平台启用系统原生 Overlay 标题栏与红绿灯控制按钮，`TitleBar` 自动为原生控件预留左侧空间并隐藏 Windows 风格窗口按钮
+
+### 优化与安全加固
+
+- **托盘保护与内存整理优化**：
+  - 存在进行中的部署/打包/回滚任务时，即使关闭行为设为「退出应用」，关闭窗口也会自动最小化到托盘继续执行
+  - 隐藏到托盘整理进程树物理内存时，跳过本地运行服务子进程 PID，避免影响正在调试的服务
+- **包体积与安全性优化**：
+  - 收紧 `tauri.conf.json` 中的 CSP 策略，移除 `connect-src` 中多余的 `https:`
+  - 升级 Rust 依赖 `zip` 至 `9`（仅启用 `deflate`）、`reqwest` 至 `0.13`（`rustls-no-provider`）并精简 `tokio` 特性；`[profile.release]` 新增 `opt-level = "s"` 与 `panic = "abort"`
+- **界面与文档同步**：
+  - 优化侧边栏、标题栏、本地运行页、Maven 扫描与配置导入弹窗等组件，同步更新中英文 README 与 VitePress 官网文档
+
 ## [0.4.1] - 2026-12-24
 
 ### 新增

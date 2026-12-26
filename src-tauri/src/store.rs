@@ -5,7 +5,7 @@ use crate::model::{
 use rusqlite::{params, Connection, OptionalExtension};
 
 pub fn init(conn: &Connection) -> rusqlite::Result<()> {
-    // NOTE: 开启 WAL 与 busy_timeout，支持桌面端与 yunsuo-cli / MCP Server 并发访问同一 data.db
+    // NOTE: 开启 WAL 与 busy_timeout，避免多线程并发读写 data.db 时报 SQLITE_BUSY
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
         PRAGMA busy_timeout = 5000;
@@ -506,7 +506,7 @@ pub fn list_environments(conn: &Connection, project_id: i64, server_id: i64) -> 
         .map_err(|e| e.to_string())
 }
 
-/// 查询指定项目下的全部部署配置，供 CLI 与 MCP Server 解析目标环境
+/// 查询指定项目下的全部部署配置
 pub fn list_profiles_by_project(conn: &Connection, project_id: i64) -> Result<Vec<DeployProfile>, String> {
     let mut stmt = conn
         .prepare(

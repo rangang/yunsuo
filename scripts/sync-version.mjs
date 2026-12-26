@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * 统一同步全仓库版本号，防止桌面端、CLI、官网与更新器之间发生版本漂移。
- * 用法：node scripts/sync-version.mjs 0.4.1
+ * 统一同步全仓库版本号，防止桌面端、官网与更新器之间发生版本漂移。
+ * 用法：node scripts/sync-version.mjs 0.5.0
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -36,9 +36,6 @@ updateFile("src-tauri/tauri.conf.json", (s) =>
   s.replace(/("version"\s*:\s*")[^"]+(")/, `$1${nextVersion}$2`)
 );
 updateFile("src-tauri/Cargo.toml", (s) =>
-  s.replace(/^(version\s*=\s*")[^"]+(")/m, `$1${nextVersion}$2`)
-);
-updateFile("yunsuo-cli/Cargo.toml", (s) =>
   s.replace(/^(version\s*=\s*")[^"]+(")/m, `$1${nextVersion}$2`)
 );
 updateFile("website/package.json", (s) =>

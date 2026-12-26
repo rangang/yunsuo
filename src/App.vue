@@ -15,7 +15,7 @@ import AppDialogs from "@/components/AppDialogs.vue";
 const ProjectModal = defineAsyncComponent(() => import("@/components/ProjectModal.vue"));
 const UpdateModal = defineAsyncComponent(() => import("@/components/UpdateModal.vue"));
 const LocalRunView = defineAsyncComponent(() => import("@/views/LocalRunView.vue"));
-const ServerMonitorView = defineAsyncComponent(() => import("@/views/ServerMonitorView.vue"));
+const ServersView = defineAsyncComponent(() => import("@/views/ServersView.vue"));
 const HistoryView = defineAsyncComponent(() => import("@/views/HistoryView.vue"));
 const SettingsView = defineAsyncComponent(() => import("@/views/SettingsView.vue"));
 
@@ -76,7 +76,7 @@ onUnmounted(() => {
         @add-project="showProjectModal = true"
       />
       <LocalRunView v-else-if="store.view.kind === 'local-run'" />
-      <ServerMonitorView v-else-if="store.view.kind === 'monitor' || store.view.kind === 'servers'" />
+      <ServersView v-else-if="store.view.kind === 'servers'" />
       <HistoryView v-else-if="store.view.kind === 'history'" />
       <SettingsView v-else />
     </div>
