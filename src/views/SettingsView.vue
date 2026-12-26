@@ -60,7 +60,7 @@ const desktopNotifyModeOptions: SelectOption[] = [
   { label: "关闭系统通知", value: "off" },
 ];
 const notifySoundModeOptions: SelectOption[] = [
-  { label: "系统默认提示音", value: "default" },
+  { label: "清脆提示音（推荐）", value: "default" },
   { label: "柔和提示音", value: "gentle" },
   { label: "静音", value: "silent" },
 ];
@@ -430,8 +430,8 @@ onMounted(async () => {
 
             <div class="set-row">
               <div>
-                <div class="r-label">系统通知提示音</div>
-                <div class="r-desc">使用 {{ osName }} 原生通知音效（失败通知默认采用更醒目的提醒音）</div>
+                <div class="r-label">通知提示音</div>
+                <div class="r-desc">使用云梭内置合成提示音，不依赖系统声音方案（失败通知采用下行提醒音）</div>
               </div>
               <div class="r-ctrl">
                 <UiSelect

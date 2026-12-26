@@ -395,62 +395,114 @@ fn send_windows_toast(app: &AppHandle, payload: DesktopNotifyPayload) -> Result<
     Ok(())
 }
 
-/// 异步播放 Windows 系统原生通知音效（不受「请勿打扰」模式抑制）
+/// 异步播放云梭内置合成通知提示音（不依赖系统声音方案与「请勿打扰」模式）
 #[cfg(target_os = "windows")]
 fn play_windows_notify_sound(sound_mode: &str, ok: bool) {
-    let (event_name, fallback_file) = match sound_mode {
+    let wav = match sound_mode {
         "silent" => return,
-        "gentle" => ("Notification.IM", "Windows Notify Messaging.wav"),
-        _ if ok => ("Notification.Default", "Windows Notify System Generic.wav"),
-        _ => ("Notification.Reminder", "Windows Notify Calendar.wav"),
+        "gentle" => synthesize_chime_wav(ChimeKind::Gentle),
+        _ if ok => synthesize_chime_wav(ChimeKind::Success),
+        _ => synthesize_chime_wav(ChimeKind::Error),
     };
 
-    let Some(wav_path) = resolve_windows_sound_path(event_name, fallback_file) else {
-        return;
-    };
-
-    // NOTE: 在独立线程同步调用 PlaySoundW，保证 UTF-16 路径缓冲区在播放期间始终有效且不阻塞主线程
+    // NOTE: 在独立线程同步调用 PlaySoundW(SND_MEMORY)，保证音频缓冲区在播放期间始终有效且不阻塞主线程
     std::thread::spawn(move || {
         #[link(name = "winmm")]
         extern "system" {
-            fn PlaySoundW(psz_sound: *const u16, hmod: *mut core::ffi::c_void, fdw_sound: u32) -> i32;
+            fn PlaySoundW(
+                psz_sound: *const u8,
+                hmod: *mut core::ffi::c_void,
+                fdw_sound: u32,
+            ) -> i32;
         }
         const SND_NODEFAULT: u32 = 0x0002;
-        const SND_FILENAME: u32 = 0x0002_0000;
+        const SND_MEMORY: u32 = 0x0004;
 
-        let wide: Vec<u16> = wav_path
-            .to_string_lossy()
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
         unsafe {
-            let _ = PlaySoundW(wide.as_ptr(), std::ptr::null_mut(), SND_FILENAME | SND_NODEFAULT);
+            let _ = PlaySoundW(wav.as_ptr(), std::ptr::null_mut(), SND_MEMORY | SND_NODEFAULT);
         }
     });
 }
 
-/// 解析 Windows 声音方案中指定事件的 WAV 文件路径，找不到时回退到系统默认 Media 目录
 #[cfg(target_os = "windows")]
-fn resolve_windows_sound_path(event_name: &str, fallback_file: &str) -> Option<PathBuf> {
-    let key_path = format!(r"AppEvents\Schemes\Apps\.Default\{event_name}\.Current");
-    if let Ok(key) = windows_registry::CURRENT_USER.open(&key_path) {
-        if let Ok(raw) = key.get_string("") {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                let candidate = PathBuf::from(trimmed);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
+enum ChimeKind {
+    Success,
+    Error,
+    Gentle,
+}
+
+/// 纯 Rust 实时合成 16-bit PCM 单声道 WAV 提示音（带泛音与指数衰减包络，避免生硬蜂鸣）
+#[cfg(target_os = "windows")]
+fn synthesize_chime_wav(kind: ChimeKind) -> Vec<u8> {
+    const SAMPLE_RATE: u32 = 44_100;
+
+    // 每个音符：(起始秒, 频率Hz, 持续秒, 音量)
+    let (total_secs, notes): (f32, &[(f32, f32, f32, f32)]) = match kind {
+        // 清脆上行纯四度双音（G5 -> C6）
+        ChimeKind::Success => (0.50, &[(0.0, 783.99, 0.28, 0.42), (0.095, 1046.50, 0.40, 0.46)]),
+        // 醒目但不刺耳的下行双音（E5 -> C5）
+        ChimeKind::Error => (0.62, &[(0.0, 659.25, 0.26, 0.44), (0.14, 523.25, 0.46, 0.44)]),
+        // 轻柔单个钟琴音（A5）
+        ChimeKind::Gentle => (0.44, &[(0.0, 880.00, 0.42, 0.30)]),
+    };
+
+    let sample_count = (total_secs * SAMPLE_RATE as f32) as usize;
+    let data_bytes = (sample_count * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+
+    // 标准 44 字节 RIFF/WAVE 头（PCM 16-bit Mono）
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    wav.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes()); // byte rate
+    wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+    wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+
+    let tau = std::f32::consts::TAU;
+    for i in 0..sample_count {
+        let t = i as f32 / SAMPLE_RATE as f32;
+        let mut sample = 0.0_f32;
+
+        for &(start, freq, dur, amp) in notes {
+            let local = t - start;
+            if local < 0.0 || local > dur {
+                continue;
             }
+            // 平滑起音（8ms）+ 自然指数衰减 + 尾部平滑收音（20ms），防止爆音/咔哒声
+            let attack = if local < 0.008 {
+                0.5 * (1.0 - (std::f32::consts::PI * local / 0.008).cos())
+            } else {
+                1.0
+            };
+            let release = if local > dur - 0.02 {
+                let r = ((dur - local) / 0.02).clamp(0.0, 1.0);
+                0.5 * (1.0 - (std::f32::consts::PI * r).cos())
+            } else {
+                1.0
+            };
+            let decay = (-local * 6.5).exp();
+            let env = attack * release * decay;
+
+            // 基频 + 柔和二次/三次泛音，听感接近玻璃木琴/钟琴
+            let wave = (tau * freq * local).sin()
+                + 0.18 * (tau * freq * 2.0 * local).sin() * (-local * 9.0).exp()
+                + 0.06 * (tau * freq * 3.0 * local).sin() * (-local * 12.0).exp();
+            sample += wave * amp * env;
         }
+
+        // 软限幅防削波
+        let pcm = (sample.tanh() * 28_000.0).round().clamp(-32_768.0, 32_767.0) as i16;
+        wav.extend_from_slice(&pcm.to_le_bytes());
     }
 
-    let windir = std::env::var_os("SystemRoot")
-        .or_else(|| std::env::var_os("WINDIR"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let fallback = windir.join("Media").join(fallback_file);
-    fallback.is_file().then_some(fallback)
+    wav
 }
 
 /// 释放云梭应用图标，并生成高分辨率抗锯齿的成功/失败状态圆形徽章 PNG

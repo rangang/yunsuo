@@ -43,7 +43,7 @@ export function formatBytes(bytes: number): string {
 }
 
 export const useUpdaterStore = defineStore("updater", () => {
-  const currentVersion = ref("0.5.0");
+  const currentVersion = ref("0.5.1");
   const status = ref<UpdateStatus>("idle");
   const modalOpen = ref(false);
   const updateInfo = ref<UpdateInfo | null>(null);
